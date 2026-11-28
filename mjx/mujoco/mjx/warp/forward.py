@@ -171,6 +171,7 @@ def _forward_shim(
     efm_all_covered_or_twist: bool,
     efm_chol_active: bool,
     efm_con_max_dof: int,
+    efm_con_stride: int,
     efm_dofid: wp.array[int],
     efm_general_csr: bool,
     efm_max_chain: int,
@@ -260,7 +261,6 @@ def _forward_shim(
     flex_simple: wp.array[bool],
     flex_size: wp.array[wp.vec3],
     flex_solimp: wp.array[mjwp_types.vec5],
-    flex_solmix: wp.array[float],
     flex_solref: wp.array[wp.vec2],
     flex_stiff_possible: wp.array[bool],
     flex_stiffness: wp.array[float],
@@ -308,7 +308,6 @@ def _forward_shim(
     geom_rgba: wp.array2d[wp.vec4],
     geom_size: wp.array2d[wp.vec3],
     geom_solimp: wp.array2d[mjwp_types.vec5],
-    geom_solmix: wp.array2d[float],
     geom_solref: wp.array2d[wp.vec2],
     geom_surfacevel: wp.array2d[mjwp_types.vec6],
     geom_type: wp.array[int],
@@ -908,6 +907,7 @@ def _forward_shim(
   _m.efm_all_covered_or_twist = efm_all_covered_or_twist
   _m.efm_chol_active = efm_chol_active
   _m.efm_con_max_dof = efm_con_max_dof
+  _m.efm_con_stride = efm_con_stride
   _m.efm_dofid = efm_dofid
   _m.efm_general_csr = efm_general_csr
   _m.efm_max_chain = efm_max_chain
@@ -997,7 +997,6 @@ def _forward_shim(
   _m.flex_simple = flex_simple
   _m.flex_size = flex_size
   _m.flex_solimp = flex_solimp
-  _m.flex_solmix = flex_solmix
   _m.flex_solref = flex_solref
   _m.flex_stiff_possible = flex_stiff_possible
   _m.flex_stiffness = flex_stiffness
@@ -1045,7 +1044,6 @@ def _forward_shim(
   _m.geom_rgba = geom_rgba
   _m.geom_size = geom_size
   _m.geom_solimp = geom_solimp
-  _m.geom_solmix = geom_solmix
   _m.geom_solref = geom_solref
   _m.geom_surfacevel = geom_surfacevel
   _m.geom_type = geom_type
@@ -2050,7 +2048,6 @@ def _forward_jax_impl(m: types.Model, d: types.Data):
           'geom_rgba',
           'geom_size',
           'geom_solimp',
-          'geom_solmix',
           'geom_solref',
           'geom_surfacevel',
           'geom_xpos',
@@ -2500,6 +2497,7 @@ def _forward_jax_impl(m: types.Model, d: types.Data):
       m._impl.efm_all_covered_or_twist,
       m._impl.efm_chol_active,
       m._impl.efm_con_max_dof,
+      m._impl.efm_con_stride,
       m._impl.efm_dofid,
       m._impl.efm_general_csr,
       m._impl.efm_max_chain,
@@ -2589,7 +2587,6 @@ def _forward_jax_impl(m: types.Model, d: types.Data):
       m._impl.flex_simple,
       m._impl.flex_size,
       m._impl.flex_solimp,
-      m._impl.flex_solmix,
       m._impl.flex_solref,
       m._impl.flex_stiff_possible,
       m._impl.flex_stiffness,
@@ -2637,7 +2634,6 @@ def _forward_jax_impl(m: types.Model, d: types.Data):
       m.geom_rgba,
       m.geom_size,
       m.geom_solimp,
-      m.geom_solmix,
       m.geom_solref,
       m._impl.geom_surfacevel,
       m.geom_type,
@@ -3436,6 +3432,7 @@ def _step_shim(
     efm_all_covered_or_twist: bool,
     efm_chol_active: bool,
     efm_con_max_dof: int,
+    efm_con_stride: int,
     efm_dofid: wp.array[int],
     efm_general_csr: bool,
     efm_max_chain: int,
@@ -3525,7 +3522,6 @@ def _step_shim(
     flex_simple: wp.array[bool],
     flex_size: wp.array[wp.vec3],
     flex_solimp: wp.array[mjwp_types.vec5],
-    flex_solmix: wp.array[float],
     flex_solref: wp.array[wp.vec2],
     flex_stiff_possible: wp.array[bool],
     flex_stiffness: wp.array[float],
@@ -3574,7 +3570,6 @@ def _step_shim(
     geom_rgba: wp.array2d[wp.vec4],
     geom_size: wp.array2d[wp.vec3],
     geom_solimp: wp.array2d[mjwp_types.vec5],
-    geom_solmix: wp.array2d[float],
     geom_solref: wp.array2d[wp.vec2],
     geom_surfacevel: wp.array2d[mjwp_types.vec6],
     geom_type: wp.array[int],
@@ -4189,6 +4184,7 @@ def _step_shim(
   _m.efm_all_covered_or_twist = efm_all_covered_or_twist
   _m.efm_chol_active = efm_chol_active
   _m.efm_con_max_dof = efm_con_max_dof
+  _m.efm_con_stride = efm_con_stride
   _m.efm_dofid = efm_dofid
   _m.efm_general_csr = efm_general_csr
   _m.efm_max_chain = efm_max_chain
@@ -4278,7 +4274,6 @@ def _step_shim(
   _m.flex_simple = flex_simple
   _m.flex_size = flex_size
   _m.flex_solimp = flex_solimp
-  _m.flex_solmix = flex_solmix
   _m.flex_solref = flex_solref
   _m.flex_stiff_possible = flex_stiff_possible
   _m.flex_stiffness = flex_stiffness
@@ -4327,7 +4322,6 @@ def _step_shim(
   _m.geom_rgba = geom_rgba
   _m.geom_size = geom_size
   _m.geom_solimp = geom_solimp
-  _m.geom_solmix = geom_solmix
   _m.geom_solref = geom_solref
   _m.geom_surfacevel = geom_surfacevel
   _m.geom_type = geom_type
@@ -5357,7 +5351,6 @@ def _step_jax_impl(m: types.Model, d: types.Data):
           'geom_rgba',
           'geom_size',
           'geom_solimp',
-          'geom_solmix',
           'geom_solref',
           'geom_surfacevel',
           'geom_xpos',
@@ -5822,6 +5815,7 @@ def _step_jax_impl(m: types.Model, d: types.Data):
       m._impl.efm_all_covered_or_twist,
       m._impl.efm_chol_active,
       m._impl.efm_con_max_dof,
+      m._impl.efm_con_stride,
       m._impl.efm_dofid,
       m._impl.efm_general_csr,
       m._impl.efm_max_chain,
@@ -5911,7 +5905,6 @@ def _step_jax_impl(m: types.Model, d: types.Data):
       m._impl.flex_simple,
       m._impl.flex_size,
       m._impl.flex_solimp,
-      m._impl.flex_solmix,
       m._impl.flex_solref,
       m._impl.flex_stiff_possible,
       m._impl.flex_stiffness,
@@ -5960,7 +5953,6 @@ def _step_jax_impl(m: types.Model, d: types.Data):
       m.geom_rgba,
       m.geom_size,
       m.geom_solimp,
-      m.geom_solmix,
       m.geom_solref,
       m._impl.geom_surfacevel,
       m.geom_type,

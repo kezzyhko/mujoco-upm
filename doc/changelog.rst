@@ -7,6 +7,11 @@ Upcoming Version (not yet released)
 
 General
 ^^^^^^^
+.. admonition:: Breaking API changes
+   :class: attention
+
+   - Removed the ``solmix`` attribute and the ``geom_solmix``/``flex_solmix`` model arrays.
+
 - Added :ref:`mju_QP`, a dual active-set solver for dense convex quadratic programs with bounds and two-sided linear
   constraints. Constraints can be soft: a soft constraint holds exactly up to a threshold on its multiplier and then
   yields with a given compliance, so problems with soft constraints remain feasible. The solver can be warmstarted
@@ -51,6 +56,13 @@ Engine
 
 Deformables
 ^^^^^^^^^^^
+- :ref:`Passive<flex-contact-passive>` and :ref:`IPC<option-flag-ipc>` :ref:`flex<deformable-flex>` contacts with
+  :ref:`condim<flex-contact-condim>` 3 or higher now model isotropic lagged Coulomb sliding friction using the pair's
+  first :ref:`friction<flex-contact-friction>` coefficient (capped at the viscous slip threshold ``1e-3`` m/s).
+  Previously, both modes ignored ``condim`` and were always frictionless. Existing models using passive or IPC flex
+  contacts with ``condim >= 3`` (the default) now experience contact friction; set ``condim="1"`` for frictionless
+  behavior. In IPC mode, ``mjData.flexvert_lambda`` now stores the barycentrically weighted sum of touching pair
+  multipliers (previously the maximum across touching pairs).
 - Fixed capsule collision against 2D :ref:`flexes<deformable-flex>` missing contacts along the capsule shaft (when
   crossing triangle edges, lying coplanar with a triangle, or piercing a triangle interior) and fixed a NaN for
   zero-length capsules and degenerate triangles. Existing models with capsule--2D-flex contacts can change behavior.
@@ -78,6 +90,10 @@ Deformables
 
 Compiler
 ^^^^^^^^
+- Added the :ref:`facetexcoord<asset-mesh-facetexcoord>` attribute to :ref:`mesh<asset-mesh>` and updated XML saving
+  to emit it when ``mjsMesh.userfacetexcoord`` is set. Previously, saving an inline textured mesh with per-corner UVs
+  dropped ``userfacetexcoord``, causing the saved XML to fail compilation or map UVs to the wrong corners
+  (:issue:`3931`, reported by :github:user:`andrewkaufman`).
 - Sequentially appending elements to an :ref:`mjSpec` body tree now runs in :math:`O(1)` instead of rebuilding the
   model's tree lists, making procedural model construction up to ~250x faster.
 - :ref:`strippath<compiler-strippath>` no longer strips file names that match a registered
@@ -1741,7 +1757,6 @@ Documentation
 ^^^^^^^^^^^^^
 38. :commit:`1f1bfa9e` Expanded documentation for :ref:`spec.encode <meSaving>` workflows and added detailed
     documentation for the :ref:`MJZ Archive <MJZArchives>` format (``.mjz`` / ``.zip``).
-
 
 Version 3.10.0 (June 22, 2026)
 ------------------------------

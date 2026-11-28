@@ -262,6 +262,7 @@ class ModelWarp(PyTreeNode):
   efm_all_covered_or_twist: bool
   efm_chol_active: bool
   efm_con_max_dof: int
+  efm_con_stride: int
   efm_dofid: np.ndarray
   efm_general_csr: bool
   efm_max_chain: int
@@ -345,7 +346,6 @@ class ModelWarp(PyTreeNode):
   flex_simple: np.ndarray
   flex_size: np.ndarray
   flex_solimp: np.ndarray
-  flex_solmix: np.ndarray
   flex_solref: np.ndarray
   flex_stiff_possible: np.ndarray
   flex_stiffness: np.ndarray
@@ -1129,6 +1129,7 @@ _NDIM = {
         'efm_all_covered_or_twist': 0,
         'efm_chol_active': 0,
         'efm_con_max_dof': 0,
+        'efm_con_stride': 0,
         'efm_dofid': 1,
         'efm_general_csr': 0,
         'efm_max_chain': 0,
@@ -1226,7 +1227,6 @@ _NDIM = {
         'flex_simple': 1,
         'flex_size': 2,
         'flex_solimp': 2,
-        'flex_solmix': 1,
         'flex_solref': 2,
         'flex_stiff_possible': 1,
         'flex_stiffness': 1,
@@ -1275,7 +1275,6 @@ _NDIM = {
         'geom_rgba': 3,
         'geom_size': 3,
         'geom_solimp': 3,
-        'geom_solmix': 2,
         'geom_solref': 3,
         'geom_surfacevel': 3,
         'geom_type': 1,
@@ -2023,6 +2022,7 @@ _BATCH_DIM = {
         'efm_all_covered_or_twist': False,
         'efm_chol_active': False,
         'efm_con_max_dof': False,
+        'efm_con_stride': False,
         'efm_dofid': False,
         'efm_general_csr': False,
         'efm_max_chain': False,
@@ -2120,7 +2120,6 @@ _BATCH_DIM = {
         'flex_simple': False,
         'flex_size': False,
         'flex_solimp': False,
-        'flex_solmix': False,
         'flex_solref': False,
         'flex_stiff_possible': False,
         'flex_stiffness': False,
@@ -2169,7 +2168,6 @@ _BATCH_DIM = {
         'geom_rgba': True,
         'geom_size': True,
         'geom_solimp': True,
-        'geom_solmix': True,
         'geom_solref': True,
         'geom_surfacevel': True,
         'geom_type': False,
