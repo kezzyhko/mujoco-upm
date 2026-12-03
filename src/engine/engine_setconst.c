@@ -66,23 +66,7 @@ static void mj_setM0(mjModel* m, mjData* d) {
 
 // helper function to get the tree id of a wrap object
 static int GetWrapBodyTreeId(const mjModel* m, int wrap_index) {
-  int bodyid = -1;
-  int objid = m->wrap_objid[wrap_index];
-  switch ((mjtWrap)m->wrap_type[wrap_index]) {
-  case mjWRAP_JOINT:
-    bodyid = m->jnt_bodyid[objid];
-    break;
-  case mjWRAP_SITE:
-    bodyid = m->site_bodyid[objid];
-    break;
-  case mjWRAP_SPHERE:
-  case mjWRAP_CYLINDER:
-    bodyid = m->geom_bodyid[objid];
-    break;
-  case mjWRAP_PULLEY:
-  case mjWRAP_NONE:
-    break;
-  }
+  int bodyid = mj_wrapBodyId(m, wrap_index);
   return (bodyid != -1) ? m->body_treeid[bodyid] : -1;
 }
 
@@ -829,23 +813,27 @@ static void makeTendonSparse(mjModel* m) {
       }
       rownnz[i] = num;
     } else {
-      // spatial tendon: collect used dofs from wrap object bodies
+      // spatial tendon: find lowest common ancestor of all wrap object bodies
+      int lca = -1;
+      for (int j = 0; j < num; j++) {
+        int bodyid = mj_wrapBodyId(m, adr + j);
+        if (bodyid >= 0) {
+          lca = lca < 0 ? bodyid : mj_bodyLCA(m, lca, bodyid);
+        }
+      }
+      if (lca < 0) {
+        lca = 0;
+      }
+
+      // collect used dofs from wrap object bodies up to lca (exclusive)
       int nnz = 0;
       for (int j = 0; j < num; j++) {
-        int type = m->wrap_type[adr + j];
+        int bodyid = mj_wrapBodyId(m, adr + j);
 
-        // get body id from site or geom wrap object
-        int bodyid = -1;
-        if (type == mjWRAP_SITE) {
-          bodyid = m->site_bodyid[m->wrap_objid[adr + j]];
-        } else if (type == mjWRAP_SPHERE || type == mjWRAP_CYLINDER) {
-          bodyid = m->geom_bodyid[m->wrap_objid[adr + j]];
-        }
-
-        // walk up the body tree, collecting used dofs
-        if (bodyid > 0) {
+        // walk up the body tree to lca, collecting used dofs
+        if (bodyid > lca) {
           int bid = bodyid;
-          while (bid > 0) {
+          while (bid > lca) {
             int bdofadr = m->body_dofadr[bid];
             int bdofnum = m->body_dofnum[bid];
             for (int k = 0; k < bdofnum; k++) {
@@ -955,12 +943,53 @@ static void makeFlexSparse(mjModel* m, mjData* d) {
 }
 
 
-// run kinematics in qpos0, which the quantities that depend on qpos0 use
-static void kinematics0(mjModel* m, mjData* d) {
+// spool wraps: set the winding constant to the winding angle in qpos0 in the sense of the hinge,
+// the branch of the angle between the anchor site and the next site (or the center of the next
+// cylinder) around the cylinder axis that is nearest to the current constant; assumes the
+// kinematics in qpos0
+static void setSpool0(mjModel* m, mjData* d) {
+  for (int i=0; i < m->nwrap; i++) {
+    if (m->wrap_type[i] != mjWRAP_SPOOL) {
+      continue;
+    }
+
+    // sites in the plane of the frame of the cylinder
+    int geomid = m->wrap_objid[i];
+    const mjtNum* xpos = d->geom_xpos + 3*geomid;
+    const mjtNum* xmat = d->geom_xmat + 9*geomid;
+    mjtNum p[2][2];
+    for (int k=0; k < 2; k++) {
+      int id = m->wrap_objid[k ? i+1 : i-1];
+      int site = (m->wrap_type[k ? i+1 : i-1] == mjWRAP_SITE);
+      const mjtNum* x = site ? d->site_xpos + 3*id : d->geom_xpos + 3*id;
+      mjtNum dif[3] = {x[0] - xpos[0], x[1] - xpos[1], x[2] - xpos[2]};
+      p[k][0] = xmat[0]*dif[0] + xmat[3]*dif[1] + xmat[6]*dif[2];
+      p[k][1] = xmat[1]*dif[0] + xmat[4]*dif[1] + xmat[7]*dif[2];
+    }
+
+    // hinge axis along or against the cylinder axis
+    int bodyid = m->geom_bodyid[geomid];
+    const mjtNum* axis = d->xaxis + 3*(m->body_jntadr[bodyid] + m->body_jntnum[bodyid] - 1);
+    int sgn = (axis[0]*xmat[2] + axis[1]*xmat[5] + axis[2]*xmat[8] < 0 ? -1 : 1);
+
+    // angle from the next point to the anchor around the hinge axis, branch nearest to the constant
+    mjtNum angle = -sgn*mju_atan2(p[0][0]*p[1][1] - p[0][1]*p[1][0],
+                                  p[0][0]*p[1][0] + p[0][1]*p[1][1]);
+    m->wrap_prm[i] = angle + 2*mjPI*mju_round((m->wrap_prm[i] - angle) / (2*mjPI));
+  }
+}
+
+
+// run kinematics in qpos0, which the quantities that depend on qpos0 use; with spool, set the
+// winding constants of spool wraps first
+static void kinematics0(mjModel* m, mjData* d, int spool) {
   // run computations in qpos0
   mju_copy(d->qpos, m->qpos0, m->nq);
   mj_kinematics(m, d);
   mj_comPos(m, d);
+  if (spool) {
+    setSpool0(m, d);
+  }
 
   // run remaining computations
   mj_tendon(m, d);
@@ -1471,7 +1500,7 @@ static void setEfm0Factor(mjModel* m, mjData* d) {
                          Hu_rownnz, Hu_rowadr, Hu_colind, nbd, d);
 
   // numeric factorization
-  mjtNum* scratch = mjSTACKALLOC(d, nbd, mjtNum);
+  int* scratch = mjSTACKALLOC(d, nbd, int);
   int rank = mju_cholFactorNumeric(m->efm0_L, nbd, mjMINVAL,
                                    m->efm0_L_rownnz, m->efm0_L_rowadr, m->efm0_L_colind,
                                    LT_rownnz, LT_rowadr, LT_colind, LT_map, L_super,
@@ -1723,7 +1752,7 @@ void mj_setConstGroups(mjModel* m, mjData* d, int groups) {
 
   // set quantities that depend on qpos0
   if (groups & (mjSCGROUP_KIN0 | mjSCGROUP_INERT0)) {
-    kinematics0(m, d);
+    kinematics0(m, d, groups & mjSCGROUP_KIN0);
     if (groups & mjSCGROUP_KIN0) {
       setKinematics0(m, d);
       setDofLength(m, d);

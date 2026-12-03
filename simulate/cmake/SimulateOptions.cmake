@@ -100,6 +100,7 @@ if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU" OR (CMAKE_CXX_COMPILER_ID MATCHES "Clang
       -Wunused
       -Wvla
       -Wno-int-in-bool-context
+      -Wno-psabi
       -Wno-sign-compare
       -Wno-unknown-pragmas
   )

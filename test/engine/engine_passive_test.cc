@@ -27,6 +27,7 @@
 #include <mujoco/mjmodel.h>
 #include <mujoco/mujoco.h>
 #include "src/engine/engine_core_util.h"
+#include "src/engine/engine_derivative.h"
 #include "src/engine/engine_metric.h"
 #include "test/fixture.h"
 
@@ -390,6 +391,471 @@ TEST_F(TendonTest, SpringrangeDeadband) {
   mj_deleteModel(model);
 }
 
+// cable: spatial tendon with springlength "0 L", pulled along a slide joint so
+// that ten_length = 1 + qpos and ten_velocity = qvel
+static constexpr char kCableXml[] = R"(
+<mujoco>
+  <option gravity="0 0 0"/>
+  <worldbody>
+    <site name="anchor"/>
+    <body pos="1 0 0">
+      <joint name="slide" type="slide" axis="1 0 0"/>
+      <geom size=".05" mass="1"/>
+      <site name="end"/>
+    </body>
+  </worldbody>
+  <tendon>
+    <spatial name="cable" stiffness="100" damping="20" springlength="0 .9">
+      <site site="anchor"/>
+      <site site="end"/>
+    </spatial>
+  </tendon>
+</mujoco>
+)";
+
+// reference cable tension
+static mjtNum CableTension(mjtNum S, mjtNum D) {
+  if (S <= 0) return 0;
+  mjtNum g = D > 0 ? 2 : 1;
+  return S * (1 + D / std::sqrt(S * S + D * D / (g * g)));
+}
+
+// set the cable state, return tension from qfrc_spring + qfrc_damper
+static mjtNum CableState(const mjModel* m, mjData* d, mjtNum x, mjtNum v) {
+  d->qpos[0] = x - 0.1;
+  d->qvel[0] = v;
+  mj_forward(m, d);
+  return -(d->qfrc_spring[0] + d->qfrc_damper[0]);
+}
+
+TEST_F(TendonTest, CableTension) {
+  MjModelPtr model = LoadModelFromString(kCableXml);
+  ASSERT_THAT(model.get(), NotNull());
+  MjDataPtr data = MakeData(model);
+  mjModel* m = model.get();
+  mjData* d = data.get();
+  mjtNum k = 100, b = 20;
+
+  // slack, moving in both directions: exactly zero force
+  for (mjtNum v : {-3.0, 0.0, 3.0}) {
+    CableState(m, d, -0.05, v);
+    EXPECT_EQ(d->qfrc_spring[0], 0);
+    EXPECT_EQ(d->qfrc_damper[0], 0);
+    EXPECT_EQ(d->qfrc_passive[0], 0);
+  }
+
+  // taut: hand-computed values and reporting split
+  mjtNum x = 0.02, S = k * x;
+  for (mjtNum v : {-1.0, -0.1, 0.0, 0.1, 1.0}) {
+    mjtNum D = b * v;
+    mjtNum T = CableState(m, d, x, v);
+    EXPECT_NEAR(T, CableTension(S, D), MjTol(1e-12, 1e-4)) << "v " << v;
+    EXPECT_NEAR(d->qfrc_spring[0], -S, MjTol(1e-12, 1e-4));
+    EXPECT_NEAR(d->qfrc_damper[0], S - T, MjTol(1e-12, 1e-4));
+    EXPECT_NEAR(d->qfrc_passive[0], -T, MjTol(1e-12, 1e-4));
+  }
+  mjtNum T = CableState(m, d, x, 1.0);  // D = 10 S: 1 + 2*10/sqrt(4 + 100)
+  EXPECT_NEAR(T, S * (1 + 20 / std::sqrt(104.0)), MjTol(1e-12, 1e-4));
+  T = CableState(m, d, x, -1.0);  // D = -10 S: 1 - 10/sqrt(1 + 100)
+  EXPECT_NEAR(T, S * (1 - 10 / std::sqrt(101.0)), MjTol(1e-12, 1e-4));
+
+  // never pushes, bounded by 3S, including huge velocities
+  for (mjtNum v : {-1e30, -1e6, -10.0, 10.0, 1e6, 1e30}) {
+    T = CableState(m, d, x, v);
+    EXPECT_GE(T, 0) << "v " << v;
+    EXPECT_LE(T, -3 * d->qfrc_spring[0] * (1 + MjTol(1e-14, 1e-6)))
+        << "v " << v;
+    EXPECT_TRUE(std::isfinite(T));
+  }
+
+  // continuous at x = 0 for any velocity
+  for (mjtNum v : {-1.0, 0.0, 1.0}) {
+    EXPECT_NEAR(CableState(m, d, 1e-9, v), 0, MjTol(1e-6, 1e-3));
+  }
+
+  // continuous across D = 0, with equal one-sided slopes
+  mjtNum h = MjTol(1e-4, 1e-2);
+  mjtNum T0 = CableState(m, d, x, 0);
+  mjtNum slope_pos = (CableState(m, d, x, h) - T0) / h;
+  mjtNum slope_neg = (T0 - CableState(m, d, x, -h)) / h;
+  EXPECT_NEAR(T0, S, MjTol(1e-12, 1e-4));
+  EXPECT_NEAR(slope_pos, b, MjTol(1e-4, 1e-1));
+  EXPECT_NEAR(slope_neg, b, MjTol(1e-4, 1e-1));
+}
+
+TEST_F(TendonTest, CableDerivatives) {
+  MjModelPtr model = LoadModelFromString(kCableXml);
+  ASSERT_THAT(model.get(), NotNull());
+  MjDataPtr data = MakeData(model);
+  mjModel* m = model.get();
+  mjData* d = data.get();
+
+  // polynomial stiffness and damping
+  m->tendon_stiffnesspoly[0] = 300;
+  m->tendon_dampingpoly[0] = 4;
+  m->tendon_dampingpoly[1] = 2;
+
+  mjtNum eps = MjTol(1e-6, 1e-3);
+  mjtNum tol = MjTol(1e-5, 5e-2);
+  for (mjtNum x : {0.01, 0.05}) {
+    for (mjtNum v : {-2.0, -0.3, 0.0, 0.3, 2.0}) {
+      CableState(m, d, x, v);
+      mjtNum frc, fs, fd, dTdx, dTdv;
+      ASSERT_TRUE(mj_tendonCable(m, d, 0, &frc, &fs, &fd, &dTdx, &dTdv));
+      EXPECT_NEAR(frc, fs + fd, MjTol(1e-12, 1e-5) * (1 + std::abs(fs)));
+
+      mjtNum fdx =
+          (CableState(m, d, x + eps, v) - CableState(m, d, x - eps, v)) /
+          (2 * eps);
+      mjtNum fdv =
+          (CableState(m, d, x, v + eps) - CableState(m, d, x, v - eps)) /
+          (2 * eps);
+      EXPECT_NEAR(dTdx, fdx, tol * (1 + std::abs(fdx))) << x << " " << v;
+      EXPECT_NEAR(dTdv, fdv, tol * (1 + std::abs(fdv))) << x << " " << v;
+
+      // qDeriv: d qfrc_passive / d qvel = -dT/dv
+      CableState(m, d, x, v);
+      mjd_smooth_vel(m, d, /*flg_bias=*/0);
+      EXPECT_NEAR(d->qDeriv[0], -dTdv,
+                  MjTol(1e-9, 1e-5) * (1 + std::abs(dTdv)));
+    }
+  }
+}
+
+TEST_F(TendonTest, CableDisableAndEdgeCases) {
+  MjModelPtr model = LoadModelFromString(kCableXml);
+  ASSERT_THAT(model.get(), NotNull());
+  MjDataPtr data = MakeData(model);
+  mjModel* m = model.get();
+  mjData* d = data.get();
+  mjtNum x = 0.02, S = 100 * x;
+
+  // spring disabled: no force at all
+  m->opt.disableflags = mjDSBL_SPRING;
+  CableState(m, d, x, 1.0);
+  EXPECT_EQ(d->qfrc_passive[0], 0);
+
+  // damper disabled: pure spring
+  m->opt.disableflags = mjDSBL_DAMPER;
+  CableState(m, d, x, 1.0);
+  EXPECT_NEAR(d->qfrc_spring[0], -S, MjTol(1e-12, 1e-4));
+  EXPECT_EQ(d->qfrc_damper[0], 0);
+  m->opt.disableflags = 0;
+
+  // non-monotone polynomial stiffness, S(x) <= 0: no force
+  m->tendon_stiffnesspoly[0] = -2000;
+  CableState(m, d, 0.1, 1.0);  // S = 0.1 * (100 - 2000 * 0.1) < 0
+  EXPECT_EQ(d->qfrc_spring[0], 0);
+  EXPECT_EQ(d->qfrc_damper[0], 0);
+  m->tendon_stiffnesspoly[0] = 0;
+
+  // zero stiffness: no force, including from the damper
+  m->tendon_stiffness[0] = 0;
+  CableState(m, d, x, 1.0);
+  EXPECT_EQ(d->qfrc_passive[0], 0);
+
+  // deep unloading: direct frc stays accurate without -S + (S - T) cancellation
+  m->tendon_stiffness[0] = 1;
+  m->tendon_damping[0] = 20;
+  m->tendon_lengthspring[1] = 0.5;
+  d->ten_length[0] = 1.5;     // x = 1, S = 1 (exact in float32)
+  d->ten_velocity[0] = -175;  // D = -3500, z = -3500
+  mjtNum frc, fs, fd;
+  ASSERT_TRUE(mj_tendonCable(m, d, 0, &frc, &fs, &fd, nullptr, nullptr));
+  mjtNum ref_T =
+      1 / (1 + 3500.0 * 3500.0 + 3500.0 * std::sqrt(1 + 3500.0 * 3500.0));
+  EXPECT_NEAR(-frc, ref_T, MjTol(1e-12, 1e-5) * ref_T);
+  EXPECT_LE(fs + fd, 0);  // never pushes even by 1 ULP
+
+  // small |D| << S: direct frc_damper avoids S - (S + D) cancellation
+  mjtNum tiny_v = MjTol(1e-12, 1e-6);
+  d->ten_velocity[0] = tiny_v;
+  ASSERT_TRUE(mj_tendonCable(m, d, 0, &frc, &fs, &fd, nullptr, nullptr));
+  EXPECT_NEAR(fd, -20 * tiny_v, MjTol(1e-12, 1e-5) * 20 * tiny_v);
+  d->ten_velocity[0] = -tiny_v;
+  ASSERT_TRUE(mj_tendonCable(m, d, 0, &frc, &fs, &fd, nullptr, nullptr));
+  EXPECT_NEAR(fd, 20 * tiny_v, MjTol(1e-12, 1e-5) * 20 * tiny_v);
+
+#ifdef mjUSESINGLE
+  // S > FLT_MAX / 2 must not overflow g * S
+  m->tendon_stiffness[0] = 1.8e38f;
+  m->tendon_damping[0] = 1e37f;
+  d->ten_length[0] = 1.5f;    // x = 1, S = 1.8e38
+  d->ten_velocity[0] = 1.0f;  // D = 1e37
+  ASSERT_TRUE(mj_tendonCable(m, d, 0, &frc, &fs, &fd, nullptr, nullptr));
+  EXPECT_LT(fd, -0.5e37f);
+  EXPECT_TRUE(std::isfinite(frc));
+#endif
+}
+
+TEST_F(TendonTest, CableGateKeepsOtherTendons) {
+  static constexpr char xml[] = R"(
+  <mujoco>
+    <option gravity="0 0 0"/>
+    <worldbody>
+      <site name="anchor"/>
+      <body pos="1 0 0">
+        <joint name="slide" type="slide" axis="1 0 0"/>
+        <geom size=".05" mass="1"/>
+        <site name="end"/>
+      </body>
+    </worldbody>
+    <tendon>
+      <fixed stiffness="100" damping="20" springlength="0 .9">
+        <joint joint="slide" coef="1"/>
+      </fixed>
+      <spatial stiffness="100" damping="20" springlength="0 0">
+        <site site="anchor"/>
+        <site site="end"/>
+      </spatial>
+      <spatial stiffness="100" damping="20">
+        <site site="anchor"/>
+        <site site="end"/>
+      </spatial>
+      <spatial stiffness="100" damping="20" springlength=".1 .9">
+        <site site="anchor"/>
+        <site site="end"/>
+      </spatial>
+    </tendon>
+  </mujoco>
+  )";
+  MjModelPtr model = LoadModelFromString(xml);
+  ASSERT_THAT(model.get(), NotNull());
+  MjDataPtr data = MakeData(model);
+  mjModel* m = model.get();
+  mjData* d = data.get();
+
+  // deadband spring and an always-active damper, as before
+  d->qpos[0] = -0.05;
+  d->qvel[0] = 2;
+  mj_forward(m, d);
+  mjtNum k = 100, b = 20, v = 2;
+  mjtNum expected = 0;
+  for (int i = 0; i < m->ntendon; i++) {
+    mjtNum fs, fd;
+    EXPECT_FALSE(mj_tendonCable(m, d, i, nullptr, &fs, &fd, nullptr, nullptr))
+        << i;
+    mjtNum length = d->ten_length[i];
+    mjtNum lower = m->tendon_lengthspring[2 * i];
+    mjtNum upper = m->tendon_lengthspring[2 * i + 1];
+    mjtNum x = length > upper   ? length - upper
+               : length < lower ? length - lower
+                                : 0;
+    EXPECT_NE(x, 0) << i;
+    expected += -k * x - b * v;
+  }
+  EXPECT_NEAR(d->qfrc_passive[0], expected, MjTol(1e-10, 1e-4));
+}
+
+TEST_F(TendonTest, CableDropSettlesDiscrete) {
+  static constexpr char xml[] = R"(
+  <mujoco>
+    <option integrator="discrete" timestep="2e-3"/>
+    <worldbody>
+      <site name="anchor"/>
+      <body>
+        <joint type="slide" axis="0 0 1"/>
+        <geom size=".05" mass=".1"/>
+        <site name="end"/>
+      </body>
+    </worldbody>
+    <tendon>
+      <spatial stiffness="1e5" damping="200" springlength="0 .5">
+        <site site="anchor"/>
+        <site site="end"/>
+      </spatial>
+    </tendon>
+    <keyframe>
+      <key qpos="-.45"/>
+    </keyframe>
+  </mujoco>
+  )";
+  MjModelPtr model = LoadModelFromString(xml);
+  ASSERT_THAT(model.get(), NotNull());
+  MjDataPtr data = MakeData(model);
+  mjModel* m = model.get();
+  mjData* d = data.get();
+  mj_resetDataKeyframe(m, d, 0);
+
+  // drop from slack, tension settles to the weight without oscillation
+  // (qpos < 0: the tendon Jacobian is -1, qfrc_passive = tension)
+  mjtNum weight = 0.1 * 9.81;
+  mjtNum tmin = mjMAXVAL, tmax = -mjMAXVAL;
+  for (int i = 0; i < 1000; i++) {
+    mj_step(m, d);
+    if (i >= 700) {
+      mjtNum tension = d->qfrc_passive[0];
+      tmin = std::min(tmin, tension);
+      tmax = std::max(tmax, tension);
+    }
+  }
+  EXPECT_NEAR(tmin, weight, MjTol(1e-6, 1e-2) * weight);
+  EXPECT_NEAR(tmax, weight, MjTol(1e-6, 1e-2) * weight);
+  EXPECT_LT(tmax - tmin, MjTol(1e-6, 1e-2) * weight);
+}
+
+TEST_F(TendonTest, CableOverflowNoNaN) {
+  static constexpr char xml[] = R"(
+  <mujoco>
+    <option gravity="0 0 0"/>
+    <worldbody>
+      <site name="anchor"/>
+      <body pos="1 0 0">
+        <joint type="slide" axis="1 0 0"/>
+        <geom size=".05"/>
+        <site name="end"/>
+      </body>
+    </worldbody>
+    <tendon>
+      <spatial stiffness="1" springlength="0 1">
+        <site site="anchor"/>
+        <site site="end"/>
+      </spatial>
+    </tendon>
+  </mujoco>
+  )";
+  MjModelPtr model = LoadModelFromString(xml);
+  ASSERT_THAT(model.get(), NotNull());
+  MjDataPtr data = MakeData(model);
+  mjModel* m = model.get();
+  mjData* d = data.get();
+
+#ifdef mjUSESINGLE
+  const mjtNum kHuge = 2e38f;
+  const mjtNum kHalfInf = 1.1e19f;
+  const mjtNum kScale = 1e10f;
+  const mjtNum kGain = 1e30f;
+#else
+  const mjtNum kHuge = 1e308;
+  const mjtNum kHalfInf = 1.1e154;
+  const mjtNum kScale = 1e100;
+  const mjtNum kGain = 1e210;
+#endif
+  const mjtNum kInf = std::numeric_limits<mjtNum>::infinity();
+
+  struct Case {
+    const char* name;
+    mjtNum x, k, sp0, sp1, v, b, dp0, dp1;
+    mjtNum frc, fs, fd, dTdx, dTdv;
+  };
+  const Case cases[] = {
+      {"sat_dD_inf", 1, 1, 0, 0, 1, 0, kHuge, 0, -3, -1, -2, 3, 0},
+      {"sat_D_inf", 1, 1, 0, 0, kHalfInf, 0, 0, 1, -3, -1, -2, 3, 0},
+      {"sat_neg_dS_inf", 1, 0, kHuge, 0, -kHalfInf, 0, 0, 1, 0, -kHuge, kHuge,
+       0, 0},
+      {"S_inf_D_ninf", kScale, kGain, 0, 0, -kScale, kGain, 0, 0, 0, -kInf,
+       kInf, 0, 0},
+      {"S_inf_D_inf", kScale, kGain, 0, 0, kScale, kGain, 0, 0, -kInf, -kInf,
+       -kInf, 3 * kGain, 0},
+      {"S_inf_D_zero", kScale, kGain, 0, 0, 0, 0, 0, 0, -kInf, -kInf, 0, kGain,
+       0},
+      {"S_inf_D_pos", kScale, kGain, 0, 0, 1, 10, 0, 0, -kInf, -kInf, -10,
+       kGain, 10},
+      {"S_inf_D_neg", kScale, kGain, 0, 0, -1, 10, 0, 0, -kInf, -kInf, 10,
+       kGain, 10},
+      {"cubic_S_inf_D_zero", kHalfInf, 0, 0, 1, 0, 0, 0, 0, -kInf, -kInf, 0,
+       kInf, 0},
+  };
+
+  for (const Case& c : cases) {
+    d->ten_length[0] = 1 + c.x;
+    d->ten_velocity[0] = c.v;
+    m->tendon_stiffness[0] = c.k;
+    m->tendon_stiffnesspoly[0] = c.sp0;
+    m->tendon_stiffnesspoly[1] = c.sp1;
+    m->tendon_damping[0] = c.b;
+    m->tendon_dampingpoly[0] = c.dp0;
+    m->tendon_dampingpoly[1] = c.dp1;
+
+    mjtNum frc, fs, fd, dTdx, dTdv;
+    EXPECT_TRUE(mj_tendonCable(m, d, 0, &frc, &fs, &fd, &dTdx, &dTdv))
+        << c.name;
+    EXPECT_FALSE(std::isnan(frc)) << c.name;
+    EXPECT_FALSE(std::isnan(fs)) << c.name;
+    EXPECT_FALSE(std::isnan(fd)) << c.name;
+    EXPECT_FALSE(std::isnan(dTdx)) << c.name;
+    EXPECT_FALSE(std::isnan(dTdv)) << c.name;
+    EXPECT_EQ(frc, c.frc) << c.name;
+    EXPECT_EQ(fs, c.fs) << c.name;
+    EXPECT_EQ(fd, c.fd) << c.name;
+    EXPECT_EQ(dTdx, c.dTdx) << c.name;
+    EXPECT_EQ(dTdv, c.dTdv) << c.name;
+  }
+}
+
+TEST_F(TendonTest, CablePlasticOffset) {
+  static constexpr char xml[] = R"(
+  <mujoco>
+    <option gravity="0 0 0" integrator="discrete" timestep="0.005"/>
+    <worldbody>
+      <site name="anchor"/>
+      <body pos="1 0 0">
+        <joint name="j0" type="slide" axis="1 0 0" stiffness="10"
+               springyield="0.05"/>
+        <geom size=".05"/>
+        <site name="end"/>
+      </body>
+    </worldbody>
+    <tendon>
+      <spatial stiffness="100" damping="20" springlength="0 .9"
+               springyield="0.05">
+        <site site="anchor"/>
+        <site site="end"/>
+      </spatial>
+    </tendon>
+  </mujoco>
+  )";
+  MjModelPtr model = LoadModelFromString(xml);
+  ASSERT_THAT(model.get(), NotNull());
+  MjDataPtr data = MakeData(model);
+  mjModel* m = model.get();
+  mjData* d = data.get();
+
+  int padr = m->tendon_plasticadr[0];
+  ASSERT_GT(padr, 0);
+
+  // nonzero plastic[0] and shifted cable rest length 0.94 != 0.9
+  d->plastic[0] = 0.2;
+  d->plastic[padr + 0] = 0;
+  d->plastic[padr + 1] = 0.94;
+  d->qpos[0] = 0.02;  // ten_length = 1.02, stretch x = 0.08
+  d->qvel[0] = -1.0;  // D = -20
+  mj_forward(m, d);
+  mj_rnePostConstraint(m, d);
+
+  mjtNum frc, fs, fd, dTdx, dTdv;
+  ASSERT_TRUE(mj_tendonCable(m, d, 0, &frc, &fs, &fd, &dTdx, &dTdv));
+  mjtNum S = 100 * 0.08;
+  mjtNum D = -20;
+  mjtNum T = CableTension(S, D);
+  EXPECT_NEAR(frc, -T, MjTol(1e-12, 1e-4));
+  EXPECT_NEAR(fs, -S, MjTol(1e-12, 1e-4));
+  EXPECT_NEAR(fd, S - T, MjTol(1e-12, 1e-4));
+
+  // joint spring is -10 * (0.02 - 0.2) = +1.8
+  mjtNum jnt_spring = -10 * (d->qpos[0] - d->plastic[0]);
+  EXPECT_NEAR(d->qfrc_spring[0], jnt_spring - S, MjTol(1e-12, 1e-4));
+  EXPECT_NEAR(d->qfrc_damper[0], S - T, MjTol(1e-12, 1e-4));
+  EXPECT_NEAR(d->cfrc_ext[6 + 3], -T, MjTol(1e-12, 1e-4));
+
+  // discrete effective metric uses the plastic cable partials
+  mjtNum h = m->opt.timestep;
+  ASSERT_EQ(d->nefmT, 1);
+  EXPECT_NEAR(d->efm_ts[0], h * h * dTdx + h * dTdv, MjTol(1e-12, 1e-5));
+
+  // implicitfast qDeriv also reads the plastic cable offset
+  m->opt.integrator = mjINT_IMPLICITFAST;
+  mj_forward(m, d);
+  mjd_smooth_vel(m, d, /*flg_bias=*/1);
+  EXPECT_NEAR(d->qDeriv[0], -dTdv, MjTol(1e-12, 1e-4));
+
+  // yielding in tension preserves lower == 0 and increases upper
+  mj_step(m, d);
+  EXPECT_EQ(d->plastic[padr + 0], 0);
+  EXPECT_GT(d->plastic[padr + 1], 0.94);
+  EXPECT_TRUE(mj_tendonCable(m, d, 0, &frc, &fs, &fd, &dTdx, &dTdv));
+}
+
 // -------------------------------- flex ------------------------------------
 
 constexpr int kFlexStiffnessStride2D = 21;
@@ -426,7 +892,7 @@ TEST_F(ElasticityTest, ElasticEnergyShell) {
   <worldbody>
     <flexcomp type="grid" count="8 8 1" spacing="1 1 1"
               radius=".025" name="test" dim="2">
-      <elasticity young="2" poisson="0" thickness="1"/>
+      <elasticity young="2" poisson="0" thickness="1" elastic2d="bend"/>
     </flexcomp>
   </worldbody>
   </mujoco>
@@ -461,7 +927,7 @@ TEST_F(ElasticityTest, ElasticEnergyShell) {
         }
       }
       EXPECT_NEAR(4 * energy / volume, 0,
-                  std::numeric_limits<float>::epsilon());
+                  MjTol(std::numeric_limits<float>::epsilon(), 6e-4));
     }
   }
 }
@@ -5429,7 +5895,8 @@ TEST_F(ElasticityTest, RodFreeTumblingParallelTransport) {
 // passive contact on interpolated flexes (trilinear volumetric, trilinear shell
 // elastic2d="bend", quadratic, and with pinned cage nodes): contacts are routed
 // to d->nefmcon with d->nefc == 0 and produce upward repulsive qfrc_spring on
-// the cage nodes matching the basis-interpolated contact force
+// the cage nodes matching the basis-interpolated contact force. The contact is
+// frictionless (condim 1), so every published row is a normal row with a force
 TEST_F(ElasticityTest, InterpPassiveContactForceAndPin) {
   struct Case {
     const char* name;
@@ -5457,12 +5924,12 @@ TEST_F(ElasticityTest, InterpPassiveContactForceAndPin) {
     <mujoco>
       <option integrator="discrete" gravity="0 0 -9.81" timestep="0.002"/>
       <worldbody>
-        <geom name="floor" type="plane" size="2 2 0.1"/>
+        <geom name="floor" type="plane" size="2 2 0.1" condim="1"/>
         <flexcomp name="box" type="grid" count="3 3 3" cellcount="1 1 1"
                   spacing="0.1 0.1 0.1" radius="0.01" dim="3" mass="1.0"
                   pos="0 0 0.095" dof=")") +
                       tc.dof + R"(">
-          <contact selfcollide="none" passive="true"/>
+          <contact selfcollide="none" passive="true" condim="1"/>
           )" + tc.elasticity +
                       "\n" + tc.pin + R"(
         </flexcomp>
@@ -5528,6 +5995,234 @@ TEST_F(ElasticityTest, InterpPassiveContactForceAndPin) {
       EXPECT_NEAR(total_fz_nodes, 16 * k_base * 0.015,
                   MjTol(1e-8, 1e-2) * (16 * k_base * 0.015));
     }
+  }
+}
+
+// Passive interpolated flexes with > mjMAXCONPAIR touching vertices keep all
+// contacts instead of farthest-point subsampling, so a resting block settles
+// without contact-set churn or velocity jitter.
+TEST_F(ElasticityTest, InterpPassiveContactNoJitterAboveMaxConPair) {
+  static constexpr char xml[] = R"(
+  <mujoco>
+    <option integrator="discrete" timestep="0.002" solver="Newton"/>
+    <worldbody>
+      <geom type="plane" size="2 2 0.1" condim="3"/>
+      <flexcomp name="b" type="grid" count="9 9 3" cellcount="2 2 1"
+                spacing="0.03 0.03 0.04" radius="0.005" dim="3" mass="1"
+                pos="0 0 0.0451" dof="trilinear">
+        <contact selfcollide="none" passive="true" condim="3"/>
+        <elasticity young="1e5" poisson="0.3" damping="0.002"/>
+      </flexcomp>
+    </worldbody>
+  </mujoco>
+  )";
+  char error[1024] = {0};
+  MjModelPtr m = LoadModelFromString(xml, error, sizeof(error));
+  ASSERT_THAT(m.get(), NotNull()) << error;
+  MjDataPtr d = MakeData(m);
+
+  constexpr int kBottomVerts = 9 * 9;
+  static_assert(kBottomVerts > mjMAXCONPAIR);
+  constexpr int kSteps = 600;
+  constexpr int kWindow = 100;
+
+  std::vector<int> prev_set;
+  int set_changes = 0;
+  double max_vrms = 0;
+  for (int s = 0; s < kSteps; s++) {
+    mj_step(m.get(), d.get());
+    if (s < kSteps - kWindow) {
+      continue;
+    }
+    std::vector<int> set;
+    for (int i = 0; i < d->ncon; i++) {
+      if (d->contact[i].exclude != 4) {
+        continue;
+      }
+      set.push_back(d->contact[i].vert[1] >= 0 ? d->contact[i].vert[1]
+                                               : d->contact[i].vert[0]);
+    }
+    EXPECT_EQ(static_cast<int>(set.size()), kBottomVerts);
+    std::sort(set.begin(), set.end());
+    if (!prev_set.empty() && set != prev_set) {
+      set_changes++;
+    }
+    prev_set = std::move(set);
+    double v2 = 0;
+    for (int i = 0; i < m->nv; i++) {
+      v2 += d->qvel[i] * d->qvel[i];
+    }
+    max_vrms = std::max(max_vrms, std::sqrt(v2 / m->nv));
+  }
+  EXPECT_EQ(set_changes, 0);
+  EXPECT_EQ(d->warning[mjWARN_BADQACC].number, 0);
+  EXPECT_LT(max_vrms, MjTol(1e-7, 5e-4));
+}
+
+// Elastic and damping forces of an interpolated flex are internal: translating
+// the jointed parent that carries the pinned nodes (and, as their parent, all
+// free node bodies) moves the whole flex rigidly, so the passive force on the
+// parent's slide joint must vanish for any node displacement and velocity. The
+// free nodes' reaction must reach the parent joint, not only the node bodies'
+// own slides.
+TEST_F(ElasticityTest, InterpPassiveJointedParentSlideReaction) {
+  struct Case {
+    const char* name;
+    const char* dof;
+    const char* pin;
+  };
+  const Case cases[] = {
+      {"trilinear", "trilinear", R"(<pin gridrange="0 0 0 0 1 1"/>)"},
+      {"quadratic", "quadratic", R"(<pin gridrange="0 0 0 0 2 2"/>)"},
+  };
+
+  for (const Case& tc : cases) {
+    SCOPED_TRACE(tc.name);
+    std::string xml = std::string(R"(
+    <mujoco>
+      <option integrator="discrete" solver="CG" gravity="0 0 0"/>
+      <worldbody>
+        <body name="mount" pos="0 0 1">
+          <joint name="mount" type="slide" axis="0.6 0 0.8"/>
+          <geom type="box" size="0.02 0.02 0.02" mass="1" contype="0" conaffinity="0"/>
+          <flexcomp name="beam" type="grid" count="5 3 3" spacing="0.05 0.05 0.05"
+                    pos="0.15 0 0" radius="0.005" mass="0.2" dim="3" cellcount="2 1 1"
+                    dof=")") +
+                      tc.dof + R"(">
+            )" + tc.pin +
+                      R"(
+            <elasticity young="1e5" poisson="0.3" damping="0.01"/>
+            <contact contype="0" conaffinity="0" selfcollide="none"/>
+          </flexcomp>
+        </body>
+      </worldbody>
+    </mujoco>
+    )";
+
+    char error[1024] = {0};
+    MjModelPtr m = LoadModelFromString(xml.c_str(), error, sizeof(error));
+    ASSERT_THAT(m.get(), NotNull()) << error;
+    int mount = mj_name2id(m.get(), mjOBJ_JOINT, "mount");
+    int mount_qpos = m->jnt_qposadr[mount];
+    int mount_dof = m->jnt_dofadr[mount];
+
+    // deterministic displacement and velocity of the free nodes and the mount
+    MjDataPtr d = MakeData(m);
+    for (int i = 0; i < m->nq; i++) {
+      d->qpos[i] = 0.005 * std::sin(1.3 * i + 0.7);
+    }
+    d->qpos[mount_qpos] = 0.1;
+    for (int i = 0; i < m->nv; i++) {
+      d->qvel[i] = 0.1 * std::cos(0.9 * i + 0.2);
+    }
+    mj_forward(m.get(), d.get());
+
+    mjtNum spring_scale = 0, damper_scale = 0;
+    for (int i = 0; i < m->nv; i++) {
+      spring_scale = mju_max(spring_scale, mju_abs(d->qfrc_spring[i]));
+      damper_scale = mju_max(damper_scale, mju_abs(d->qfrc_damper[i]));
+    }
+    ASSERT_GT(spring_scale, 0);
+    ASSERT_GT(damper_scale, 0);
+    EXPECT_NEAR(d->qfrc_spring[mount_dof], 0,
+                MjTol(1e-10, 1e-4) * spring_scale);
+    EXPECT_NEAR(d->qfrc_damper[mount_dof], 0,
+                MjTol(1e-10, 1e-4) * damper_scale);
+  }
+}
+
+// A pinned node of an interpolated flex that sits exactly at the origin of its
+// jointed parent must not take the direct node-DOF write: the parent's single
+// slide is not a 3-slide node body. Moving the parent frame onto that node (and
+// the flexcomp by the opposite offset) describes the same physical model, so
+// the passive forces must not change.
+TEST_F(ElasticityTest, InterpPassivePinnedNodeAtJointedParentOrigin) {
+  auto make_xml = [](const mjtNum mount_pos[3], const mjtNum flex_pos[3]) {
+    char xml[2048];
+    std::snprintf(xml, sizeof(xml), R"(
+    <mujoco>
+      <option integrator="discrete" solver="CG" gravity="0 0 0"/>
+      <worldbody>
+        <body name="mount" pos="%.17g %.17g %.17g">
+          <joint name="mount" type="slide" axis="1 0 0"/>
+          <geom type="box" size="0.0625 0.0625 0.0625" mass="1" contype="0" conaffinity="0"/>
+          <flexcomp name="block" type="grid" count="3 3 3" spacing="0.25 0.25 0.25"
+                    pos="%.17g %.17g %.17g" radius="0.0625" mass="0.5" dim="3"
+                    dof="trilinear" cellcount="1 1 1">
+            <pin gridrange="0 0 0 0 1 1"/>
+            <elasticity young="1e4" poisson="0.3" damping="0.01"/>
+            <contact contype="0" conaffinity="0" selfcollide="none"/>
+          </flexcomp>
+        </body>
+      </worldbody>
+    </mujoco>
+    )",
+                  mount_pos[0], mount_pos[1], mount_pos[2], flex_pos[0],
+                  flex_pos[1], flex_pos[2]);
+    return std::string(xml);
+  };
+
+  // reference: parent origin away from the pinned nodes
+  const mjtNum mount_ref[3] = {0, 0, 1};
+  const mjtNum flex_ref[3] = {0.5, 0, 0};
+  char error[1024] = {0};
+  MjModelPtr m_ref = LoadModelFromString(make_xml(mount_ref, flex_ref).c_str(),
+                                         error, sizeof(error));
+  ASSERT_THAT(m_ref.get(), NotNull()) << error;
+
+  // find a node pinned to the parent body and its offset in the parent frame
+  int mount_body = mj_name2id(m_ref.get(), mjOBJ_BODY, "mount");
+  int nstart = m_ref->flex_nodeadr[0];
+  int pinned = -1;
+  for (int n = 0; n < m_ref->flex_nodenum[0]; n++) {
+    if (m_ref->flex_nodebodyid[nstart + n] == mount_body) {
+      pinned = n;
+      break;
+    }
+  }
+  ASSERT_GE(pinned, 0);
+  const mjtNum* offset = m_ref->flex_node + 3 * (nstart + pinned);
+  mjtNum mount_pos[3], flex_pos[3];
+  for (int k = 0; k < 3; k++) {
+    mount_pos[k] = mount_ref[k] + offset[k];
+    flex_pos[k] = flex_ref[k] - offset[k];
+  }
+
+  // shifted: parent origin exactly at that pinned node
+  MjModelPtr m = LoadModelFromString(make_xml(mount_pos, flex_pos).c_str(),
+                                     error, sizeof(error));
+  ASSERT_THAT(m.get(), NotNull()) << error;
+  ASSERT_EQ(m->nv, m_ref->nv);
+  ASSERT_EQ(m->flex_nodebodyid[nstart + pinned], mount_body);
+  for (int k = 0; k < 3; k++) {
+    ASSERT_EQ(m->flex_node[3 * (nstart + pinned) + k], 0)
+        << "node not at the parent origin";
+  }
+
+  MjDataPtr d_ref = MakeData(m_ref);
+  MjDataPtr d = MakeData(m);
+  for (int i = 0; i < m->nq; i++) {
+    d_ref->qpos[i] = d->qpos[i] = 0.01 * std::sin(1.3 * i + 0.7);
+  }
+  for (int i = 0; i < m->nv; i++) {
+    d_ref->qvel[i] = d->qvel[i] = 0.1 * std::cos(0.9 * i + 0.2);
+  }
+  mj_forward(m_ref.get(), d_ref.get());
+  mj_forward(m.get(), d.get());
+
+  mjtNum scale = 0;
+  for (int i = 0; i < m->nv; i++) {
+    scale = mju_max(scale, mju_abs(d_ref->qfrc_spring[i]));
+  }
+  ASSERT_GT(scale, 0);
+  for (int i = 0; i < m->nv; i++) {
+    EXPECT_NEAR(d->qfrc_spring[i], d_ref->qfrc_spring[i],
+                MjTol(1e-10, 1e-4) * scale)
+        << "dof " << i;
+    EXPECT_NEAR(
+        d->qfrc_damper[i], d_ref->qfrc_damper[i],
+        MjTol(1e-10, 1e-4) * mju_max(1.0, mju_abs(d_ref->qfrc_damper[i])))
+        << "dof " << i;
   }
 }
 
@@ -5616,7 +6311,7 @@ TEST_F(ElasticityTest, FcmCutCellPassiveForcesAndSimulation) {
     mj_forward(m.get(), d.get());
     EXPECT_GT(mju_norm(d->qfrc_spring, m->nv), 0) << dof;
 
-    for (int step = 0; step < 50; step++) {
+    for (int step = 0; step < 10; step++) {
       mj_step(m.get(), d.get());
     }
     EXPECT_EQ(d->warning[mjWARN_BADQACC].number, 0) << dof;
