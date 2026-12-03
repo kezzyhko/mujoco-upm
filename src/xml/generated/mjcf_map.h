@@ -184,6 +184,13 @@ inline constexpr mjMap solver_map[] = {
 };
 inline constexpr int solver_sz = 3;
 
+// enum solmix
+inline constexpr mjMap solmix_map[] = {
+  {"average",  mjSOLMIX_AVERAGE},
+  {"series",   mjSOLMIX_SERIES},
+};
+inline constexpr int solmix_sz = 2;
+
 // enum equality
 inline constexpr mjMap equality_map[] = {
   {"connect",     mjEQ_CONNECT},
@@ -480,6 +487,14 @@ inline constexpr mjMap flexself_map[] = {
   {"auto",    mjFLEXSELF_AUTO},
 };
 inline constexpr int flexself_sz = 5;
+
+// enum fricmix
+inline constexpr mjMap fricmix_map[] = {
+  {"max",        mjFRICMIX_MAX},
+  {"geometric",  mjFRICMIX_GEOMETRIC},
+  {"min",        mjFRICMIX_MIN},
+};
+inline constexpr int fricmix_sz = 3;
 
 // enum elastic2d
 inline constexpr mjMap elastic2d_map[] = {

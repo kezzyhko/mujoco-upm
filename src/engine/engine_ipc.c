@@ -902,6 +902,8 @@ static int ipc_friction(const mjModel* m, mjData* d, const ipcCon* aset, int nas
                         const mjtNum* pjac, const int* pt2flex, const int* flist) {
   mjtNum h = m->opt.timestep;
   d->nefmcon = 0;
+  d->nefmconK = 0;
+  d->efm_conK = NULL;
   if (!naset || !d->efm_active) {
     return 0;
   }
@@ -1525,11 +1527,13 @@ void mj_ipc(const mjModel* m, mjData* d) {
         for (int i=0; i < mjNISLAND; i++) niter[i] = d->solver_niter[i];
         // publish the pairs as contact rows for the duration of the solve
         ipcEfcRows saved;
+        mj_markStack(d);
         ipc_efcPublish(m, d, &saved, npair, esnpt, esbase, esw, esD, esref, esxadr, esxnum, esxdof,
                        esxval);
         mj_fwdConstraint(m, d);  // monolithic primal solve (islands disabled under IPC)
         ipc_efcRowForce(m, d, saved.nefc, qfrc_rows);  // the pairs' share of the solve's force
         ipc_efcRestore(d, &saved);
+        mj_freeStack(d);
         for (int i=0; i < mjNISLAND; i++) d->solver_niter[i] += niter[i];
         d->nefc = savednefc;
         // the proposal: the solve's acceleration as a tangent on the owned dofs, and its points
@@ -1745,6 +1749,8 @@ void mj_ipc(const mjModel* m, mjData* d) {
   d->nefmcon = 0;
   d->efm_con_ind = NULL;
   d->efm_con_val = NULL;
+  d->nefmconK = 0;
+  d->efm_conK = NULL;
   // the acceleration-stage sensors: with a dim-2 flex in the model the forward pass skipped the
   // constraint stage (engine_forward.c) and computed them at the free-flight acceleration.
   // Recompute them at the pre-step state from the step's acceleration and constraint force, so a

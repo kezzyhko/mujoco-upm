@@ -189,6 +189,7 @@ class OverflowType(enum.IntFlag):
     ITERATIONS: solver iteration limit reached
     LS_ITERATIONS: linesearch iteration limit reached
     TACTILE: tactile sensor collision pair overflow
+    BADQACC: bad number in integrated acceleration (NaN, Inf, or |qacc| > MJ_MAXVAL)
     ALL: all overflows
   """
 
@@ -205,6 +206,7 @@ class OverflowType(enum.IntFlag):
   ITERATIONS = 1 << 9
   LS_ITERATIONS = 1 << 10
   TACTILE = 1 << 11
+  BADQACC = 1 << 12
   ALL = (
     NEFC
     | NJMAX_NNZ
@@ -218,6 +220,7 @@ class OverflowType(enum.IntFlag):
     | ITERATIONS
     | LS_ITERATIONS
     | TACTILE
+    | BADQACC
   )
 
 
@@ -525,6 +528,34 @@ class ConeType(enum.IntEnum):
 
   PYRAMIDAL = mujoco.mjtCone.mjCONE_PYRAMIDAL
   ELLIPTIC = mujoco.mjtCone.mjCONE_ELLIPTIC
+
+
+class FricMix(enum.IntEnum):
+  """Friction mixing rule for equal-priority contacts.
+
+  Attributes:
+    MAX: element-wise maximum
+    GEOMETRIC: element-wise geometric mean
+    MIN: element-wise minimum
+  """
+
+  # TODO(team): use mujoco.mjtFricMix when mujoco>=4.0.2 is required
+  MAX = 0
+  GEOMETRIC = 1
+  MIN = 2
+
+
+class SolMix(enum.IntEnum):
+  """Solver parameter mixing rule for equal-priority contact pairs.
+
+  Attributes:
+    AVERAGE: legacy element-wise arithmetic average (min for direct solref)
+    SERIES: viscoelastic series compliance (soft dominates)
+  """
+
+  # TODO(team): use mujoco.mjtSolMix when mujoco>=4.0.2 is required.
+  AVERAGE = 0
+  SERIES = 1
 
 
 class IntegratorType(enum.IntEnum):
@@ -863,6 +894,7 @@ class WrapType(enum.IntEnum):
     SITE: pass through site
     SPHERE: wrap around sphere
     CYLINDER: wrap around (infinite) cylinder
+    SPOOL: wind around cylinder on a hinge, any number of turns
   """
 
   JOINT = mujoco.mjtWrap.mjWRAP_JOINT
@@ -870,6 +902,8 @@ class WrapType(enum.IntEnum):
   SITE = mujoco.mjtWrap.mjWRAP_SITE
   SPHERE = mujoco.mjtWrap.mjWRAP_SPHERE
   CYLINDER = mujoco.mjtWrap.mjWRAP_CYLINDER
+  # TODO(team): use mujoco.mjtWrap.mjWRAP_SPOOL when mujoco>=4.0.2 is required
+  SPOOL = 6
 
 
 class State(enum.IntEnum):
@@ -1075,6 +1109,8 @@ class Option:
     enableflags: bit flags for enabling optional features
     sdf_initpoints: number of starting points for gradient descent
     sdf_iterations: max number of iterations for gradient descent
+    fricmix: friction mixing rule for contact pairs (FricMix)
+    solmix: solver parameter mixing rule for contact pairs (SolMix)
 
   warp only fields:
     impratio_invsqrt: ratio of friction-to-normal contact impedance (stored as inverse square root)
@@ -1117,6 +1153,8 @@ class Option:
   enableflags: int
   sdf_initpoints: int
   sdf_iterations: int
+  fricmix: int
+  solmix: int
   # warp only fields:
   impratio_invsqrt: array("*", float)
   broadphase: BroadphaseType
@@ -1461,6 +1499,8 @@ class Model:
     flex_node0: reference node positions in qpos0            (nflexnode, 3)
     flexedge_length0: edge lengths in qpos0                  (nflexedge,)
     flexedge_invweight0: inv. inertia for the edge           (nflexedge,)
+    flexvert_weight0: vertex contact quadrature weights      (nflexvert,)
+    flexelem_weight0: element contact quadrature weights     (nflexelem,)
     flex_radius: radius around primitive element             (nflex,)
     flex_size: vertex bounding box half sizes in qpos0       (nflex, 3)
     flex_stiffness: finite element stiffness matrix          (nflexstiffness,)
@@ -1565,7 +1605,7 @@ class Model:
     tendon_invweight0: inv. weight in qpos0                  (*, ntendon)
     wrap_type: wrap object type (WrapType)                   (nwrap,)
     wrap_objid: object id: geom, site, joint                 (nwrap,)
-    wrap_prm: divisor, joint coef, or site id                (nwrap,)
+    wrap_prm: divisor, coef, site id, hinge winding in qpos0 (*, nwrap)
     actuator_trntype: transmission type (TrnType)            (nactuator,)
     actuator_dyntype: dynamics type (DynType)                (nactuator,)
     actuator_gaintype: gain type (GainType)                  (nactuator,)
@@ -1733,6 +1773,7 @@ class Model:
     tendon_geom_adr: geom tendon address
     tendon_limited_adr: addresses for limited tendons
     max_ten_J_rownnz: maximum number of non-zeros in a tendon row
+    max_efc_J_rownnz: upper bound on the number of non-zeros in a constraint Jacobian row
     tendon_geom_wrapadr: first geom wrap index per tendon (into wrap_geom_adr)
     wrap_jnt_adr: addresses for joint tendon wrap object
     wrap_site_adr: addresses for site tendon wrap object
@@ -1741,6 +1782,9 @@ class Model:
     wrap_geom_adr: addresses for geom tendon wrap object
     wrap_geom_lca: lowest common ancestor body of each geom wrap's
                    (site0, geom), (geom, site1), (site0, site1) pairs
+    wrap_chain_adr: first geom of each chain of consecutive geoms,
+                    index into wrap_geom_adr
+    max_wrap_chain: maximum number of geoms in a chain
     wrap_pulley_scale: pulley scaling                        (nwrap,)
     actuator_trntype_body_adr: addresses for actuators
                                with body transmission
@@ -2075,6 +2119,8 @@ class Model:
   flex_node0: array("nflexnode", wp.vec3)
   flexedge_length0: array("nflexedge", float)
   flexedge_invweight0: array("nflexedge", float)
+  flexvert_weight0: array("nflexvert", float)
+  flexelem_weight0: array("nflexelem", float)
   flex_radius: array("nflex", float)
   flex_size: array("nflex", wp.vec3)
   flex_stiffness: array("nflexstiffness", float)
@@ -2179,7 +2225,7 @@ class Model:
   tendon_invweight0: array("*", "ntendon", float)
   wrap_type: array("nwrap", int)
   wrap_objid: array("nwrap", int)
-  wrap_prm: array("nwrap", float)
+  wrap_prm: array("*", "nwrap", float)
   actuator_trntype: array("nactuator", int)
   actuator_dyntype: array("nactuator", int)
   actuator_gaintype: array("nactuator", int)
@@ -2340,6 +2386,7 @@ class Model:
   tendon_geom_adr: array("ntendon_geom", int)
   tendon_limited_adr: array("ntendon_limited", int)
   max_ten_J_rownnz: int
+  max_efc_J_rownnz: int
   tendon_geom_wrapadr: array("ntendon", int)
   wrap_jnt_adr: array("nwrap_jnt", int)
   wrap_site_adr: array("nwrap_site", int)
@@ -2347,6 +2394,8 @@ class Model:
   wrap_site_pair_lca: array("nwrap_site_pair", int)
   wrap_geom_adr: array("nwrap_geom", int)
   wrap_geom_lca: array("nwrap_geom", wp.vec3i)
+  wrap_chain_adr: array("nwrap_chain", int)
+  max_wrap_chain: int
   wrap_pulley_scale: array("nwrap", float)
   actuator_trntype_body_adr: array("nacttrnbody", int)
   sensor_pos_adr: array("nsensor_pos", int)
@@ -2995,7 +3044,11 @@ class OptixScene:
     planes: enabled plane geom ids, which cast_ray intersects without the IAS
     grid: worlds per axis of the cubic world grid
     write_instances: kernel writing `instances` from the current geom poses
+    flexes: (flex id, surface points, vertex and side of each point) of each 2D and 3D flex
+    flex_accels: acceleration structure over each flex's surface points in all worlds
+    flexvert_norm: vertex normals the 2D flex surfaces are offset along (nworld, nflexvert)
     pipeline: render pipeline (warp_optix.Pipeline), compiled with the render context
+    ray_pipeline: ray pipeline (warp_optix.Pipeline) for rays(), compiled on first use
   """
 
   mesh_traversable: wp.array
@@ -3007,7 +3060,11 @@ class OptixScene:
   planes: tuple
   grid: int
   write_instances: wp.Kernel
+  flexes: tuple = ()
+  flex_accels: tuple = ()
+  flexvert_norm: Optional[wp.array2d] = None
   pipeline: object = None
+  ray_pipeline: object = None
 
 
 @dataclasses.dataclass

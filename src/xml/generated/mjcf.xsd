@@ -165,6 +165,13 @@
     </xs:restriction>
   </xs:simpleType>
 
+  <xs:simpleType name="kw_solmix">
+    <xs:restriction base="xs:string">
+      <xs:enumeration value="average"/>
+      <xs:enumeration value="series"/>
+    </xs:restriction>
+  </xs:simpleType>
+
   <xs:simpleType name="kw_equality">
     <xs:restriction base="xs:string">
       <xs:enumeration value="connect"/>
@@ -495,6 +502,14 @@
     </xs:restriction>
   </xs:simpleType>
 
+  <xs:simpleType name="kw_fricmix">
+    <xs:restriction base="xs:string">
+      <xs:enumeration value="max"/>
+      <xs:enumeration value="geometric"/>
+      <xs:enumeration value="min"/>
+    </xs:restriction>
+  </xs:simpleType>
+
   <xs:simpleType name="kw_elastic2d">
     <xs:restriction base="xs:string">
       <xs:enumeration value="none"/>
@@ -799,6 +814,8 @@
         <xs:documentation>bits of disableactuator</xs:documentation>
       </xs:annotation>
     </xs:attribute>
+    <xs:attribute name="fricmix" type="kw_fricmix" default="max"/>
+    <xs:attribute name="solmix" type="kw_solmix" default="average"/>
   </xs:complexType>
 
   <xs:complexType name="size">
@@ -3709,10 +3726,10 @@
 
   <xs:complexType name="distance">
     <xs:annotation>
-      <xs:documentation>constraint: at most one of: geom1, body1</xs:documentation>
-      <xs:documentation>constraint: at least one of: geom1, body1</xs:documentation>
-      <xs:documentation>constraint: at most one of: geom2, body2</xs:documentation>
-      <xs:documentation>constraint: at least one of: geom2, body2</xs:documentation>
+      <xs:documentation>constraint: at most one of: geom1, body1, site1</xs:documentation>
+      <xs:documentation>constraint: at least one of: geom1, body1, site1</xs:documentation>
+      <xs:documentation>constraint: at most one of: geom2, body2, site2</xs:documentation>
+      <xs:documentation>constraint: at least one of: geom2, body2, site2</xs:documentation>
     </xs:annotation>
     <xs:attribute name="name" type="xs:string"/>
     <xs:attribute name="nsample" type="xs:int"/>
@@ -3726,14 +3743,16 @@
     <xs:attribute name="geom2" type="xs:string"/>
     <xs:attribute name="body1" type="xs:string"/>
     <xs:attribute name="body2" type="xs:string"/>
+    <xs:attribute name="site1" type="xs:string"/>
+    <xs:attribute name="site2" type="xs:string"/>
   </xs:complexType>
 
   <xs:complexType name="normal">
     <xs:annotation>
-      <xs:documentation>constraint: at most one of: geom1, body1</xs:documentation>
-      <xs:documentation>constraint: at least one of: geom1, body1</xs:documentation>
-      <xs:documentation>constraint: at most one of: geom2, body2</xs:documentation>
-      <xs:documentation>constraint: at least one of: geom2, body2</xs:documentation>
+      <xs:documentation>constraint: at most one of: geom1, body1, site1</xs:documentation>
+      <xs:documentation>constraint: at least one of: geom1, body1, site1</xs:documentation>
+      <xs:documentation>constraint: at most one of: geom2, body2, site2</xs:documentation>
+      <xs:documentation>constraint: at least one of: geom2, body2, site2</xs:documentation>
     </xs:annotation>
     <xs:attribute name="name" type="xs:string"/>
     <xs:attribute name="nsample" type="xs:int"/>
@@ -3747,14 +3766,16 @@
     <xs:attribute name="geom2" type="xs:string"/>
     <xs:attribute name="body1" type="xs:string"/>
     <xs:attribute name="body2" type="xs:string"/>
+    <xs:attribute name="site1" type="xs:string"/>
+    <xs:attribute name="site2" type="xs:string"/>
   </xs:complexType>
 
   <xs:complexType name="fromto">
     <xs:annotation>
-      <xs:documentation>constraint: at most one of: geom1, body1</xs:documentation>
-      <xs:documentation>constraint: at least one of: geom1, body1</xs:documentation>
-      <xs:documentation>constraint: at most one of: geom2, body2</xs:documentation>
-      <xs:documentation>constraint: at least one of: geom2, body2</xs:documentation>
+      <xs:documentation>constraint: at most one of: geom1, body1, site1</xs:documentation>
+      <xs:documentation>constraint: at least one of: geom1, body1, site1</xs:documentation>
+      <xs:documentation>constraint: at most one of: geom2, body2, site2</xs:documentation>
+      <xs:documentation>constraint: at least one of: geom2, body2, site2</xs:documentation>
     </xs:annotation>
     <xs:attribute name="name" type="xs:string"/>
     <xs:attribute name="nsample" type="xs:int"/>
@@ -3768,6 +3789,8 @@
     <xs:attribute name="geom2" type="xs:string"/>
     <xs:attribute name="body1" type="xs:string"/>
     <xs:attribute name="body2" type="xs:string"/>
+    <xs:attribute name="site1" type="xs:string"/>
+    <xs:attribute name="site2" type="xs:string"/>
   </xs:complexType>
 
   <xs:complexType name="sensor_contact">
@@ -4090,6 +4113,11 @@
   <xs:complexType name="spatial_geom">
     <xs:attribute name="geom" type="xs:string" use="required"/>
     <xs:attribute name="sidesite" type="xs:string"/>
+    <xs:attribute name="turns" type="xs:double">
+      <xs:annotation>
+        <xs:documentation>turns around a spool in qpos0, makes the geom a spool</xs:documentation>
+      </xs:annotation>
+    </xs:attribute>
   </xs:complexType>
 
   <xs:complexType name="pulley">

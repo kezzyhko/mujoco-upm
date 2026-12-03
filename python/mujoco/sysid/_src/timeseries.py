@@ -101,6 +101,8 @@ def _resolve_signals(
       )
 
     canon_name, sig_type, width = resolved
+    if canon_name in result:
+      raise ValueError(f"Duplicate signal name '{canon_name}'.")
     result[canon_name] = (sig_type, np.arange(idx, idx + width))
     idx += width
 
@@ -343,6 +345,8 @@ class TimeSeries:
             f"Signal '{name}' must have positive width, got {width}."
         )
 
+      if name in signal_mapping_dict:
+        raise ValueError(f"Duplicate signal name '{name}'.")
       indices = np.arange(current_index, current_index + width)
       signal_mapping_dict[name] = (sig_type, indices)
       current_index += width
@@ -611,7 +615,7 @@ class TimeSeries:
     """
     np.savetxt(
         path,
-        np.concatenate([self.times[:, None], self.data], axis=1),
+        np.column_stack((self.times, self.data)),
         delimiter=",",
     )
 
@@ -790,29 +794,31 @@ class TimeSeries:
     data_shape = self.data.shape
     n_samples = len(self)
 
-    dt_stats = self.dt_statistics()
-    mean_dt = dt_stats["mean"]
-    min_dt = dt_stats["min"]
-    max_dt = dt_stats["max"]
+    dt_summary = "n/a"
+    if n_samples > 1:
+      dt_stats = self.dt_statistics()
+      mean_dt = dt_stats["mean"]
+      min_dt = dt_stats["min"]
+      max_dt = dt_stats["max"]
+      is_uniform = dt_stats["std"] / mean_dt < 0.01  # Less than 1% variation.
+      dt_summary = f"{mean_dt:.3g}" + (
+          " (uniform)"
+          if is_uniform
+          else f" (min={min_dt:.3g}, max={max_dt:.3g})"
+      )
 
-    is_uniform = dt_stats["std"] / mean_dt < 0.01  # Less than 1% variation.
-
-    # Calculate data range (min/max values).
-    data_min = np.min(self.data)
-    data_max = np.max(self.data)
-    data_range = f"[{data_min:.3g}, {data_max:.3g}]"
+    data_range = "n/a"
+    if self.data.size:
+      data_min = np.min(self.data)
+      data_max = np.max(self.data)
+      data_range = f"[{data_min:.3g}, {data_max:.3g}]"
 
     parts = [
         "TimeSeries(",
         f"  samples={n_samples}",
         f"  shape={data_shape}",
         f"  time_range=[{t_start:.3g}, {t_end:.3g}] (duration={duration:.3g})",
-        f"  dt={mean_dt:.3g}"
-        + (
-            " (uniform)"
-            if is_uniform
-            else f" (min={min_dt:.3g}, max={max_dt:.3g})"
-        ),
+        f"  dt={dt_summary}",
         f"  data_range={data_range}",
         f"  signal_mapping={self.signal_mapping}",
         ")",

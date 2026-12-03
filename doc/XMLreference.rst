@@ -545,6 +545,33 @@ adjust it properly through the XML.
    <https://github.com/google-deepmind/mujoco/blob/main/test/engine/testdata/actuation/actuator_group_disable.xml>`__
    and associated screen-capture on the right.
 
+.. _option-fricmix:
+
+:at:`fricmix`: :at-val:`[max, geometric, min], "max"`
+   Rule used to combine the friction coefficients of two colliding elements (geoms or flexes) with equal
+   :at:`priority`:
+
+   - :at-val:`max`: element-wise maximum :math:`\max(f_1, f_2)` (default).
+   - :at-val:`geometric`: element-wise geometric mean :math:`\sqrt{f_1 f_2}`.
+   - :at-val:`min`: element-wise minimum :math:`\min(f_1, f_2)`.
+
+   See :ref:`Contact parameters <CContact>`.
+
+.. _option-solmix:
+
+:at:`solmix`: :at-val:`[average, series], "average"`
+   Rule used to combine the :at:`solref` and :at:`solimp` parameters of two colliding elements (geoms or flexes) with
+   equal :at:`priority` (and compiled :ref:`pair <contact-pair>` elements whose :at:`solref` or :at:`solimp` is left
+   undefined); see :ref:`Contact parameters <solmixing>` for full mathematical details:
+
+   - :at-val:`average`: legacy element-wise arithmetic average for standard :at:`solref` and :at:`solimp`, and
+     element-wise minimum for direct or mixed-format :at:`solref` (default).
+   - :at-val:`series`: viscoelastic series compliance (softer surface dominates). Unifies standard and direct
+     :at:`solref` in :math:`(k, b)` space, combines stiffness via the harmonic mean, weights the damping ratio by each
+     surface's share of strain energy, averages deformation compliance :math:`R` (equivalently the *harmonic* mean of
+     :math:`d_0, d_\mathrm{w}`, preserving smooth :math:`d_0 = 0` contact onset), and averages the sigmoid shape
+     parameters (:math:`\text{width}`, :math:`\text{midpoint}`, :math:`\text{power}`) arithmetically.
+
 .. _option-flag:
 
 :el-prefix:`option/` |-| **flag** |?|
@@ -2901,7 +2928,8 @@ helps clarify the role of bodies and geoms in MuJoCo.
 
 :at:`priority`: :at-val:`int, "0"`
    The geom priority determines how the properties of two colliding geoms are combined to form the properties of the
-   contact. See :ref:`CContact`.
+   contact. This interacts with :ref:`option/fricmix <option-fricmix>` and :ref:`option/solmix <option-solmix>`.
+   See :ref:`CContact`.
 
 .. _body-geom-size:
 
@@ -2969,9 +2997,9 @@ helps clarify the role of bodies and geoms in MuJoCo.
    Contact friction parameters for dynamically generated contact pairs. The first number is the sliding friction, acting
    along both axes of the tangent plane. The second number is the torsional friction, acting around the contact normal.
    The third number is the rolling friction, acting around both axes of the tangent plane. The friction parameters for
-   the contact pair are combined depending on the priority attribute, as explained in :ref:`Contact
-   parameters <CContact>`. See the general :ref:`Contact<coContact>` section for descriptions of the semantics of this
-   attribute.
+   the contact pair are combined depending on :ref:`option/fricmix <option-fricmix>` and :at:`priority`, as explained in
+   :ref:`Contact parameters <CContact>`. See the general :ref:`Contact<coContact>` section for descriptions of the
+   semantics of this attribute.
 
 .. _body-geom-mass:
 
@@ -3003,7 +3031,8 @@ helps clarify the role of bodies and geoms in MuJoCo.
 .. _body-geom-solimp:
 
 :at:`solref`, :at:`solimp`
-   Constraint solver parameters for contact simulation. See :ref:`CSolver`.
+   Constraint solver parameters for contact simulation. Equal-priority pairs combine these parameters according to
+   :ref:`option/solmix <option-solmix>`. See :ref:`CSolver` and :ref:`Contact parameters <solmixing>`.
 
 .. _body-geom-margin:
 
@@ -5355,13 +5384,17 @@ can also represent different forms of mechanical coupling.
    :width: 400px
    :align: right
 
-This element creates a spatial tendon, which is a minimum-length path passing through specified via-points and
-wrapping around specified obstacle geoms. The objects along the path are defined with the sub-elements
-:ref:`site <spatial-site>` and :ref:`geom <spatial-geom>` below. One can also define :ref:`pulleys <spatial-pulley>`
-which split the path in multiple branches. Each branch of the tendon path must start and end with a site, and if it
-has multiple obstacle geoms they must be separated by sites - so as to avoid the need for an iterative solver at the
-tendon level. This example illustrates a multi-branch tendon acting as a finger extensor, with a counter-weight
-instead of an actuator: `tendon.xml <_static/tendon.xml>`__.
+This element creates a spatial tendon, which is a minimum-length path passing through specified via-points and wrapping
+around specified obstacle geoms. The objects along the path are defined with the sub-elements :ref:`site <spatial-site>`
+and :ref:`geom <spatial-geom>` below. One can also define :ref:`pulleys <spatial-pulley>` which split the path in
+multiple branches. Each branch of the tendon path must start and end with a site. Obstacle geoms are either separated by
+sites, or form a :ref:`wrapping chain<CWrapChain>` of consecutive cylinders; both cases are solved without an iterative
+solver at the tendon level. This example illustrates a multi-branch tendon acting as a finger extensor, with a
+counter-weight instead of an actuator: `tendon.xml <_static/tendon.xml>`__. See :ref:`Tendon wrapping<CWrap>` for an
+overview.
+
+A cylinder on a hinge can also act as a spool, which the tendon is anchored to and winds around by any number of turns,
+like the drum of a winch. See the :ref:`turns<spatial-geom-turns>` attribute of the geom sub-element.
 
 A second form of wrapping is where the tendon is constrained to pass *through* a geom rather than
 wrap around it. This is enabled automatically when a sidesite is specified and its position is inside the volume of
@@ -5375,9 +5408,9 @@ the obstacle geom.
 :ref:`material<tendon-spatial-material>` and :ref:`rgba<tendon-spatial-rgba>` attributes below. A special kind of
 visualization is used for unactuated 2-point tendons with :ref:`range<tendon-spatial-range>` or
 :ref:`springlength<tendon-spatial-springlength>` of the form :at-val:`[0 X]`, with positive X. Such tendons act like a
-cable, applying force only when stretched. Therefore when not stretched, they are drawn as a catenary of
-length X, as in the clip on the right of `this example model
-<https://github.com/google-deepmind/mujoco/blob/main/test/engine/testdata/catenary.xml>`__.
+:ref:`cable<geCable>`, applying force only when stretched (including damped cables, whose damper does not act while
+slack). Therefore when not stretched, they are drawn as a catenary of length X, as in the clip on the right of `this
+example model <https://github.com/google-deepmind/mujoco/blob/main/test/engine/testdata/catenary.xml>`__.
 
 .. _tendon-spatial-name:
 
@@ -5487,6 +5520,10 @@ length X, as in the clip on the right of `this example model
    range. If the tendon length is between the two values, the force is 0. If it is outside this range, the force behaves
    like a regular spring, with the rest-point corresponding to the nearest :at:`springlength` value. A deadband can be
    used to define tendons whose limits are enforced by springs rather than constraints.
+   |br| A spatial tendon with :at:`springlength` :at-val:`"0 L"`, :math:`L > 0`, is a :ref:`cable<geCable>`: its spring
+   and :ref:`damping<tendon-spatial-damping>` combine into a pull-only tension that vanishes when the tendon is shorter
+   than :math:`L`. Such a cable needs positive :ref:`stiffness<tendon-spatial-stiffness>`: without it, it applies no
+   force at all.
 
 .. _tendon-spatial-stiffness:
 
@@ -5585,6 +5622,14 @@ which is why we restrict the geom types allowed here to spheres and cylinders. T
 length for tendon wrapping purposes. If a sidesite is defined, and its position is inside the geom, then the tendon is
 constrained to pass through the geom instead of passing around it.
 
+.. _spatial-geom-wrapchain:
+
+**Wrapping chains:** Consecutive cylinder geoms with no sites between them form a *wrapping chain*, which models a
+tendon running over several idlers, each of which it can lift off. The cylinders must have parallel axes and stay in one
+plane, and each geom in a wrapping chain needs a :at:`sidesite` outside its cylinder, which selects the side of the geom
+that the tendon passes. See :ref:`Wrapping chains<CWrapChain>` and the :ref:`wrapping chain figure<CWrapChainFigure>`
+for the path, the requirements and the limitations.
+
 .. _spatial-geom-geom:
 
 :at:`geom`: :at-val:`string, required`
@@ -5616,6 +5661,32 @@ constrained to pass through the geom instead of passing around it.
    such that the endpoints do not cross this ray over the range of motion, typically near the middle of the wrapped
    arc. Specifying a side site is often needed in practice. If the side site is inside the geom, the tendon is
    constrained to pass through the interior of the geom.
+
+.. _spatial-geom-turns:
+
+:at:`turns`: :at-val:`real, optional`
+   If specified, the geom is a spool: a cylinder on a hinge joint that the tendon is anchored to and winds around by any
+   number of turns, like the drum of a winch. The last joint of the geom's body must be a hinge parallel to the axis of
+   the cylinder, and :at:`sidesite` cannot be specified. The site before the geom is the anchor. It must be in the body
+   of the geom and not on the axis of the cylinder. An anchor inside the cylinder is treated as on its surface while the
+   tendon is wound; when paid out, the tendon runs straight from the anchor, so the length jumps at payout by the
+   anchor's depth (put anchors on the surface). The element after the geom is either a site, the fairlead, which must be
+   in a body that the hinge does not move and stay outside the infinite cylinder, or the first idler of a
+   :ref:`wrapping chain<CWrapChain>` that starts at the spool and ends at the next site, where the idlers and the end
+   site must be in bodies that the hinge does not move. The tendon follows the surface
+   from the anchor around the cylinder and leaves it along the tangent to the fairlead, or along the common tangent to
+   the first idler it touches. The turns are counted around the fairlead, or around the center of the first idler (see
+   the :ref:`spool figure<CSpoolIdlerFigure>`). If the fairlead is displaced from the plane of the anchor along the axis
+   of the cylinder, the turns form a helix. Rotating the hinge winds the tendon on or pays it out, with a moment arm
+   equal to the radius of the cylinder. When all of it is paid out, the tendon starts straight from the anchor, and
+   winds the other way if the rotation continues. See :ref:`Spools<CSpool>` for details and limitations.
+
+   The value is the number of turns around the cylinder in the reference configuration ``qpos0``. It is positive if the
+   tendon, followed from the fairlead or the first idler to the anchor, turns around the hinge axis in the positive
+   direction (by the right-hand rule). Positive turns are therefore those which a positive rotation of the hinge winds
+   on, as in panel (a) of the :ref:`spool figure<CSpoolFigure>`. The path is the one with the nearest number of turns
+   that the positions of the anchor and of the fairlead or the first idler allow, so the value only has to be accurate
+   to within half a turn; 0 selects the shortest path.
 
 
 .. _spatial-pulley:
@@ -8980,18 +9051,20 @@ pipeline. These 3 sensors share some common properties:
    to geom-geom penetration) will be reported by :ref:`sensor/distance<sensor-distance>`.
    In order to determine collision properties of non-penetrating geom pairs, a positive :at:`cutoff` is required.
 
-:at:`geom1`, :at:`geom2`, :at:`body1`, :at:`body2`
-   For all 3 collision sensor types, the two colliding geoms can be specified explicitly using the :at:`geom1` and
-   :at:`geom2` attributes or implicitly, using :at:`body1`, :at:`body2`. In the latter case the sensor will iterate over
-   all geoms of the specified body or bodies (mixed specification like :at:`geom1`, :at:`body2` are allowed), and
-   select the collision with the smallest signed distance.
+:at:`geom1`, :at:`geom2`, :at:`body1`, :at:`body2`, :at:`site1`, :at:`site2`
+   For all 3 collision sensor types, each colliding shape can be specified explicitly using :at:`geom1`/:at:`geom2` or
+   :at:`site1`/:at:`site2`, or implicitly using :at:`body1`/:at:`body2`. In the body case the sensor iterates over all
+   geoms of the specified body or bodies (mixed specifications like :at:`geom1`, :at:`site2` or :at:`body1`, :at:`site2`
+   are allowed), and selects the pair with the smallest signed distance. Sites must be compact convex shapes (sphere,
+   capsule, ellipsoid, cylinder, box, or mesh) and cannot be paired with hfield or SDF geoms. Pairs involving a site
+   always use native CCD, even when :ref:`nativeccd<option-flag-nativeccd>` is disabled.
 
 .. _sensor-distance:
 
 :el-prefix:`sensor/` |-| **distance** |*|
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 
-This element creates a sensor that returns the smallest signed distance between the surfaces of two geoms.
+This element creates a sensor that returns the smallest signed distance between the surfaces of two geoms or sites.
 See :ref:`collision-sensors` for more details about sensors of this type.
 
 .. _sensor-distance-cutoff:
@@ -9004,22 +9077,32 @@ See :ref:`collision-sensors` for more details about sensors of this type.
 .. _sensor-distance-geom1:
 
 :at:`geom1`: :at-val:`string, optional`
-   Name of the first geom. Exactly one of (:at:`geom1`, :at:`body1`) must be specified.
+   Name of the first geom. Exactly one of (:at:`geom1`, :at:`body1`, :at:`site1`) must be specified.
 
 .. _sensor-distance-geom2:
 
 :at:`geom2`: :at-val:`string, optional`
-   Name of the second geom. Exactly one of (:at:`geom2`, :at:`body2`) must be specified.
+   Name of the second geom. Exactly one of (:at:`geom2`, :at:`body2`, :at:`site2`) must be specified.
 
 .. _sensor-distance-body1:
 
 :at:`body1`: :at-val:`string, optional`
-   Name of the first body. Exactly one of (:at:`geom1`, :at:`body1`) must be specified.
+   Name of the first body. Exactly one of (:at:`geom1`, :at:`body1`, :at:`site1`) must be specified.
 
 .. _sensor-distance-body2:
 
 :at:`body2`: :at-val:`string, optional`
-   Name of the second body. Exactly one of (:at:`geom2`, :at:`body2`) must be specified.
+   Name of the second body. Exactly one of (:at:`geom2`, :at:`body2`, :at:`site2`) must be specified.
+
+.. _sensor-distance-site1:
+
+:at:`site1`: :at-val:`string, optional`
+   Name of the first site. Exactly one of (:at:`geom1`, :at:`body1`, :at:`site1`) must be specified.
+
+.. _sensor-distance-site2:
+
+:at:`site2`: :at-val:`string, optional`
+   Name of the second site. Exactly one of (:at:`geom2`, :at:`body2`, :at:`site2`) must be specified.
 
 .. _sensor-distance-name:
 
@@ -9059,22 +9142,32 @@ See :ref:`collision-sensors` for more details about sensors of this type.
 .. _sensor-normal-geom1:
 
 :at:`geom1`: :at-val:`string, optional`
-   Name of the first geom. Exactly one of (:at:`geom1`, :at:`body1`) must be specified.
+   Name of the first geom. Exactly one of (:at:`geom1`, :at:`body1`, :at:`site1`) must be specified.
 
 .. _sensor-normal-geom2:
 
 :at:`geom2`: :at-val:`string, optional`
-   Name of the second geom. Exactly one of (:at:`geom2`, :at:`body2`) must be specified.
+   Name of the second geom. Exactly one of (:at:`geom2`, :at:`body2`, :at:`site2`) must be specified.
 
 .. _sensor-normal-body1:
 
 :at:`body1`: :at-val:`string, optional`
-   Name of the first body. Exactly one of (:at:`geom1`, :at:`body1`) must be specified.
+   Name of the first body. Exactly one of (:at:`geom1`, :at:`body1`, :at:`site1`) must be specified.
 
 .. _sensor-normal-body2:
 
 :at:`body2`: :at-val:`string, optional`
-   Name of the second body. Exactly one of (:at:`geom2`, :at:`body2`) must be specified.
+   Name of the second body. Exactly one of (:at:`geom2`, :at:`body2`, :at:`site2`) must be specified.
+
+.. _sensor-normal-site1:
+
+:at:`site1`: :at-val:`string, optional`
+   Name of the first site. Exactly one of (:at:`geom1`, :at:`body1`, :at:`site1`) must be specified.
+
+.. _sensor-normal-site2:
+
+:at:`site2`: :at-val:`string, optional`
+   Name of the second site. Exactly one of (:at:`geom2`, :at:`body2`, :at:`site2`) must be specified.
 
 .. _sensor-normal-name:
 
@@ -9115,22 +9208,32 @@ See :ref:`collision-sensors` for more details about sensors of this type.
 .. _sensor-fromto-geom1:
 
 :at:`geom1`: :at-val:`string, optional`
-   Name of the first geom. Exactly one of (:at:`geom1`, :at:`body1`) must be specified.
+   Name of the first geom. Exactly one of (:at:`geom1`, :at:`body1`, :at:`site1`) must be specified.
 
 .. _sensor-fromto-geom2:
 
 :at:`geom2`: :at-val:`string, optional`
-   Name of the second geom. Exactly one of (:at:`geom2`, :at:`body2`) must be specified.
+   Name of the second geom. Exactly one of (:at:`geom2`, :at:`body2`, :at:`site2`) must be specified.
 
 .. _sensor-fromto-body1:
 
 :at:`body1`: :at-val:`string, optional`
-   Name of the first body. Exactly one of (:at:`geom1`, :at:`body1`) must be specified.
+   Name of the first body. Exactly one of (:at:`geom1`, :at:`body1`, :at:`site1`) must be specified.
 
 .. _sensor-fromto-body2:
 
 :at:`body2`: :at-val:`string, optional`
-   Name of the second body. Exactly one of (:at:`geom2`, :at:`body2`) must be specified.
+   Name of the second body. Exactly one of (:at:`geom2`, :at:`body2`, :at:`site2`) must be specified.
+
+.. _sensor-fromto-site1:
+
+:at:`site1`: :at-val:`string, optional`
+   Name of the first site. Exactly one of (:at:`geom1`, :at:`body1`, :at:`site1`) must be specified.
+
+.. _sensor-fromto-site2:
+
+:at:`site2`: :at-val:`string, optional`
+   Name of the second site. Exactly one of (:at:`geom2`, :at:`body2`, :at:`site2`) must be specified.
 
 .. _sensor-fromto-name:
 

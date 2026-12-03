@@ -51,9 +51,22 @@ void mj_assignFriction(const mjModel* m, mjtNum* target, const mjtNum* source);
 // assign/override geom margin
 mjtNum mj_assignMargin(const mjModel* m, mjtNum source);
 
+// mix 3D contact friction according to fricmix rule
+void mj_mixFriction(mjtNum fri[3], const mjtNum friction1[3], const mjtNum friction2[3],
+                    int fricmix);
+
+// mix contact solver reference parameters according to solmix rule
+void mj_mixSolRef(mjtNum solref[mjNREF], const mjtNum solref1[mjNREF],
+                  const mjtNum solref2[mjNREF], int solmix);
+
+// mix contact solver impedance parameters according to solmix rule
+void mj_mixSolImp(mjtNum solimp[mjNIMP], const mjtNum solimp1[mjNIMP],
+                  const mjtNum solimp2[mjNIMP], int solmix);
+
 // compute contact condim, solref, solimp, friction, adhesion
-void mj_contactParam(const mjModel* m, int* condim, mjtNum* solref, mjtNum* solimp,
-                     mjtNum* friction, mjtNum* adhesion, int g1, int g2, int f1, int f2);
+MJAPI void mj_contactParam(const mjModel* m, int* condim, mjtNum* solref,
+                           mjtNum* solimp, mjtNum* friction, mjtNum* adhesion,
+                           int g1, int g2, int f1, int f2);
 
 // add contact to d->contact list; return 0 if success; 1 if buffer full
 MJAPI int mj_addContact(const mjModel* m, mjData* d, const mjContact* con);
@@ -87,6 +100,12 @@ MJAPI int mj_contactJacobian(const mjModel* m, mjData* d, const mjContact* con, 
                              mjtNum* jacdifp, mjtNum* jacdifr,
                              mjtNum* jac1p, mjtNum* jac2p,
                              mjtNum* jac1r, mjtNum* jac2r, int* chain);
+
+// compute contact Jacobian (or count NV only when jacdifp == NULL) from precomputed bodies/weights
+// (negative weights for side 0, positive for side 1)
+int mj_contactJacobianBodies(const mjModel* m, mjData* d, const mjContact* con, int dim,
+                             int nb, const int* bid, const mjtNum* bweight,
+                             mjtNum* jacdifp, mjtNum* jacdifr, int* chain);
 
 
 //------------------------ parameter computation/extraction ----------------------------------------

@@ -220,6 +220,11 @@ enum solver : mjtSolver {
   Newton   = mjSOL_NEWTON
 }
 
+enum solmix : mjtSolMix {
+  average     = mjSOLMIX_AVERAGE
+  series      = mjSOLMIX_SERIES
+}
+
 enum equality : mjtEq {
   connect      = mjEQ_CONNECT
   weld         = mjEQ_WELD
@@ -459,6 +464,12 @@ enum flexself : mjtFlexSelf {
   auto     = mjFLEXSELF_AUTO
 }
 
+enum fricmix : mjtFricMix {
+  max       = mjFRICMIX_MAX
+  geometric = mjFRICMIX_GEOMETRIC
+  min       = mjFRICMIX_MIN
+}
+
 enum elastic2d {
   none      = 0
   bend      = 1
@@ -646,6 +657,8 @@ element option : mjOption {
   sdf_iterations     : int = 10
   sdf_initpoints     : int = 40
   actuatorgroupdisable : int[] (reading=custom)   # bits of disableactuator
+  fricmix            : enum<fricmix> = max
+  solmix             : enum<solmix> = average
   child flag ?
 }
 
@@ -1375,6 +1388,7 @@ element spatial_site (xml=site) {
 element spatial_geom (xml=geom) {
   geom               : ref<geom> (required)
   sidesite           : ref<site>
+  turns              : double (dim=1)  # turns around a spool in qpos0, makes the geom a spool
 }
 
 # read via the mjs_wrapPulley constructor: attributes are arguments
@@ -2026,38 +2040,44 @@ element insidesite : mjsSensor (output=custom) {
 
 element distance : mjsSensor (output=L) {
   use sensor_base
-  exclusive geom1 body1
-  oneof geom1 body1
-  exclusive geom2 body2
-  oneof geom2 body2
+  exclusive geom1 body1 site1
+  oneof geom1 body1 site1
+  exclusive geom2 body2 site2
+  oneof geom2 body2 site2
   geom1              : ref<geom>
   geom2              : ref<geom>
   body1              : ref<body>
   body2              : ref<body>
+  site1              : ref<site>
+  site2              : ref<site>
 }
 
 element normal : mjsSensor (output=1) {
   use sensor_base
-  exclusive geom1 body1
-  oneof geom1 body1
-  exclusive geom2 body2
-  oneof geom2 body2
+  exclusive geom1 body1 site1
+  oneof geom1 body1 site1
+  exclusive geom2 body2 site2
+  oneof geom2 body2 site2
   geom1              : ref<geom>
   geom2              : ref<geom>
   body1              : ref<body>
   body2              : ref<body>
+  site1              : ref<site>
+  site2              : ref<site>
 }
 
 element fromto : mjsSensor (output=L) {
   use sensor_base
-  exclusive geom1 body1
-  oneof geom1 body1
-  exclusive geom2 body2
-  oneof geom2 body2
+  exclusive geom1 body1 site1
+  oneof geom1 body1 site1
+  exclusive geom2 body2 site2
+  oneof geom2 body2 site2
   geom1              : ref<geom>
   geom2              : ref<geom>
   body1              : ref<body>
   body2              : ref<body>
+  site1              : ref<site>
+  site2              : ref<site>
 }
 
 element sensor_contact : mjsSensor (xml=contact, output=custom) {

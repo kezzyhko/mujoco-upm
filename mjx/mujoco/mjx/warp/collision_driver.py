@@ -43,13 +43,11 @@ _cb = mjwp_types.Callback(
     **{f.name: None for f in dataclasses.fields(mjwp_types.Callback) if f.init}
 )
 
-
 @ffi.format_args_for_warp
 def _collision_shim(
     # Model
     nworld: int,
     block_dim: mjwp_types.BlockDim,
-    body_weldid: wp.array[int],
     bvh_child: wp.array[wp.vec2i],
     bvh_nodeid: wp.array[int],
     flex_activelayers: wp.array[int],
@@ -185,9 +183,11 @@ def _collision_shim(
     opt__deterministic: int,
     opt__disableflags: int,
     opt__enableflags: int,
+    opt__fricmix: int,
     opt__integrator: int,
     opt__sdf_initpoints: int,
     opt__sdf_iterations: int,
+    opt__solmix: int,
     opt__warn_overflow: int,
     # Data
     naccdmax: int,
@@ -232,7 +232,6 @@ def _collision_shim(
   _d.efc = _e
   _d.contact = _c
   _m.block_dim = block_dim
-  _m.body_weldid = body_weldid
   _m.bvh_child = bvh_child
   _m.bvh_nodeid = bvh_nodeid
   _m.flex_activelayers = flex_activelayers
@@ -355,9 +354,11 @@ def _collision_shim(
   _m.opt.deterministic = opt__deterministic
   _m.opt.disableflags = opt__disableflags
   _m.opt.enableflags = opt__enableflags
+  _m.opt.fricmix = opt__fricmix
   _m.opt.integrator = opt__integrator
   _m.opt.sdf_initpoints = opt__sdf_initpoints
   _m.opt.sdf_iterations = opt__sdf_iterations
+  _m.opt.solmix = opt__solmix
   _m.opt.warn_overflow = opt__warn_overflow
   _m.pair_adhesion = pair_adhesion
   _m.pair_dim = pair_dim
@@ -561,7 +562,6 @@ def _collision_jax_impl(m: types.Model, d: types.Data):
   out = jf(
       d.qpos.shape[0],
       m._impl.block_dim,
-      m.body_weldid,
       m._impl.bvh_child,
       m._impl.bvh_nodeid,
       m._impl.flex_activelayers,
@@ -697,9 +697,11 @@ def _collision_jax_impl(m: types.Model, d: types.Data):
       m.opt._impl.deterministic,
       m.opt.disableflags,
       m.opt.enableflags,
+      m.opt.fricmix,
       m.opt.integrator,
       m.opt._impl.sdf_initpoints,
       m.opt._impl.sdf_iterations,
+      m.opt.solmix,
       m.opt._impl.warn_overflow,
       d._impl.naccdmax,
       d._impl.naconmax,

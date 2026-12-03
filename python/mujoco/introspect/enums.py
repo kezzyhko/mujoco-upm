@@ -252,6 +252,7 @@ ENUMS: Mapping[str, EnumDecl] = dict([
              ('mjWRAP_SITE', 3),
              ('mjWRAP_SPHERE', 4),
              ('mjWRAP_CYLINDER', 5),
+             ('mjWRAP_SPOOL', 6),
          ]),
      )),
     ('mjtTrn',
@@ -538,6 +539,25 @@ ENUMS: Mapping[str, EnumDecl] = dict([
              ('mjFLEXSELF_BVH', 2),
              ('mjFLEXSELF_SAP', 3),
              ('mjFLEXSELF_AUTO', 4),
+         ]),
+     )),
+    ('mjtFricMix',
+     EnumDecl(
+         name='mjtFricMix',
+         declname='enum mjtFricMix',
+         values=dict([
+             ('mjFRICMIX_MAX', 0),
+             ('mjFRICMIX_GEOMETRIC', 1),
+             ('mjFRICMIX_MIN', 2),
+         ]),
+     )),
+    ('mjtSolMix',
+     EnumDecl(
+         name='mjtSolMix',
+         declname='enum mjtSolMix',
+         values=dict([
+             ('mjSOLMIX_AVERAGE', 0),
+             ('mjSOLMIX_SERIES', 1),
          ]),
      )),
     ('mjtSDFType',

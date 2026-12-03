@@ -846,6 +846,18 @@ struct MjOption {
   void set_sdf_iterations(int value) {
     ptr_->sdf_iterations = value;
   }
+  int fricmix() const {
+    return ptr_->fricmix;
+  }
+  void set_fricmix(int value) {
+    ptr_->fricmix = value;
+  }
+  int solmix() const {
+    return ptr_->solmix;
+  }
+  void set_solmix(int value) {
+    ptr_->solmix = value;
+  }
 
  private:
   mjOption* ptr_;
@@ -1886,6 +1898,15 @@ struct MjvGLCamera {
   }
   void set_orthographic(int value) {
     ptr_->orthographic = value;
+  }
+  int projection() const {
+    return ptr_->projection;
+  }
+  void set_projection(int value) {
+    ptr_->projection = value;
+  }
+  emscripten::val distortion() const {
+    return emscripten::val(emscripten::typed_memory_view(8, ptr_->distortion));
   }
 
  private:
@@ -3675,6 +3696,12 @@ struct MjsWrap {
   void set_type(mjtWrap value) {
     ptr_->type = value;
   }
+  double turns() const {
+    return ptr_->turns;
+  }
+  void set_turns(double value) {
+    ptr_->turns = value;
+  }
   mjString info() const {
     return (ptr_ && ptr_->info) ? *(ptr_->info) : "";
   }
@@ -5148,6 +5175,12 @@ struct MjModel {
   }
   emscripten::val flexedge_invweight0() const {
     return emscripten::val(emscripten::typed_memory_view(ptr_->nflexedge, ptr_->flexedge_invweight0));
+  }
+  emscripten::val flexvert_weight0() const {
+    return emscripten::val(emscripten::typed_memory_view(ptr_->nflexvert, ptr_->flexvert_weight0));
+  }
+  emscripten::val flexelem_weight0() const {
+    return emscripten::val(emscripten::typed_memory_view(ptr_->nflexelem, ptr_->flexelem_weight0));
   }
   emscripten::val flex_radius() const {
     return emscripten::val(emscripten::typed_memory_view(ptr_->nflex, ptr_->flex_radius));
@@ -6996,6 +7029,12 @@ struct MjData {
   void set_nefmcon(int value) {
     ptr_->nefmcon = value;
   }
+  int nefmconK() const {
+    return ptr_->nefmconK;
+  }
+  void set_nefmconK(int value) {
+    ptr_->nefmconK = value;
+  }
   int nefmT() const {
     return ptr_->nefmT;
   }
@@ -7614,6 +7653,9 @@ struct MjData {
   }
   emscripten::val efm_con_val() const {
     return emscripten::val(emscripten::typed_memory_view(ptr_->nefmcon, ptr_->efm_con_val));
+  }
+  emscripten::val efm_conK() const {
+    return emscripten::val(emscripten::typed_memory_view(ptr_->nefmconK, ptr_->efm_conK));
   }
   emscripten::val efm_L() const {
     return emscripten::val(emscripten::typed_memory_view(ptr_->nefmL, ptr_->efm_L));

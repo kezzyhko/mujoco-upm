@@ -110,10 +110,15 @@ MJAPI int mj_jacDifPair(const mjModel* m, const mjData* d, int* chain,
                         mjtNum* jac1r, mjtNum* jac2r, mjtNum* jacdifr,
                         int issparse, int flg_skipcommon);
 
+// sort dynamic welded bodies by tree_dofadr and merge duplicates (summing weights when non-NULL);
+// return unique count if all distinct welded bodies lie in distinct trees and fit in maxn, else -1
+int mj_jacDisjointBodies(const mjModel* m, int n, const int* body, const mjtNum* weight,
+                         int* out_bw, mjtNum* out_w, int maxn);
+
 // dense or sparse weighted sum of multiple body Jacobians at same point
-int mj_jacSum(const mjModel* m, mjData* d, int* chain,
-              int n, const int* body, const mjtNum* weight,
-              const mjtNum point[3], mjtNum* jacp, mjtNum* jacr, int flg_rot);
+MJAPI int mj_jacSum(const mjModel* m, mjData* d, int* chain,
+                    int n, const int* body, const mjtNum* weight,
+                    const mjtNum point[3], mjtNum* jacp, mjtNum* jacr, int flg_rot);
 
 // compute bodies and weights of one side of a contact, return number of bodies
 //   the weights interpolate the side at the contact point; weight can be NULL
@@ -197,6 +202,11 @@ MJAPI void mj_contactForce(const mjModel* m, const mjData* d, int id, mjtNum res
 
 // count the number of length limit violations for tendon i (0, 1 or 2)
 int tendonLimit(const mjModel* m, const mjtNum* ten_length, int i);
+
+// cable (spatial tendon i with spring range [0, L], L > 0): pull-only spring-damper forces and
+// tension derivatives w.r.t. length and velocity (all outputs optional); return 0 if not a cable
+MJAPI int mj_tendonCable(const mjModel* m, const mjData* d, int i, mjtNum* frc,
+                         mjtNum* frc_spring, mjtNum* frc_damper, mjtNum* dTdx, mjtNum* dTdv);
 
 // compute spring and damper forces along tendon i, zero when disabled
 void mj_tendonSpringDamper(const mjModel* m, const mjData* d, int i,

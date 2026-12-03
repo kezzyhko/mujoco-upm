@@ -4848,5 +4848,94 @@ TEST_F(XMLWriterTest, MeshFaceTexcoordSameCountPreservesMapping) {
   mj_deleteSpec(spec);
 }
 
+TEST_F(XMLWriterTest, FricMixRoundTrip) {
+  struct Case {
+    const char* attr;
+    mjtFricMix expected;
+    bool authored_present;
+    bool compiled_present;
+  };
+  const Case cases[] = {
+      {"max", mjFRICMIX_MAX, true, false},
+      {"geometric", mjFRICMIX_GEOMETRIC, true, true},
+      {"min", mjFRICMIX_MIN, true, true},
+  };
+  for (const auto& c : cases) {
+    std::string xml = std::string("<mujoco><option fricmix=\"") + c.attr +
+                      "\"/><worldbody><geom size=\".1\"/></worldbody></mujoco>";
+    std::array<char, 1024> error;
+    mjSpec* spec =
+        mj_parseXMLString(xml.c_str(), nullptr, error.data(), error.size());
+    ASSERT_THAT(spec, NotNull()) << error.data();
+    mjModel* model = mj_compile(spec, nullptr);
+    ASSERT_THAT(model, NotNull()) << mjs_getError(spec);
+    EXPECT_EQ(model->opt.fricmix, c.expected);
+
+    // authored round-trip (savecompiled = 0)
+    spec->compiler.savecompiled = 0;
+    std::string saved_authored = SaveToString(spec);
+    std::string needle = std::string("fricmix=\"") + c.attr + "\"";
+    if (c.authored_present) {
+      EXPECT_THAT(saved_authored, HasSubstr(needle));
+    }
+    MjModelPtr reloaded_authored =
+        LoadModelFromString(saved_authored, error.data(), error.size());
+    ASSERT_THAT(reloaded_authored.get(), NotNull()) << error.data();
+    EXPECT_EQ(reloaded_authored->opt.fricmix, c.expected);
+
+    // compiled round-trip (savecompiled = 1)
+    std::string saved_compiled = SaveAndReadXml(model);
+    if (c.compiled_present) {
+      EXPECT_THAT(saved_compiled, HasSubstr(needle));
+    } else {
+      EXPECT_THAT(saved_compiled, Not(HasSubstr("fricmix=")));
+    }
+    MjModelPtr reloaded_compiled =
+        LoadModelFromString(saved_compiled, error.data(), error.size());
+    ASSERT_THAT(reloaded_compiled.get(), NotNull()) << error.data();
+    EXPECT_EQ(reloaded_compiled->opt.fricmix, c.expected);
+
+    mj_deleteModel(model);
+    mj_deleteSpec(spec);
+  }
+}
+
+TEST_F(XMLWriterTest, OptionSolMixRoundTrip) {
+  std::array<char, 1024> error;
+
+  // Default average is omitted from saved XML
+  MjModelPtr m_default =
+      LoadModelFromString("<mujoco/>", error.data(), error.size());
+  ASSERT_THAT(m_default.get(), NotNull()) << error.data();
+  EXPECT_EQ(m_default->opt.solmix, mjSOLMIX_AVERAGE);
+  EXPECT_THAT(SaveAndReadXml(m_default.get()), Not(HasSubstr("solmix")));
+
+  // Non-default series is emitted and round-trips through authored & compiled
+  // save
+  mjSpec* spec = mj_parseXMLString("<mujoco><option solmix='series'/></mujoco>",
+                                   nullptr, error.data(), error.size());
+  ASSERT_THAT(spec, NotNull()) << error.data();
+  EXPECT_EQ(spec->option.solmix, mjSOLMIX_SERIES);
+
+  spec->compiler.savecompiled = 0;
+  std::string saved_uncompiled = SaveToString(spec);
+  EXPECT_THAT(saved_uncompiled, HasSubstr("solmix=\"series\""));
+
+  spec->compiler.savecompiled = 1;
+  mjModel* model = mj_compile(spec, nullptr);
+  ASSERT_THAT(model, NotNull()) << mjs_getError(spec);
+  EXPECT_EQ(model->opt.solmix, mjSOLMIX_SERIES);
+  std::string saved_compiled = SaveToString(spec);
+  EXPECT_THAT(saved_compiled, HasSubstr("solmix=\"series\""));
+
+  MjModelPtr reloaded =
+      LoadModelFromString(saved_compiled.c_str(), error.data(), error.size());
+  ASSERT_THAT(reloaded.get(), NotNull()) << error.data();
+  EXPECT_EQ(reloaded->opt.solmix, mjSOLMIX_SERIES);
+
+  mj_deleteModel(model);
+  mj_deleteSpec(spec);
+}
+
 }  // namespace
 }  // namespace mujoco

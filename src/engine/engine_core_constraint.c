@@ -158,10 +158,153 @@ static int arenaAllocEfc(const mjModel* m, mjData* d) {
   return 1;
 }
 
+
+// mix 3D contact friction according to fricmix rule
+void mj_mixFriction(mjtNum fri[3], const mjtNum friction1[3], const mjtNum friction2[3],
+                    int fricmix) {
+  for (int i=0; i < 3; i++) {
+    switch ((mjtFricMix) fricmix) {
+    case mjFRICMIX_MAX:
+    default:
+      fri[i] = mju_max(friction1[i], friction2[i]);
+      break;
+    case mjFRICMIX_GEOMETRIC: {
+      mjtNum fri1 = friction1[i] > 0 ? friction1[i] : 0;
+      mjtNum fri2 = friction2[i] > 0 ? friction2[i] : 0;
+      fri[i] = mju_sqrt(fri1*fri2);
+      break;
+    }
+    case mjFRICMIX_MIN:
+      fri[i] = mju_min(friction1[i], friction2[i]);
+      break;
+    }
+  }
+}
+
+
+// mix contact solver reference parameters according to solmix rule
+void mj_mixSolRef(mjtNum solref[mjNREF], const mjtNum solref1[mjNREF],
+                  const mjtNum solref2[mjNREF], int solmix) {
+  mjtNum r10 = solref1[0], r11 = solref1[1];
+  mjtNum r20 = solref2[0], r21 = solref2[1];
+
+  switch ((mjtSolMix) solmix) {
+  case mjSOLMIX_SERIES: {
+    int std1 = (r10 > 0 && r11 > 0);
+    int std2 = (r20 > 0 && r21 > 0);
+    int dir1 = (r10 <= 0 && r11 <= 0);
+    int dir2 = (r20 <= 0 && r21 <= 0);
+
+    // valid standard, direct, or mixed inputs; malformed mixed-sign falls through to legacy
+    if ((std1 || dir1) && (std2 || dir2)) {
+      // pure-damper edge cases (k1 == 0 or k2 == 0; standard always has k > 0)
+      int k1_zero = (dir1 && r10 == 0);
+      int k2_zero = (dir2 && r20 == 0);
+      if (k1_zero || k2_zero) {
+        mjtNum b;
+        if (k1_zero && k2_zero) {
+          mjtNum b1 = -r11;
+          mjtNum b2 = -r21;
+          if (b1 > 0 && b2 > 0) {
+            mjtNum lo = mju_min(b1, b2);
+            mjtNum hi = mju_max(b1, b2);
+            b = lo / (0.5*(1 + lo/hi));
+          } else {
+            b = 0;
+          }
+        } else {
+          b = k1_zero ? -r11 : -r21;
+        }
+        solref[0] = 0;
+        solref[1] = (b > 0) ? -b : 0;
+        return;
+      }
+
+      // positive stiffness on both sides: s_i = 1 / sqrt(k_i), z_i = damping ratio
+      mjtNum s1 = std1 ? r10*r11 : 1 / mju_sqrt(-r10);
+      mjtNum s2 = std2 ? r20*r21 : 1 / mju_sqrt(-r20);
+      mjtNum z1 = std1 ? r11 : 0.5*(-r11)*s1;
+      mjtNum z2 = std2 ? r21 : 0.5*(-r21)*s2;
+      mjtNum smax = mju_max(s1, s2);
+      if (smax > 0) {
+        mjtNum u1 = s1 / smax;
+        mjtNum u2 = s2 / smax;
+        mjtNum c1 = u1*u1;
+        mjtNum c2 = u2*u2;
+        mjtNum csum = c1 + c2;
+        mjtNum zeta = (c1*z1 + c2*z2) / csum;
+        mjtNum s = smax*mju_sqrt(0.5*csum);
+
+        // stay in standard format when both inputs are standard (preserves refsafe clamping)
+        if (std1 && std2) {
+          solref[0] = s / zeta;
+          solref[1] = zeta;
+        } else {
+          mjtNum inv_s = 1 / s;
+          mjtNum b = 2*inv_s*zeta;
+          solref[0] = -(inv_s*inv_s);
+          solref[1] = (b > 0) ? -b : 0;
+        }
+        return;
+      }
+    }
+    break;
+  }
+
+  case mjSOLMIX_AVERAGE:
+  default:
+    break;
+  }
+
+  // legacy average (standard) / min (direct or mixed)
+  if (r10 > 0 && r20 > 0) {
+    solref[0] = 0.5*(r10 + r20);
+    solref[1] = 0.5*(r11 + r21);
+  } else {
+    solref[0] = mju_min(r10, r20);
+    solref[1] = mju_min(r11, r21);
+  }
+}
+
+
+// mix contact solver impedance parameters according to solmix rule
+void mj_mixSolImp(mjtNum solimp[mjNIMP], const mjtNum solimp1[mjNIMP],
+                  const mjtNum solimp2[mjNIMP], int solmix) {
+  switch ((mjtSolMix) solmix) {
+  case mjSOLMIX_SERIES:
+    // d0 and dw: harmonic mean (average of series compliances R = (1-d)/d)
+    for (int i=0; i < 2; i++) {
+      mjtNum d1 = solimp1[i];
+      mjtNum d2 = solimp2[i];
+      if (d1 > 0 && d2 > 0) {
+        mjtNum lo = mju_min(d1, d2);
+        mjtNum hi = mju_max(d1, d2);
+        solimp[i] = lo / (0.5*(1 + lo/hi));
+      } else {
+        solimp[i] = 0;
+      }
+    }
+
+    // shape parameters (width, midpoint, power): arithmetic average
+    for (int i=2; i < mjNIMP; i++) {
+      solimp[i] = 0.5*(solimp1[i] + solimp2[i]);
+    }
+    return;
+
+  case mjSOLMIX_AVERAGE:
+  default:
+    for (int i=0; i < mjNIMP; i++) {
+      solimp[i] = 0.5*(solimp1[i] + solimp2[i]);
+    }
+    return;
+  }
+}
+
+
 // compute contact condim, solref, solimp, friction, adhesion
 void mj_contactParam(const mjModel* m, int* condim, mjtNum* solref, mjtNum* solimp,
                      mjtNum* friction, mjtNum* adhesion, int g1, int g2, int f1, int f2) {
-  mjtNum fri[3];
+  mjtNum fri[3] = {0, 0, 0};
 
   // get parameters from geom1 or flex1
   int priority1 =           (f1 < 0) ? m->geom_priority[g1]     : m->flex_priority[f1];
@@ -203,29 +346,14 @@ void mj_contactParam(const mjModel* m, int* condim, mjtNum* solref, mjtNum* soli
     // condim: max
     *condim = mjMAX(condim1, condim2);
 
-    // reference standard: average
-    if (solref1[0] > 0 && solref2[0] > 0) {
-      for (int i=0; i < mjNREF; i++) {
-        solref[i] = 0.5*(solref1[i] + solref2[i]);
-      }
-    }
+    // reference
+    mj_mixSolRef(solref, solref1, solref2, m->opt.solmix);
 
-    // reference direct: min
-    else {
-      for (int i=0; i < mjNREF; i++) {
-        solref[i] = mju_min(solref1[i], solref2[i]);
-      }
-    }
+    // impedance
+    mj_mixSolImp(solimp, solimp1, solimp2, m->opt.solmix);
 
-    // impedance: average
-    for (int i=0; i < mjNIMP; i++) {
-      solimp[i] = 0.5*(solimp1[i] + solimp2[i]);
-    }
-
-    // friction: max
-    for (int i=0; i < 3; i++) {
-      fri[i] = mju_max(friction1[i], friction2[i]);
-    }
+    // friction: mix according to fricmix
+    mj_mixFriction(fri, friction1, friction2, m->opt.fricmix);
   }
 
   // unpack 5D friction
@@ -1471,7 +1599,39 @@ static inline int contactSingleBody(const mjModel* m, const mjContact* con, int 
 }
 
 
-// compute Jacobian for contact, return number of DOFs affected
+static inline int contactPairNnz(const mjModel* m, int b1, int b2);
+static int mj_jacSumCount(const mjModel* m, mjData* d, int* chain, int n, const int* body);
+
+
+// compute contact Jacobian (or count NV only when jacdifp == NULL) from precomputed bodies/weights
+// (negative weights for side 0, positive for side 1)
+int mj_contactJacobianBodies(const mjModel* m, mjData* d, const mjContact* con, int dim,
+                             int nb, const int* bid, const mjtNum* bweight,
+                             mjtNum* jacdifp, mjtNum* jacdifr, int* chain) {
+  // no relative dofs: return 0
+  if (!nb || noDofs(m, bid, nb)) {
+    return 0;
+  }
+  if (!jacdifp) {
+    return mj_isSparse(m) ? mj_jacSumCount(m, d, chain, nb, bid) : m->nv;
+  }
+
+  // combine weighted Jacobians
+  int rot = (dim > 3 && jacdifr);
+  int NV = mj_jacSum(m, d, chain, nb, bid, bweight, con->pos, jacdifp, jacdifr, rot);
+  if (NV > 0) {
+    for (int side = 0; side < 2; side++) {
+      if (con->flex[side] >= 0 && mj_rodHasTwist(m, con->flex[side])) {
+        mj_rodContactJac(m, d, con, side, NV, mj_isSparse(m) ? chain : NULL,
+                         jacdifp, rot ? jacdifr : NULL);
+      }
+    }
+  }
+  return NV;
+}
+
+
+// compute Jacobian for contact (or count NV only when jacdifp == NULL), return number of DOFs
 int mj_contactJacobian(const mjModel* m, mjData* d, const mjContact* con, int dim,
                        mjtNum* jacdifp, mjtNum* jacdifr,
                        mjtNum* jac1p, mjtNum* jac2p,
@@ -1482,6 +1642,9 @@ int mj_contactJacobian(const mjModel* m, mjData* d, const mjContact* con, int di
     // no relative dofs: return 0
     if (noDofs(m, body, 2)) {
       return 0;
+    }
+    if (!jacdifp) {
+      return mj_isSparse(m) ? contactPairNnz(m, body[0], body[1]) : m->nv;
     }
 
     // compute Jacobian differences, skipping common DOFs
@@ -1499,27 +1662,13 @@ int mj_contactJacobian(const mjModel* m, mjData* d, const mjContact* con, int di
     // get bodies and weights, negative sign for first side of contact
     int bid[2*mjMAXFLEXINTERPW];
     mjtNum bweight[2*mjMAXFLEXINTERPW];
-    int nb = mj_contactBodyWeight(m, d, con, 0, bid, bweight);
-    mju_scl(bweight, bweight, -1, nb);
-    nb += mj_contactBodyWeight(m, d, con, 1, bid+nb, bweight+nb);
-
-    // no relative dofs: return 0
-    if (noDofs(m, bid, nb)) {
-      return 0;
+    int nb = mj_contactBodyWeight(m, d, con, 0, bid, jacdifp ? bweight : NULL);
+    if (jacdifp) {
+      mju_scl(bweight, bweight, -1, nb);
     }
-
-    // combine weighted Jacobians
-    int rot = (dim > 3 && jacdifr);
-    int NV = mj_jacSum(m, d, chain, nb, bid, bweight, con->pos, jacdifp, jacdifr, rot);
-    if (NV > 0) {
-      for (int side = 0; side < 2; side++) {
-        if (con->flex[side] >= 0 && mj_rodHasTwist(m, con->flex[side])) {
-          mj_rodContactJac(m, d, con, side, NV, mj_isSparse(m) ? chain : NULL,
-                           jacdifp, rot ? jacdifr : NULL);
-        }
-      }
-    }
-    return NV;
+    nb += mj_contactBodyWeight(m, d, con, 1, bid+nb, jacdifp ? bweight+nb : NULL);
+    return mj_contactJacobianBodies(m, d, con, dim, nb, bid, jacdifp ? bweight : NULL,
+                                    jacdifp, jacdifr, chain);
   }
 }
 
@@ -3224,6 +3373,21 @@ void mj_regularizeConstraint(const mjModel* m, mjData* d, int flg_AR) {
 // count the non-zero columns of the Jacobian returned by mj_jacSum
 static int mj_jacSumCount(const mjModel* m, mjData* d, int* chain,
                           int n, const int* body) {
+  if (n <= 0) {
+    return 0;
+  }
+
+  // fast path when all dynamic welded bodies lie in distinct kinematic trees
+  int dyn_bw[2*mjMAXFLEXINTERPW];
+  int u = mj_jacDisjointBodies(m, n, body, NULL, dyn_bw, NULL, 2*mjMAXFLEXINTERPW);
+  if (u >= 0) {
+    int NV = 0;
+    for (int i=0; i < u; i++) {
+      NV += contactSideNnz(m, dyn_bw[i]);
+    }
+    return NV;
+  }
+
   int nv = m->nv, NV;
 
   mj_markStack(d);
