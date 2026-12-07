@@ -32,7 +32,6 @@
 #include <mutex>
 #include <new>
 #include <optional>
-#include <set>
 #include <sstream>
 #include <string>
 #include <string_view>
@@ -60,7 +59,6 @@
 #include "engine/engine_setconst.h"
 #include "engine/engine_support.h"
 #include "engine/engine_util_errmem.h"
-#include "engine/engine_util_solve.h"
 #include "engine/engine_util_misc.h"
 #include "user/user_api.h"
 #include "user/user_objects.h"
@@ -1200,8 +1198,10 @@ void mjCModel::ComputeSparseSizes() {
   }
 
   // tendon-armature-based demotion, including the armature of actuators on the tendon
-  for (const auto* tendon : tendons_) {
-    bool armature = tendon->armature > 0;
+  std::vector<bool> tendon_has_armature(tendons_.size(), false);
+  for (std::size_t t = 0; t < tendons_.size(); t++) {
+    const auto* tendon   = tendons_[t];
+    bool        armature = tendon->armature > 0;
     for (const auto* actuator : actuators_) {
       if (actuator->trntype == mjTRN_TENDON &&
           actuator->trnid[0] == tendon->id &&
@@ -1209,6 +1209,7 @@ void mjCModel::ComputeSparseSizes() {
         armature = true;
       }
     }
+    tendon_has_armature[t] = armature;
     if (armature) {
       for (const auto* wrap : tendon->path) {
         int bodyId = GetBodyIdFromWrap(wrap);
@@ -1248,46 +1249,69 @@ void mjCModel::ComputeSparseSizes() {
   nJten = 0;
   if (nv > 0) {
     std::vector<bool> dof_bitmap(nv, false);
-    for (const auto* tendon : tendons_) {
+    for (std::size_t t = 0; t < tendons_.size(); t++) {
+      const auto* tendon = tendons_[t];
+      std::fill(dof_bitmap.begin(), dof_bitmap.end(), false);
+      int nnz = 0;
       if (tendon->Type() == mjTENDON_FIXED) {
-        nJten += tendon->path.size();
-        continue;
-      }
-
-      // find lowest common ancestor of all wrap object bodies
-      int lca = -1;
-      for (const auto* wrap : tendon->path) {
-        int bodyid = GetBodyIdFromWrap(wrap);
-        if (bodyid >= 0) {
-          if (lca < 0) {
-            lca = bodyid;
-          } else {
-            while (lca != bodyid) {
-              if (lca > bodyid) {
-                lca = bodies_[lca]->GetParent()->id;
-              } else {
-                bodyid = bodies_[bodyid]->GetParent()->id;
+        for (const auto* wrap : tendon->path) {
+          dof_bitmap[static_cast<const mjCJoint*>(wrap->obj)->dofadr_] = true;
+        }
+        nnz = tendon->path.size();
+      } else {
+        // find lowest common ancestor of all wrap object bodies
+        int lca = -1;
+        for (const auto* wrap : tendon->path) {
+          int bodyid = GetBodyIdFromWrap(wrap);
+          if (bodyid >= 0) {
+            if (lca < 0) {
+              lca = bodyid;
+            } else {
+              while (lca != bodyid) {
+                if (lca > bodyid) {
+                  lca = bodies_[lca]->GetParent()->id;
+                } else {
+                  bodyid = bodies_[bodyid]->GetParent()->id;
+                }
               }
             }
           }
         }
-      }
-      if (lca < 0) { lca = 0; }
+        if (lca < 0) { lca = 0; }
 
-      std::fill(dof_bitmap.begin(), dof_bitmap.end(), false);
-      for (const auto* wrap : tendon->path) {
-        int bodyid = GetBodyIdFromWrap(wrap);
-        if (bodyid > lca) {
-          mjCBody* b = bodies_[bodyid];
-          while (b && b->id > lca) {
-            for (const auto* jnt : b->joints) {
-              for (int k = 0; k < jnt->nv(); k++) { dof_bitmap[jnt->dofadr_ + k] = true; }
+        for (const auto* wrap : tendon->path) {
+          int bodyid = GetBodyIdFromWrap(wrap);
+          if (bodyid > lca) {
+            mjCBody* b = bodies_[bodyid];
+            while (b && b->id > lca) {
+              for (const auto* jnt : b->joints) {
+                for (int k = 0; k < jnt->nv(); k++) { dof_bitmap[jnt->dofadr_ + k] = true; }
+              }
+              b = b->GetParent();
             }
-            b = b->GetParent();
           }
         }
+        for (int j = 0; j < nv; j++) { nnz += dof_bitmap[j]; }
       }
-      for (int j = 0; j < nv; j++) { nJten += dof_bitmap[j]; }
+      nJten += nnz;
+
+      // warn if tendon armature spans multiple kinematic branches or trees (cross-branch inertia
+      // coupling is not represented in the sparse mass matrix)
+      if (tendon_has_armature[t] && nnz > 1) {
+        int max_dof = nv - 1;
+        while (max_dof >= 0 && !dof_bitmap[max_dof]) { max_dof--; }
+        int on_chain = 0;
+        for (int d = max_dof; d >= 0; d = dof_parentid_pre[d]) { on_chain += dof_bitmap[d]; }
+        if (on_chain < nnz) {
+          AddWarning("tendon '" +
+                         tendon->name +
+                         "' (id = " +
+                         std::to_string(tendon->id) +
+                         "): armature on a tendon spanning multiple kinematic branches or trees, "
+                         "inertial coupling between branches is not modeled",
+                     tendon);
+        }
+      }
     }
   }
 }
@@ -1370,8 +1394,6 @@ void mjCModel::Clear() {
   nflexelemdata  = 0;
   nflexstiffness = 0;
   nflexbending   = 0;
-  nefm0dof       = 0;
-  nefm0L         = 0;
   nefmCvert      = 0;
   nflexelemedge  = 0;
   nflexshelldata = 0;
@@ -1383,6 +1405,8 @@ void mjCModel::Clear() {
   nmeshtexcoord  = 0;
   nmeshface      = 0;
   nmeshgraph     = 0;
+  nmeshhullvert  = 0;
+  nmeshhullblk   = 0;
   nmeshpoly      = 0;
   nmeshpolyvert  = 0;
   nmeshpolymap   = 0;
@@ -2358,94 +2382,6 @@ void mjCModel::SetSizes() {
     }
   }
 
-  // bending factor sizes: symbolic reverse-Cholesky count on the (M + K_bend) pattern.
-  // Each flap couples full 3x3 blocks: its vertex bodies can have different orientations.
-  // The count must match the symbolic factorization performed in mj_setConst (asserted there).
-  std::vector<int> body_slot(bodies_.size(), -1);
-  for (int i = 0; i < nflex; i++) {
-    if (flexes_[i]->interpolated || flexes_[i]->rigid || !flexes_[i]->IsSimple()) { continue; }
-    if (flexes_[i]->dim == 2 && !flexes_[i]->bending.empty()) {
-      const mjCFlex* fl = flexes_[i];
-      for (int v = 0; v < fl->nvert; v++) {
-        int wid = bodies_[fl->vertbodyid[v]]->weldid;
-        if (bodies_[wid]->dofnum == 3) { body_slot[wid] = 1; }
-      }
-    }
-  }
-  int nfree = 0;
-  for (int b = 0; b < (int)bodies_.size(); b++) {
-    if (body_slot[b] > 0) { body_slot[b] = nfree++; }
-  }
-  if (nfree) {
-    // vertex adjacency from 4-vertex flap stencils across all qualifying flexes
-    std::vector<std::set<int>> adj(nfree);
-    for (int i = 0; i < nflex; i++) {
-      if (flexes_[i]->interpolated || flexes_[i]->rigid || !flexes_[i]->IsSimple()) { continue; }
-      if (flexes_[i]->dim == 2 && !flexes_[i]->bending.empty()) {
-        const mjCFlex*   fl = flexes_[i];
-        std::vector<int> slot(fl->nvert, -1);
-        for (int v = 0; v < fl->nvert; v++) {
-          slot[v] = body_slot[bodies_[fl->vertbodyid[v]]->weldid];
-        }
-        for (const auto& flap : fl->flaps) {
-          if (flap.vertices[3] < 0) { continue; }
-          for (int a = 0; a < 4; a++) {
-            int sa = slot[flap.vertices[a]];
-            if (sa < 0) continue;
-            for (int b = 0; b < 4; b++) {
-              int sb = slot[flap.vertices[b]];
-              if (sb >= 0 && sb != sa) { adj[sa].insert(sb); }
-            }
-          }
-        }
-      }
-    }
-
-    // Expand each off-diagonal vertex block to all coordinate pairs. Diagonal blocks are
-    // diagonal (R_b^T * R_b = I); any off-coordinate factor fill is counted symbolically.
-    int                           n = 3 * nfree;
-    std::vector<std::vector<int>> upper(n);
-    for (int s = 0; s < nfree; s++) {
-      for (int t : adj[s]) {
-        if (t > s) {
-          for (int k = 0; k < 3; k++) {
-            for (int l = 0; l < 3; l++) { upper[3 * s + k].push_back(3 * t + l); }
-          }
-        }
-      }
-    }
-    for (auto& row : upper) { std::sort(row.begin(), row.end()); }
-
-    // flatten the pattern to CSR and count fill with the engine's symbolic factorization
-    // (d == NULL: no mjData exists yet, scratch is heap-allocated)
-    std::vector<int> u_rownnz(n), u_rowadr(n), u_colind;
-    int              u_nnz = 0;
-    for (int r = 0; r < n; r++) { u_nnz += (int)upper[r].size(); }
-    u_colind.reserve(u_nnz);
-    for (int r = 0; r < n; r++) {
-      u_rownnz[r] = (int)upper[r].size();
-      u_rowadr[r] = (int)u_colind.size();
-      u_colind.insert(u_colind.end(), upper[r].begin(), upper[r].end());
-    }
-    std::vector<int> L_rownnz(n), L_rowadr(n), LT_rownnz(n), LT_rowadr(n);
-    mjtSize          nnz = mju_cholFactorSymbolic(NULL,
-                                                  L_rownnz.data(),
-                                                  L_rowadr.data(),
-                                                  NULL,
-                                                  LT_rownnz.data(),
-                                                  LT_rowadr.data(),
-                                                  NULL,
-                                                  NULL,
-                                                  u_rownnz.data(),
-                                                  u_rowadr.data(),
-                                                  u_colind.data(),
-                                                  n,
-                                                  NULL);
-
-    nefm0dof = n;
-    nefm0L   = nnz;
-  }
-
   // sparse metric factor ordering slots, filled by mj_setConst
   // (mj_effCholSetConst): 1D rods and 2D/3D flexes use the ordering; the
   // covered vertices are disjoint dof triples
@@ -2465,6 +2401,8 @@ void mjCModel::SetSizes() {
     nmeshface     += meshes[i]->nface();
     nmeshtexcoord += (meshes[i]->HasTexcoord() ? meshes[i]->ntexcoord() : 0);
     nmeshgraph    += meshes[i]->szgraph();
+    nmeshhullvert += meshes[i]->nhullvert();
+    nmeshhullblk  += meshes[i]->nhullblk();
     nmeshpoly     += meshes[i]->npolygon();
     nmeshpolyvert += meshes[i]->npolygonvert();
     nmeshpolymap  += meshes[i]->npolygonmap();
@@ -3500,15 +3438,17 @@ void mjCModel::CopyObjects(mjModel* m) {
   }
 
   // meshes
-  oct_adr      = 0;
-  vert_adr     = 0;
-  normal_adr   = 0;
-  texcoord_adr = 0;
-  face_adr     = 0;
-  graph_adr    = 0;
-  poly_adr     = 0;
-  polyvert_adr = 0;
-  polymap_adr  = 0;
+  oct_adr          = 0;
+  vert_adr         = 0;
+  normal_adr       = 0;
+  texcoord_adr     = 0;
+  face_adr         = 0;
+  graph_adr        = 0;
+  int hullvert_adr = 0;
+  int hullblk_adr  = 0;
+  poly_adr         = 0;
+  polyvert_adr     = 0;
+  polymap_adr      = 0;
   for (int i = 0; i < nmesh; i++) {
     // get pointer
     mjCMesh* pme = meshes[i];
@@ -3525,6 +3465,7 @@ void mjCModel::CopyObjects(mjModel* m) {
     m->mesh_faceadr[i]     = face_adr;
     m->mesh_facenum[i]     = pme->nface();
     m->mesh_graphadr[i]    = (pme->szgraph() ? graph_adr : -1);
+    m->mesh_hullvertadr[i] = (pme->nhullvert() ? hullvert_adr : -1);
     m->mesh_bvhnum[i]      = pme->tree().Nbvh();
     m->mesh_bvhadr[i]      = pme->tree().Nbvh() ? bvh_adr : -1;
     m->mesh_octnum[i]      = pme->octree().NumNodes();
@@ -3555,7 +3496,7 @@ void mjCModel::CopyObjects(mjModel* m) {
       const int*   graph         = m->mesh_graph + graph_adr;
       int          numgraphvert  = graph[0];
       const int*   vert_globalid = graph + 2 + numgraphvert;
-      const float* verts         = m->mesh_vert + 3 * vert_adr;
+      const float* verts         = m->mesh_vert + 3 * (mjtSize)vert_adr;
 
       // map the 27 features (8 vertices, 6 faces, 12 edges) of a unit cube to the farthest
       // vertex in the mesh
@@ -3578,6 +3519,48 @@ void mjCModel::CopyObjects(mjModel* m) {
               k++;
             }
           }
+        }
+      }
+
+      // build 4-wide SoA edge blocks for SIMD hill-climbing (skip small meshes)
+      if (pme->nhullvert()) {
+        const int* vert_edgeadr = graph + 2;
+        const int* edge_localid = graph + 2 + 2 * numgraphvert;
+        int*       hullblk      = m->mesh_hullblk + 2 * (mjtSize)hullvert_adr;
+        for (int local_id = 0; local_id < numgraphvert; local_id++) {
+          int b0  = hullblk_adr;
+          int e0  = vert_edgeadr[local_id];
+          int deg = 0;
+          while (edge_localid[e0 + deg] >= 0) deg++;
+          int   ug = vert_globalid[local_id];
+          float ux = verts[3 * ug + 0];
+          float uy = verts[3 * ug + 1];
+          float uz = verts[3 * ug + 2];
+
+          // pack neighbors into 4-wide SoA blocks [x4, y4, z4]
+          for (int off = 0; off < deg; off += 4) {
+            float* ev = m->mesh_hulledge_vert + 12 * (mjtSize)hullblk_adr;
+            int*   ei = m->mesh_hulledge_id + 4 * (mjtSize)hullblk_adr;
+            for (int k = 0; k < 4; k++) {
+              if (off + k < deg) {
+                int nb    = edge_localid[e0 + off + k];
+                int ng    = vert_globalid[nb];
+                ev[0 + k] = verts[3 * ng + 0];
+                ev[4 + k] = verts[3 * ng + 1];
+                ev[8 + k] = verts[3 * ng + 2];
+                ei[k]     = nb;
+              } else {
+                // pad tail lanes with owner vertex (dot <= current max, preserves exact argmax)
+                ev[0 + k] = ux;
+                ev[4 + k] = uy;
+                ev[8 + k] = uz;
+                ei[k]     = local_id;
+              }
+            }
+            hullblk_adr++;
+          }
+          hullblk[2 * local_id + 0] = b0;
+          hullblk[2 * local_id + 1] = hullblk_adr;
         }
       }
     }
@@ -3623,6 +3606,7 @@ void mjCModel::CopyObjects(mjModel* m) {
     texcoord_adr += (pme->HasTexcoord() ? pme->ntexcoord() : 0);
     face_adr     += pme->nface();
     graph_adr    += pme->szgraph();
+    hullvert_adr += pme->nhullvert();
     bvh_adr      += pme->tree().Nbvh();
     oct_adr      += pme->octree().NumNodes();
   }
@@ -7368,6 +7352,45 @@ void mjCModel::TryCompile(mjModel*& m, mjData*& d, const mjVFS* vfs) {
   if (validationerr) {  // SHOULD NOT OCCUR
     // m and d will be deleted by the catch statement in mjCModel::Compile()
     throw mjCError(0, "%s", validationerr);
+  }
+
+  // warn when a self-colliding 1D circular flex under IPC has edge length < 2*radius:
+  // only adjacent edges are excluded from self-contact, so edges two apart start inside
+  // the 2*radius physical standoff
+  if ((enableflags & mjENBL_IPC) && !(disableflags & mjDSBL_CONTACT)) {
+    for (int f = 0; f < m->nflex; f++) {
+      if (m->flex_dim[f] != 1 ||
+          m->flex_interp[f] ||
+          m->flex_rigid[f] ||
+          m->flex_radius[f] <= 0 ||
+          m->flex_edgenum[f] < 3 ||
+          m->flex_selfcollide[f] == mjFLEXSELF_NONE ||
+          !(m->flex_contype[f] & m->flex_conaffinity[f]) ||
+          mj_rodBoxSize(m, f, nullptr)) {
+        continue;
+      }
+      mjtNum thresh     = (1 - 1e-6) * 2 * m->flex_radius[f];
+      mjtNum minlen     = thresh;
+      bool   short_edge = false;
+      int    ea         = m->flex_edgeadr[f];
+      for (int e = 0; e < m->flex_edgenum[f]; e++) {
+        if (!m->flexedge_rigid[ea + e] && m->flexedge_length0[ea + e] < minlen) {
+          minlen     = m->flexedge_length0[ea + e];
+          short_edge = true;
+        }
+      }
+      if (short_edge) {
+        char msg[256];
+        snprintf(msg,
+                 sizeof(msg),
+                 "IPC mode: 1D flex '%s' has self-collision enabled with rest edge length %g "
+                 "< 2*radius (%g); non-adjacent edges start inside the physical standoff",
+                 flexes_[f]->name.c_str(),
+                 (double)minlen,
+                 (double)(2 * m->flex_radius[f]));
+        AddWarning(msg, flexes_[f]);
+      }
+    }
   }
 
   // delete partial mjData (no plugins), make a complete one

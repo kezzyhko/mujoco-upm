@@ -7,20 +7,22 @@ passive flex contact and [IPC contact](https://mujoco.readthedocs.io/en/latest/X
 
 Click any image to open the model in the browser viewer at [live.mujoco.org](https://live.mujoco.org).
 
-## 1D rods and cables
+## 1D rods, cables, and knots
 
 <p float="left">
+  <a href="https://live.mujoco.org/?model=github:google-deepmind/mujoco/main/model/flex/knot.xml" title="Open knot.xml in live.mujoco.org"><img src="https://www.gstatic.com/mujoco/model/flex/knot.png" width="32%"></a>
   <a href="https://live.mujoco.org/?model=github:google-deepmind/mujoco/main/model/flex/curved_rods.xml" title="Open curved_rods.xml in live.mujoco.org"><img src="https://www.gstatic.com/mujoco/model/flex/curved_rods.png" width="32%"></a>
   <a href="https://live.mujoco.org/?model=github:google-deepmind/mujoco/main/model/flex/cable.xml" title="Open cable.xml in live.mujoco.org"><img src="https://www.gstatic.com/mujoco/model/flex/cable.png" width="32%"></a>
-  <a href="https://live.mujoco.org/?model=github:google-deepmind/mujoco/main/model/flex/belt.xml" title="Open belt.xml in live.mujoco.org"><img src="https://www.gstatic.com/mujoco/model/flex/belt.png" width="32%"></a>
 </p>
 <p float="left">
+  <a href="https://live.mujoco.org/?model=github:google-deepmind/mujoco/main/model/flex/belt.xml" title="Open belt.xml in live.mujoco.org"><img src="https://www.gstatic.com/mujoco/model/flex/belt.png" width="32%"></a>
   <a href="https://live.mujoco.org/?model=github:google-deepmind/mujoco/main/model/flex/coil.xml" title="Open coil.xml in live.mujoco.org"><img src="https://www.gstatic.com/mujoco/model/flex/coil.png" width="32%"></a>
   <a href="https://live.mujoco.org/?model=github:google-deepmind/mujoco/main/model/flex/pulley.xml" title="Open pulley.xml in live.mujoco.org"><img src="https://www.gstatic.com/mujoco/model/flex/pulley.png" width="32%"></a>
 </p>
 
 | Model | Elasticity / contact | DOFs | Timestep | Description |
 | --- | --- | --- | --- | --- |
+| [`knot.xml`](knot.xml) | Circular DER, edge equalities, IPC | 697 | 2 ms | Actuated overhand knot (self-contact) and two-rope reef knot tightened intersection-free under IPC |
 | [`curved_rods.xml`](curved_rods.xml) | Circular DER, edge equalities | 283 | 2 ms | Four rods preserving curved rest shapes: closed ring, planar wave, pinned arc, and pinned hook |
 | [`cable.xml`](cable.xml) | Circular DER, edge equalities, self-contact | 157 | 2 ms | 41-vertex rod pinned at one end and connected to a slider, driven by a twist motor |
 | [`belt.xml`](belt.xml) | Box-section DER, edge equalities, self-contact | 76 | 1 ms | Flat rectangular ribbon (`section="box"`) twisted in zero gravity |
@@ -64,6 +66,24 @@ Click any image to open the model in the browser viewer at [live.mujoco.org](htt
 | [`plate.xml`](plate.xml) | `type="grid"`, `elastic2d="bend"`, edge equalities | 768 | 2 ms | Stiff `16 × 16` bending plate dropping onto an angled mocap capsule |
 | [`pancake.xml`](pancake.xml) | `type="disc"`, `elastic2d="bend"`, edge equalities | 243 | 1 ms | Circular `9 × 9` disc shell settling onto the floor |
 | [`cloth_sdf.xml`](cloth_sdf.xml) | `type="grid"`, edge equalities, SDF plugin | 198 | 2 ms | `8 × 8` cloth draping over a `mujoco.sdf.torus` signed-distance-field geom while cradling a sphere |
+
+## Concave assemblies and IPC
+
+Examples combining `rigid="true"` concave housings with multi-cell `dof="trilinear"` cantilevered spring latches under
+[IPC contact](https://mujoco.readthedocs.io/en/latest/XMLreference.html#option-flag-ipc) for intersection-free 1:1
+hardware-scale connector insertion, latching, and release without convex decomposition or SDFs.
+
+<p float="left">
+  <a href="https://live.mujoco.org/?model=github:google-deepmind/mujoco/main/model/flex/osfp.xml" title="Open osfp.xml in live.mujoco.org"><img src="https://www.gstatic.com/mujoco/model/flex/osfp.png" width="32%"></a>
+  <a href="https://live.mujoco.org/?model=github:google-deepmind/mujoco/main/model/flex/usbc.xml" title="Open usbc.xml in live.mujoco.org"><img src="https://www.gstatic.com/mujoco/model/flex/usbc.png" width="32%"></a>
+  <a href="https://live.mujoco.org/?model=github:google-deepmind/mujoco/main/model/flex/rj45.xml" title="Open rj45.xml in live.mujoco.org"><img src="https://www.gstatic.com/mujoco/model/flex/rj45.png" width="32%"></a>
+</p>
+
+| Model | Discretization | Elasticity / contact | DOFs | Timestep | Description |
+| --- | --- | --- | --- | --- | --- |
+| [`osfp.xml`](osfp.xml) | Rigid cage, plug, and cam wedges + twin `4 × 1 × 1` `dof="trilinear"` side latches | Cantilevered spring tabs, IPC | 100 | 2 ms | 1:1 OSFP-800G transceiver (`22.58 × 13.00 mm` nose in `22.85 × 13.50 mm` cage): `9.6 N` insert, holds `130 N` latched tug, `11.3 N` pull-tab cam release |
+| [`usbc.xml`](usbc.xml) | Rigid cage, tongue, and hollow barrel + twin `4 × 1 × 1` `dof="trilinear"` retention springs | Cantilevered side detents, IPC | 99 | 2 ms | 1:1 USB-IF Type-C plug (`8.25 × 2.40 mm` shell in `8.34 × 2.56 mm` cage over `0.70 mm` tongue, `0.045 mm` Y clearance): `7.7 N` insert, `11.3 N` extract |
+| [`rj45.xml`](rj45.xml) | Rigid cutaway jack, plug body, and plunger + `4 × 1 × 1` `dof="trilinear"` clip | Cantilevered bending clip, IPC | 52 | 2 ms | 1:1 IEC 60603-7 RJ45 plug (`11.68 × 6.60 mm`) with bending latch snapping behind catch lip (`5.1 N` insert, holds `60 N` tug, thumb-depressed release) |
 
 ## Soft grippers and strain constraints
 
@@ -155,8 +175,11 @@ descriptions and material parameters.
 * [`scene.xml`](scene.xml): common lighting, skybox, ground plane, and `asset/` compiler paths included by most scenes.
 * [`mannequin.xml`](mannequin.xml): static humanoid rig included by [`poncho.xml`](poncho.xml) and
   [`poncho_edgeequality.xml`](poncho_edgeequality.xml).
-* `asset/`: shared meshes (`bunny.obj`, `bunny_with_uv.obj`, `cap.obj`) and texture (`sponge.png`).
+* `asset/`: shared meshes (`bunny.obj`, `bunny_with_uv.obj`, `cap.obj`, `osfp_*.obj`, `rj45_*.obj`, `usbc_*.obj`)
+  and texture (`sponge.png`).
 
 ## Changelog
 
+* 04-12-2026: Added `osfp.xml`, `usbc.xml`, and `rj45.xml`.
+* 03-12-2026: Added `knot.xml`.
 * 02-12-2026: Initial README with preview images and live viewer links.

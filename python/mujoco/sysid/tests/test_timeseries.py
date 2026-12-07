@@ -538,3 +538,68 @@ def test_compound_body_with_six_dofs_is_not_a_free_joint():
     TimeSeries.from_names(
         np.array([0.0]), np.zeros((1, 7)), model, ["compound_qpos"]
     )
+
+
+@pytest.mark.parametrize("dtype", [np.uint32, np.uint64, np.int64, np.float64])
+@pytest.mark.parametrize("resample", [False, True])
+def test_timestamp_order_accepts_strictly_increasing(dtype, resample):
+  """Strictly increasing timestamps are accepted for signed and unsigned dtypes."""
+  times = np.array([0, 1, 2], dtype=dtype)
+  if resample:
+    source_times = np.arange(4, dtype=float)
+    source = TimeSeries(source_times, source_times[:, None])
+    result = source.resample(new_times=times)
+  else:
+    result = TimeSeries(times, times.astype(float)[:, None])
+
+  np.testing.assert_array_equal(result.times, times)
+  np.testing.assert_allclose(result.data[:, 0], times)
+
+
+@pytest.mark.parametrize("dtype", [np.uint32, np.uint64, np.int64, np.float64])
+@pytest.mark.parametrize("resample", [False, True])
+@pytest.mark.parametrize("values", [[0, 0, 2], [2, 1, 3]])
+def test_timestamp_order_rejects_non_increasing(dtype, resample, values):
+  """Duplicate or descending timestamps are rejected for all numeric dtypes."""
+  times = np.array(values, dtype=dtype)
+  if resample:
+    source_times = np.arange(4, dtype=float)
+    source = TimeSeries(source_times, source_times[:, None])
+    with pytest.raises(ValueError, match="new_times must be strictly increasing"):
+      source.resample(new_times=times)
+  else:
+    with pytest.raises(ValueError, match="times must be strictly increasing"):
+      TimeSeries(times, times.astype(float)[:, None])
+
+
+@pytest.mark.parametrize("sample_shape", [(), (1,), (3,), (2, 3)])
+def test_single_sample_linear_interpolation(sample_shape):
+  """Linear interpolation of a single sample holds that sample."""
+  value = np.full(sample_shape, 2.5)
+  series = TimeSeries(np.array([0.5]), value[None])
+  query = np.array([[0.0, 0.5], [1.0, 0.5]])
+
+  actual = series.interpolate(query)
+  _, scalar = series.get(0.5)
+  resampled = series.resample(new_times=np.array([0.0, 0.5, 1.0]))
+
+  np.testing.assert_array_equal(
+      actual, np.full(query.shape + sample_shape, 2.5)
+  )
+  np.testing.assert_array_equal(scalar, value)
+  np.testing.assert_array_equal(
+      resampled.data, np.full((3,) + sample_shape, 2.5)
+  )
+  actual[...] = 9.0
+  np.testing.assert_array_equal(series.data, value[None])
+
+
+def test_single_sample_does_not_bypass_interpolation_method_validation():
+  """A single sample still goes through interpolation method validation."""
+  series = TimeSeries(np.array([0.5]), np.array([[2.5]]))
+
+  with pytest.raises(ValueError):
+    series.interpolate(0.5, method="cubic")
+  with pytest.raises(NotImplementedError):
+    series.interpolate(0.5, method="invalid")
+  np.testing.assert_array_equal(series.interpolate(0.5, method="zoh"), [[2.5]])

@@ -7458,7 +7458,7 @@ void mjCEquality::Compile(void) {
     if (flex->dim > 1 && flex->elastic2d != 1 && flex->young > 0) {
       throw mjCError(this, "flex constraints and elasticity (young) cannot both be present");
     }
-    if (flex->edgestiffness > 0) {
+    if (flex->edgestiffness != 0) {
       throw mjCError(this, "flex constraints and edge stiffness cannot both be present");
     }
     if (type == mjEQ_FLEXSTRAIN) {
@@ -9175,6 +9175,24 @@ void mjCActuator::Compile(void) {
                    "armature requires joint or tendon transmission in actuator '%s' (id = %d)",
                    name.c_str(),
                    id);
+  }
+  if (armature != 0 && trntype == mjTRN_TENDON) {
+    const mjCTendon* pten = static_cast<const mjCTendon*>(ptarget);
+    for (const mjCWrap* wrap : pten->path) {
+      if (wrap->Type() == mjWRAP_SPHERE ||
+          wrap->Type() == mjWRAP_CYLINDER ||
+          wrap->Type() == mjWRAP_SPOOL) {
+        char msg[400];
+        mju::sprintf_arr(msg,
+                         "geom wrapping on tendon '%s' (id = %d) is not supported by armature "
+                         "in actuator '%s' (id = %d)",
+                         pten->name.c_str(),
+                         pten->id,
+                         name.c_str(),
+                         id);
+        throw mjCError(this, "%s", msg);
+      }
+    }
   }
 
   // handle inheritrange

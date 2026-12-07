@@ -160,7 +160,8 @@ public enum mjtEnableBit : int{
   mjENBL_DIAGEXACT = 32,
   mjENBL_IPC = 64,
   mjENBL_SPECULATIVE = 128,
-  mjNENABLE = 8,
+  mjENBL_PRIMALNOSLIP = 256,
+  mjNENABLE = 9,
 }
 public enum mjtJoint : int{
   mjJNT_FREE = 0,
@@ -1134,8 +1135,6 @@ public unsafe struct mjModel_ {
   public UInt64 nflexelemdata;
   public UInt64 nflexstiffness;
   public UInt64 nflexbending;
-  public UInt64 nefm0dof;
-  public UInt64 nefm0L;
   public UInt64 nefmCvert;
   public UInt64 nflexelemedge;
   public UInt64 nflexshelldata;
@@ -1148,6 +1147,8 @@ public unsafe struct mjModel_ {
   public UInt64 nmeshtexcoord;
   public UInt64 nmeshface;
   public UInt64 nmeshgraph;
+  public UInt64 nmeshhullvert;
+  public UInt64 nmeshhullblk;
   public UInt64 nmeshpoly;
   public UInt64 nmeshpolyvert;
   public UInt64 nmeshpolymap;
@@ -1426,11 +1427,6 @@ public unsafe struct mjModel_ {
   public double* flex_size;
   public double* flex_stiffness;
   public double* flex_bending;
-  public int* efm0_dofid;
-  public int* efm0_L_rownnz;
-  public int* efm0_L_rowadr;
-  public int* efm0_L_colind;
-  public double* efm0_L;
   public int* efmC_perm;
   public double* flex_damping;
   public double* flex_yield;
@@ -1461,6 +1457,7 @@ public unsafe struct mjModel_ {
   public int* mesh_texcoordadr;
   public int* mesh_texcoordnum;
   public int* mesh_graphadr;
+  public int* mesh_hullvertadr;
   public int* mesh_extrema;
   public float* mesh_vert;
   public float* mesh_normal;
@@ -1469,6 +1466,9 @@ public unsafe struct mjModel_ {
   public int* mesh_facenormal;
   public int* mesh_facetexcoord;
   public int* mesh_graph;
+  public int* mesh_hullblk;
+  public float* mesh_hulledge_vert;
+  public int* mesh_hulledge_id;
   public double* mesh_scale;
   public double* mesh_pos;
   public double* mesh_quat;

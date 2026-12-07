@@ -113,7 +113,8 @@ solves `M_hat` directly by sparse/dense Cholesky (no iteration cap), whereas
     below `opt.iterations` (`clay`, `press`, `floppy`, `bunny_multicell`,
     `bunny_quadratic`, `bunny_shell`, `basket`, `plate`, `sphere_full`); use
     `Newton` if `gradient < tolerance` is needed or `CG` stalls/drifts
-    (`PGS`/`noslip` fail under `discrete`; `sleep`+`island` ok sans `ipc`).
+    (`PGS` and dual `noslip` fail under `discrete`; `<flag primalnoslip="enable"/>`
+    + `sleep`/`island` ok sans `ipc`).
 -   **Material `<elasticity>`:** `young` in `Pa` (`1e4`-`1e5` foam, `1e6`-`2e7`
     rubber/rods); **keep 3D `poisson <= 0.45`** in `[0, 0.5)` (`0.5` locks &
     fails compile); `damping` in **seconds** (`0.002`-`0.05` s in `D = damping *
@@ -251,6 +252,25 @@ elem_attr = ' '.join(map(str, elems))  # <flexcomp dim="2" type="direct" point=.
     defaults to `"none"`** (zero elastic force on `dof="full"` cloth!) and
     `thickness` defaults to `-1` (error): set `"both"`/`"stretch"`/`"bend"` with
     `thickness > 0`.
+-   **Woven cloth (`shear`):** Woven fabric shears along its bias far more
+    easily than it stretches along its threads. On 2D flexes and interpolated
+    shells with `elastic2d="stretch"`/`"both"`, `<elasticity shear="G"/>` sets
+    the in-plane shear modulus alone (`0` = isotropic
+    `young / (2*(1 + poisson))`): stretching along the material axes and
+    bending stay isotropic. On interpolated shells, material axes follow the
+    boundary lattice faces; on non-interpolated 2D flexes, they come from
+    `texcoord` (first axis: `u` increasing at constant `v`), so they move with
+    the flex. `grid`/`square`/`disc` generate it (`grid`: first axis = its
+    `x`, including via `make_flex`); other types and `<flex>` must supply
+    `texcoord`. On non-interpolated 2D flexes, missing/degenerate `texcoord` or
+    stretching `yield` with `shear > 0` is a compile error.
+-   **Triangle quality:** Avoid sliver triangles from surface reconstructions:
+    the condition number of a triangle's stretching metric grows as
+    `1/angle^4` (and with `G_iso/G`). It exceeds what `float32` (`MJWarp`)
+    resolves (`1/eps = 8e6`) for every triangle below `~1 deg`, and for
+    elongated ones up to `~3 deg` (`~7 deg` at `shear = 0.01 * G_iso`). The
+    compiler warns about such triangles: forces on them are inaccurate in
+    `float32` and rollouts diverge from CPU. Remesh, e.g. with `TriWild`.
 -   **Interpolated shells (`trilinear`/`quadratic`, `dim="2"` or `"3"`):**
     `elastic2d != "none"` selects boundary-face shell mode and auto-pins
     interior nodes (`bunny_shell.xml`). **Standalone shells need
@@ -389,10 +409,18 @@ Attach remote ends to moving bodies (`model/flex/mechanisms/cantilever.xml`):
         slip threshold; `condim="1"` for frictionless; `condim` 4/6 stay
         passive as sliding-only; `discrete` + `Newton`/`CG`, `sleep`+`island`
         ok in C, `drape.xml`, `pinch.xml`).
-    -   *2D IPC (`<flag ipc="enable"/>`):* Experimental barrier 2D contact with
-        isotropic lagged Coulomb sliding friction (`condim >= 3`, `1e-3` m/s
-        slip threshold; `condim="1"` for frictionless; `discrete` +
-        `Newton`/`CG`; no `sleep`/`fwdinv`, `bag.xml`).
+    -   *IPC (`<flag ipc="enable"/>`):* Experimental barrier AL+CCD contact for
+        `dim="2"` flexes (including `rigid="true"` concave housings/plugs with 0
+        extra flex DOFs on static or pure slide-only bodies), interpolated
+        (`trilinear`/`quadratic`, volume or shell) `dim="2"`/`"3"` flexes
+        (e.g., multi-cell cantilevered latches or almost-rigid ABD meshes), and
+        positive-radius circular `dim="1"` flexes with isotropic lagged Coulomb
+        sliding friction (`condim >= 3`, `1e-3` m/s slip threshold; `condim="1"`
+        for frictionless; `discrete` + `Newton`/`CG`; static or slide-only
+        parent bodies; no `sleep`/`fwdinv`). For `dim="2"` flex-flex pairs, IPC
+        rest standoff is `min(r1, r2, 1 mm)`, so size `radius` strictly below
+        the tightest physical clearance in 1:1 connector assemblies (`bag.xml`,
+        `knot.xml`, `osfp.xml`, `usbc.xml`, `rj45.xml`).
 -   **`type="mesh"` vs. `type="gmsh"`:** `type="mesh"` loads surface triangles
     (`dim="2"` XML default; **Python `make_flex` defaults `dim=3`**, pass `2`!).
     `dim="3"` connects faces to `origin` (star-convex; **omitting `origin`
@@ -472,8 +500,8 @@ Tracks A and B run on **`MJWarp` (`mujoco_warp`, `impl='warp'`)** in `float32`
     across all 16 scenes (`13` `Newton`, plus `3` `CG` on `basket`/`plate`/
     `sphere_full`). **`Newton` + `discrete`** beats 1 CPU core at `1` world on
     2/13 scenes (up to `3.1x`) and 1D rods use exact sparse `effChol` (`1.2`-
-    `2.8` ms at `1`, `1.9x`-`8.0x` at `64`), while cloth/3D contact fill-in and
-    `efm0_L` hold back 3 scenes; **`CG` + `discrete`** (`bunny_multicell`,
+    `2.8` ms at `1`, `1.9x`-`8.0x` at `64`), while cloth/3D contact fill-in
+    holds back 3 scenes; **`CG` + `discrete`** (`bunny_multicell`,
     `bunny_shell`, `floppy`, `press`, `clay`) beats `Newton` on H100 and reaches
     `23.7x`-`60.7x` CPU throughput at `64` worlds when
     `solver_niter < iterations`. Unlike CPU, other `discrete` flexes keep
@@ -491,7 +519,7 @@ Tracks A and B run on **`MJWarp` (`mujoco_warp`, `impl='warp'`)** in `float32`
 | Symptom / Error | Root Cause | Fix |
 | :--- | :--- | :--- |
 | Runtime error on `implicit`, `implicitfast`, `Euler`, or `RK4` | `<elasticity>` rejects `implicit`/`implicitfast`; `passive="true"` and `MjSpec` `flex.elastic3d = 1` reject all non-`discrete` integrators | Set `<option integrator="discrete" solver="Newton"/>`. |
-| `"PGS and noslip not yet supported"`, slow `Newton`, or unconverged `CG` | `discrete` flex rejects `PGS`/`noslip_iterations > 0`; `Newton` factors can fill in at large `nv`, while energy-accurate `CG` stops once `improvement < tolerance` at `gradient ~ O(sqrt(tolerance))` and can hit `opt.iterations` on stiff coupled contacts | Use `Newton` when `gradient < opt.tolerance` is required or `solver_niter == opt.iterations`; use `CG` on large/high-fill-in meshes that finish below `opt.iterations`; keep `noslip_iterations="0"`. |
+| `"PGS and noslip not yet supported"`, slow `Newton`, or unconverged `CG` | `discrete` flex rejects `PGS` and dual `noslip_iterations > 0` (without `<flag primalnoslip="enable"/>`); `Newton` factors can fill in at large `nv`, while energy-accurate `CG` stops once `improvement < tolerance` at `gradient ~ O(sqrt(tolerance))` and can hit `opt.iterations` on stiff coupled contacts | Use `Newton` when `gradient < opt.tolerance` is required or `solver_niter == opt.iterations`; use `CG` on large/high-fill-in meshes that finish below `opt.iterations`; keep `noslip_iterations="0"` or enable `<flag primalnoslip="enable"/>` with `Newton`/`CG`. |
 | `mjWARN_INERTIA` (`"Flex stiffness is too ill-conditioned..."`) | `mj_effSolve` PCG on `M_hat` hit `opt.iterations` (under `solver="CG"`, or on tight-stack/matrix-free fallback under `Newton`), leaving `qacc_smooth` under-converged | Switch to `solver="Newton"` (direct Cholesky), increase `<option iterations="300"/>` (or `"500"`), or reduce `young` / mesh or lattice resolution. |
 | Compile error on parent/ancestor joints or joint `damping` | Unpinned `full`/`trilinear`/`quadratic` flex under jointed body, or `<default><joint damping="..."/>` active on flex | Remove parent joints (or `<pin>` >= 1 node; avoid `(0, 0, 0)` on interpolated nodes while the `mj_flexPassiveInterp` bug is open), and scope joint `damping` defaults away from `<flexcomp>`. |
 | `"Spacing must be larger than geometry size"` or step-1 `QACC` | Procedural `spacing < 2*radius + margin` (compile error), initial overlap, or `Euler` with `<elasticity damping>` exceeding `2 / (damping * omega_max^2)` | Keep `spacing >= 5*radius`, use `integrator="discrete"` with `<elasticity damping="0.01"/>`, or set `selfcollide="none"`. |
@@ -505,12 +533,15 @@ Tracks A and B run on **`MJWarp` (`mujoco_warp`, `impl='warp'`)** in `float32`
 ## 9. Reference Models ([`model/flex/`](../../../model/flex/))
 
 -   **1D rods & mechanisms:** `cable.xml`, `coil.xml`, `curved_rods.xml`,
-    `belt.xml`, `pulley.xml`, `mechanisms/cantilever.xml`,
+    `knot.xml` (`ipc`), `belt.xml`, `pulley.xml`, `mechanisms/cantilever.xml`,
     `mechanisms/slidercrank.xml`, `mechanisms/dipper.xml`.
 -   **2D cloth & shells:** `drape.xml` (`passive="true"`), `pinch.xml` (`efc`
     vs. `passive="true"`), `poncho*.xml`,
     `flag.xml`, `plate.xml`, `basket.xml` (`type="box" dim="2"`), `bag*.xml`
     (`ipc`), `bunny_shell.xml`, `gripper_2d.xml` (`2d`).
+-   **Concave IPC connectors:** `osfp.xml`, `usbc.xml`, `rj45.xml`
+    (`rigid="true"` 1:1 housings/plugs on static or slide-only bodies +
+    `4 x 1 x 1` `dof="trilinear"` cantilevered spring latches under `ipc`).
 -   **3D solids & plasticity:** `trilinear.xml`, `quadratic.xml`, `bunny_*.xml`,
     `strain.xml`, `hollow_vs_solid.xml`, `sphere_*.xml`, `gripper*.xml`,
     `../plastic/clay.xml` (`yield`, `CG` at `nv = 6349`), `jelly.xml`,

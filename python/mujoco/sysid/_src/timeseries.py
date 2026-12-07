@@ -588,7 +588,7 @@ class TimeSeries:
           f"Length of times ({len(self.times)}) and data ({len(self.data)})"
           " must match"
       )
-    if not np.all(np.diff(self.times) > 0):
+    if not np.all(self.times[1:] > self.times[:-1]):
       raise ValueError("times must be strictly increasing")
 
   def __len__(self) -> int:
@@ -659,6 +659,12 @@ class TimeSeries:
       indices = np.searchsorted(self.times, t, side="right") - 1
       indices = np.clip(indices, 0, len(self.times) - 1)
       return self.data[indices]
+
+    # Hold a single sample: interp1d returns NaN at the sample time for a
+    # single multi-dimensional sample.
+    if method == "linear" and self.times.size == 1:
+      shape = t.shape + self.data.shape[1:]
+      return np.broadcast_to(self.data[0], shape).copy()
 
     return scipy.interpolate.interp1d(
         self.times,
@@ -735,7 +741,7 @@ class TimeSeries:
       # Make sure new_times is valid.
       if new_times.ndim != 1:
         raise ValueError("new_times must be a 1D array")
-      if not np.all(np.diff(new_times) > 0):
+      if not np.all(new_times[1:] > new_times[:-1]):
         raise ValueError("new_times must be strictly increasing")
 
     assert new_times is not None

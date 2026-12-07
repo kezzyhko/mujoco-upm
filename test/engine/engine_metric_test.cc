@@ -40,19 +40,19 @@ using ::testing::NotNull;
 using ::testing::Pointwise;
 using MetricTest = MujocoTest;
 
-TEST_P(FlexFrameTest, ConstantBendingFactor) {
+TEST_P(FlexFrameTest, BendingSolve) {
   ASSERT_NO_FATAL_FAILURE(LoadPatch("bend"));
-  ExpectBendingFactorInverse();
+  ExpectBendingSolveInverse();
 }
 
-TEST_P(FlexFrameTest, ConstantBendingFactorAfterFrameChange) {
+TEST_P(FlexFrameTest, BendingSolveAfterFrameChange) {
   ASSERT_NO_FATAL_FAILURE(LoadPatch("bend"));
   int body = mj_name2id(model.get(), mjOBJ_BODY, "v1");
   const mjtNum rotation[4] = {0.5, 0.5, 0.5, 0.5};
   mju_copy4(model->body_quat + 4 * body, rotation);
   mj_setConst(model.get(), data.get());
   mj_forward(model.get(), data.get());
-  ExpectBendingFactorInverse();
+  ExpectBendingSolveInverse();
 }
 
 INSTANTIATE_TEST_SUITE_P(Frames, FlexFrameTest, FlexFrameCases(),
@@ -509,8 +509,8 @@ TEST_F(MetricTest, EffSolve) {
   EXPECT_GT(data->nefmdof, 0);
   EXPECT_LT(solve_residual(model.get(), data.get()), MjTol(1e-8, 1e-4));
 
-  // bending-only cloth: no CSR or per-step factor, constant factor covers,
-  // exact
+  // bending-only cloth: assembles into the standard efm_K CSR and solves within
+  // tolerance
   static const char* const kXmlBend = R"(
   <mujoco>
     <option solver="CG" integrator="discrete"/>
@@ -528,9 +528,8 @@ TEST_F(MetricTest, EffSolve) {
   data = MakeData(model);
   mj_forward(model.get(), data.get());
   ASSERT_GE(data->efm_active, 1);
-  EXPECT_EQ(data->nefmK, 0);
-  EXPECT_EQ(data->nefmdof, 0);
-  EXPECT_GT(model->nefm0dof, 0);
+  EXPECT_GT(data->nefmK, 0);
+  EXPECT_GT(data->nefmdof, 0);
   EXPECT_LT(solve_residual(model.get(), data.get()), MjTol(1e-8, 1e-4));
 
   // A cloth under a jointed parent uses the matrix-free attachment mapping;
@@ -2285,6 +2284,187 @@ TEST_F(MetricTest, ContactBuildWeightCacheBitExact) {
           << "extra=" << extra << " ind " << i;
       EXPECT_EQ(ds_tight->efm_con_val[i], ds_full->efm_con_val[i])
           << "extra=" << extra << " val " << i;
+    }
+  }
+}
+
+// Verify mj_effMulAddIsland matches mj_effMulAdd on single-island nidof==nv
+// models both when no matrix-free flex exists (delegating to mj_effMulAdd with
+// effCholReserved + passive contacts exercising stride-4 dense factorization)
+// and when a matrix-free articulated flex shares the island (no_mf == 0).
+TEST_F(MetricTest, EffMulAddIslandSingleAndMixedParity) {
+  static constexpr char kXmlClothContact[] = R"(
+  <mujoco>
+    <option integrator="discrete" timestep="0.002" solver="CG">
+      <flag sleep="enable"/>
+    </option>
+    <worldbody>
+      <geom type="sphere" pos="0 0 0" size="0.12"/>
+      <flexcomp name="cloth" type="grid" count="5 5 1" spacing="0.05 0.05 1"
+                radius="0.005" dim="2" mass="0.2" pos="0 0 0.123">
+        <contact selfcollide="none" passive="true" condim="3"/>
+        <elasticity young="5e3" poisson="0.3" thickness="0.005" damping="0.01"
+                    elastic2d="both"/>
+      </flexcomp>
+    </worldbody>
+  </mujoco>
+  )";
+  char error[1024] = {0};
+  MjModelPtr m1 = LoadModelFromString(kXmlClothContact, error, sizeof(error));
+  ASSERT_THAT(m1, NotNull()) << error;
+  MjDataPtr d1 = MakeData(m1);
+  for (int step = 0; step < 5; step++) {
+    mj_step(m1.get(), d1.get());
+  }
+  mj_forward(m1.get(), d1.get());
+  ASSERT_EQ(d1->nisland, 1);
+  ASSERT_EQ(d1->nidof, m1->nv);
+  ASSERT_GT(d1->nefmL, 0);
+  ASSERT_GE(d1->efm_L[0], 0);  // effCholReserved holds
+
+  int nv1 = m1->nv;
+  std::vector<mjtNum> v1(nv1), r_full(nv1, 0), r_isl(nv1, 0);
+  for (int i = 0; i < nv1; i++) {
+    v1[i] = mju_Halton(i + 1, 2) - 0.5;
+  }
+  mj_effMulAdd(m1.get(), d1.get(), r_full.data(), v1.data(), /*flg_contact=*/1);
+  mj_effMulAddIsland(m1.get(), d1.get(), r_isl.data(), v1.data(), 0);
+  for (int i = 0; i < nv1; i++) {
+    EXPECT_EQ(r_isl[i], r_full[i]) << "single-island cloth dof " << i;
+  }
+
+  // Also verify effChol numeric factorization solves (M + K) x = rhs cleanly.
+  std::vector<mjtNum> rhs(nv1), x(nv1), Ax(nv1);
+  for (int i = 0; i < nv1; i++) {
+    rhs[i] = mju_Halton(i + 1, 3) - 0.5;
+  }
+  mj_effSolve(m1.get(), d1.get(), x.data(), rhs.data());
+  mj_mulM(m1.get(), d1.get(), Ax.data(), x.data());
+  mj_effMulAdd(m1.get(), d1.get(), Ax.data(), x.data(), /*flg_contact=*/1);
+  mjtNum r_norm = 0, err_norm = 0;
+  for (int i = 0; i < nv1; i++) {
+    r_norm = mju_max(r_norm, mju_abs(rhs[i]));
+    err_norm = mju_max(err_norm, mju_abs(Ax[i] - rhs[i]));
+  }
+  EXPECT_LE(err_norm, MjTol(1e-8, 1e-2) * r_norm);
+
+  // Mixed simple 2D cloth + articulated (matrix-free) 2D cloth in one island:
+  // mj_effMulAddIsland must still apply the matrix-free flex contribution.
+  static constexpr char kXmlMixed[] = R"(
+  <mujoco>
+    <option integrator="discrete" timestep="0.002" solver="CG"/>
+    <worldbody>
+      <geom type="plane" size="2 2 0.01"/>
+      <flexcomp name="simple_cloth" type="grid" count="3 3 1"
+                spacing="0.06 0.06 1" radius="0.005" dim="2" mass="0.1"
+                pos="0 0 0.004">
+        <contact selfcollide="none"/>
+        <elasticity young="4e3" poisson="0.3" thickness="0.005" damping="0.01"
+                    elastic2d="both"/>
+      </flexcomp>
+      <body name="hinged" pos="0.03 0 0.012">
+        <joint type="hinge" axis="0 1 0"/>
+        <inertial pos="0 0 0" mass="0.1" diaginertia="1e-3 1e-3 1e-3"/>
+        <flexcomp name="art_cloth" type="grid" count="3 3 1"
+                  spacing="0.06 0.06 1" radius="0.005" dim="2" mass="0.1">
+          <contact selfcollide="none"/>
+          <elasticity young="4e3" poisson="0.3" thickness="0.005" damping="0.01"
+                      elastic2d="both"/>
+          <pin id="0"/>
+        </flexcomp>
+      </body>
+    </worldbody>
+  </mujoco>
+  )";
+  MjModelPtr m2 = LoadModelFromString(kXmlMixed, error, sizeof(error));
+  ASSERT_THAT(m2, NotNull()) << error;
+  MjDataPtr d2 = MakeData(m2);
+  for (int i = 0; i < m2->nv; i++) {
+    d2->qpos[i] += 0.003 * (mju_Halton(i + 1, 5) - 0.5);
+  }
+  mj_forward(m2.get(), d2.get());
+  ASSERT_EQ(d2->nisland, 1);
+  ASSERT_EQ(d2->nidof, m2->nv);
+  ASSERT_GT(d2->nefmK, 0);
+
+  int nv2 = m2->nv;
+  std::vector<mjtNum> v2(nv2), rf2(nv2, 0), ri2(nv2, 0);
+  for (int i = 0; i < nv2; i++) {
+    v2[i] = mju_Halton(i + 1, 7) - 0.5;
+  }
+  mj_effMulAdd(m2.get(), d2.get(), rf2.data(), v2.data(), /*flg_contact=*/1);
+  mj_effMulAddIsland(m2.get(), d2.get(), ri2.data(), v2.data(), 0);
+  mjtNum norm2 = 0;
+  for (int i = 0; i < nv2; i++) {
+    norm2 = mju_max(norm2, mju_abs(rf2[i]));
+  }
+  ASSERT_GT(norm2, 0);
+  for (int i = 0; i < nv2; i++) {
+    EXPECT_NEAR(ri2[i], rf2[i], MjTol(1e-11, 1e-4) * norm2)
+        << "mixed-island dof " << i;
+  }
+}
+
+// mj_effSolve with tolerance="0" must not produce NaN or false mjWARN_INERTIA
+TEST_F(MetricTest, EffSolveToleranceZeroNoNaNOrWarning) {
+  static constexpr char kXml[] = R"(
+  <mujoco>
+    <option integrator="discrete" solver="CG" tolerance="0" timestep="0.002"/>
+    <worldbody>
+      <body pos="0 0 0">
+        <joint name="j0" type="hinge" axis="0 1 0"/>
+        <geom type="capsule" fromto="0 0 0 0.2 0 0" size="0.02"
+              contype="0" conaffinity="0"/>
+        <body pos="0.2 0 0">
+          <joint name="j1" type="hinge" axis="0 1 0"/>
+          <geom type="capsule" fromto="0 0 0 0.2 0 0" size="0.02"
+                contype="0" conaffinity="0"/>
+          <body pos="0.2 0 0">
+            <joint name="j2" type="hinge" axis="0 1 0"/>
+            <geom type="capsule" fromto="0 0 0 0.2 0 0" size="0.02"
+                  contype="0" conaffinity="0"/>
+          </body>
+        </body>
+      </body>
+    </worldbody>
+    <tendon>
+      <fixed name="t" stiffness="30" damping="1.324">
+        <joint joint="j0" coef="1.0"/>
+        <joint joint="j1" coef="1.3"/>
+        <joint joint="j2" coef="1.6"/>
+      </fixed>
+    </tendon>
+  </mujoco>
+  )";
+  char error[1024] = {0};
+  MjModelPtr m = LoadModelFromString(kXml, error, sizeof(error));
+  ASSERT_THAT(m, NotNull()) << error;
+  MjDataPtr d = MakeData(m);
+
+  for (mjtNum damp : {static_cast<mjtNum>(1.300), static_cast<mjtNum>(1.324)}) {
+    m->tendon_damping[0] = damp;
+    std::vector<mjtNum> ref(m->nv);
+    m->opt.tolerance = 1e-8;
+    mj_resetData(m.get(), d.get());
+    for (int i = 0; i < m->nq; i++) {
+      d->qpos[i] = 0.3 * mju_sin(1.0 + i);
+      d->qvel[i] = mju_cos(2.0 + i);
+    }
+    mj_forward(m.get(), d.get());
+    ASSERT_GT(d->nefmT, 0);
+    mju_copy(ref.data(), d->qacc_smooth, m->nv);
+
+    m->opt.tolerance = 0;
+    mj_resetData(m.get(), d.get());
+    for (int i = 0; i < m->nq; i++) {
+      d->qpos[i] = 0.3 * mju_sin(1.0 + i);
+      d->qvel[i] = mju_cos(2.0 + i);
+    }
+    mj_forward(m.get(), d.get());
+    EXPECT_EQ(d->warning[mjWARN_INERTIA].number, 0);
+    for (int i = 0; i < m->nv; i++) {
+      EXPECT_TRUE(std::isfinite(d->qacc_smooth[i])) << "dof " << i;
+      EXPECT_NEAR(d->qacc_smooth[i], ref[i], MjTol(1e-7, 1e-4)) << "dof " << i;
     }
   }
 }

@@ -46,11 +46,12 @@ extern "C" {
 // vertices and hull edges, a sphere's centre and a capsule's axis endpoints and axis; the last
 // three stand the geom's radius inside its surface, which the gap subtracts.
 typedef enum {
-  mjcFLEX_VERT_TRI   = 0,  // flex vertex vs flex triangle
-  mjcFLEX_EDGE_EDGE  = 1,  // flex edge vs flex edge
-  mjcFLEX_VERT_GEOM  = 2,  // flex vertex vs geom surface
-  mjcGEOM_CORNER_TRI = 3,  // geom corner feature vs flex triangle
-  mjcGEOM_EDGE_EDGE  = 4,  // geom edge feature vs flex edge
+  mjcFLEX_VERT_TRI     = 0,  // flex vertex vs flex triangle
+  mjcFLEX_EDGE_EDGE    = 1,  // flex edge vs flex edge
+  mjcFLEX_VERT_GEOM    = 2,  // flex vertex vs geom surface
+  mjcGEOM_CORNER_TRI   = 3,  // geom corner feature vs flex triangle
+  mjcGEOM_EDGE_EDGE    = 4,  // geom edge feature vs flex edge
+  mjcGEOM_CORNER_EDGE  = 5,  // geom corner/sphere feature vs 1D flex edge
 } mjcFlexPairType;
 
 // One candidate contact pair: the geometric identity only.
@@ -72,7 +73,7 @@ int mjc_pairVerts(int* v, const mjcFlexPair* pair);
 
 // per-pair detection band: min over the pair's flex radii and `band` (see the header note on
 // midsurface gaps for why the radii enter the band and not the gap)
-mjtNum mjc_pairBand(const mjcFlexPair* pair, const mjtNum* radii, mjtNum band);
+MJAPI mjtNum mjc_pairBand(const mjcFlexPair* pair, const mjtNum* radii, mjtNum band);
 
 // Gap of a pair at configuration x, plus the gradient's direction n and its vertex weights:
 // dg/d(vertex idv[p]) = cw[p]*n, p < *nidx. gv/ge are the precomputed world-space geom corners and
@@ -96,11 +97,61 @@ MJAPI mjtNum mjc_pairGap(const mjcFlexPair* pair, const mjModel* m, const mjData
 // rides a moving body (pjnv[point] > 0; pjnv may be NULL when no point does): a point pinned to
 // a static body never moves towards them.
 // Under the ipc flag the IPC step detects and resolves these pairs itself, so the native pipeline
-// neither generates nor keeps a contact for them: two dim-2 flexes (a flex with itself included),
-// and a dim-2 flex against a static geom of a type the mode supports. Flex against a moving body,
-// against a dim-1 flex and against the other geom types stay native, with their friction.
+// neither generates nor keeps a contact for them: two dim-2 flexes (vertex or interpolated),
+// interpolated dim-3 flexes (via their boundary shell), or positive-radius circular dim-1 flexes
+// (a flex with itself included), and such a flex against a static geom of a type the mode supports
+// (for dim 1, cylinders and ellipsoids stay native since they lack geom edge/corner features).
+// Flex against a moving body, non-interpolated dim-3 flexes, zero-radius or box-section 1D flexes,
+// and the other geom types stay native, with their friction.
 MJAPI int mjc_ipcOwnsFlexFlex(const mjModel* m, int f1, int f2);
 MJAPI int mjc_ipcOwnsFlexGeom(const mjModel* m, int f, int g);
+
+// Per-flex surface topology for mjc_candidates (dim-1/2 alias mjModel; dim-3 is built lazily).
+typedef struct {
+  int is_dim3;                    // 1 if dim-3 shell tables below are populated
+  int built;                      // 1 if surface tables are populated (dim-3 is built lazily)
+  int ned;                        // edges per surface element (3 for dim >= 2, 1 for dim 1)
+  int edgenum;                    // number of surface edges
+  const int* tri;                 // surface triangles (3 ints each; flex_elem or flex_shell)
+  const int* edge;                // surface edges (2 ints each; flex_edge or stack sedge)
+  const int* triedge;             // surface edge ids per element/tri (flex_elemedge or striedge)
+  const int* tet_tri;             // dim-3 only: up to 4 shell tri ids per tet (4 * elemnum)
+  const unsigned char* tet_cnt;   // dim-3 only: shell tri count per tet (0..4, elemnum)
+} mjcCandSurf;
+
+// Per-step static broad-phase topology hoisted across repeated mjc_candidates calls in one step
+// (all arrays live on the caller's mjData stack frame; lazy dim-3 surface tables are allocated
+// into the same frame before each call's inner scratch mark).
+typedef struct {
+  int nfd, nfv, maxbvh, maxel, maxen;
+  char* fdyn;            // 1 if flex k has any dynamic vertex                               (nfd)
+  char* is_surf;         // 1 if point lies on surface (NULL if no dim-3 flex)               (nfv)
+  char* fok;             // static flex-pair filter (masks, selfcollide, static-static)  (nfd*nfd)
+  char* fok_live;        // per-call active flex-pair filter after root-AABB cull        (nfd*nfd)
+  char* geom_live;       // per-call flag: flex k has overlapping static geom features       (nfd)
+  int* vcell_lo;         // per-point cell range lo (NULL if no interp self-col)           (3*nfv)
+  int* vcell_hi;         // per-point cell range hi (NULL if no interp self-col)           (3*nfv)
+  int* ptbody;           // body of each point (-1 for interpolated flexes)              (npt_all)
+  mjtNum* dl;            // per-point sweep travel scratch                                   (nfv)
+  mjtNum* fsweep;        // per-flex max travel scratch                                      (nfd)
+  mjtNum* fstale;        // per-flex max BVH staleness scratch                               (nfd)
+  mjtNum* rmax;          // per-flex max vertex radius scratch                               (nfd)
+  mjtNum* fbox;          // per-flex dynamic vert box [c(3), h(3), marg] (<0 if none)      (7*nfd)
+  mjcCandSurf* surf;     // per-flex surface tables                                          (nfd)
+} mjcCandTopo;
+
+// initialize per-step broad-phase topology on the caller's mjData stack frame
+MJAPI void mjc_candTopoInit(const mjModel* m, mjData* d, mjcCandTopo* topo, int nfv,
+                            const int* fidx, const int* pjnv, const int* flist, const int* fxadr,
+                            int nfd);
+
+// mjc_candidates reusing a per-step mjcCandTopo (caller's stack frame stays active across calls)
+MJAPI int mjc_candidatesTopo(const mjModel* m, mjData* d, const mjtNum* x, const mjtNum* gv,
+                             const mjtNum* ge, const int* gvgeom, const int* gegeom, int ngv,
+                             int nge, const mjtNum* radii, mjtNum thresh, mjtNum threshGeom,
+                             const mjtNum* dfrom, const mjtNum* dto, mjtNum ghat, int nfv, int npt,
+                             const int* fidx, const int* pjnv, const int* flist, const int* fxadr,
+                             int nfd, const int* pt2flex, mjcCandTopo* topo, mjcFlexPair** cand);
 
 MJAPI int mjc_candidates(const mjModel* m, mjData* d, const mjtNum* x, const mjtNum* gv,
                          const mjtNum* ge, const int* gvgeom, const int* gegeom, int ngv, int nge,

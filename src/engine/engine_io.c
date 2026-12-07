@@ -2585,38 +2585,45 @@ static const char* validateActuators(const mjModel* m) {
 
 
 // validate num nodes of a bounding volume hierarchy at address adr, whose leaves have ids
-// smaller than nleaf; return 1 if valid, 0 otherwise
+// smaller than nleaf; return 1 if valid strict DFS preorder, 0 otherwise
 static int validBvh(const mjModel* m, int adr, int num, int nleaf) {
   // the root is read without checking the number of nodes
   if (num == 0) {
     return adr == -1;
   }
+  if (num < 0 || (num & 1) == 0) {
+    return 0;
+  }
 
-  for (int i=0; i < num; i++) {
+  int cap = (num + 1) / 2;
+  int* sidx = (int*)mju_malloc((size_t)cap * sizeof(int));
+  int valid = 1, sp = 0;
+  for (int i=num-1; i >= 0; i--) {
     const int* child = m->bvh_child + 2*((mjtSize)adr + i);
     int nodeid = m->bvh_nodeid[adr+i];
 
     // leaf: no children, the id of its element
     if (child[0] == -1 && child[1] == -1) {
-      if (nodeid < 0 || nodeid >= nleaf) {
-        return 0;
+      if (nodeid < 0 || nodeid >= nleaf || sp >= cap) {
+        valid = 0;
+        break;
       }
-      continue;
+      sidx[sp++] = i;
     }
 
-    // internal node: no id, two children which are both used without checks; they are local
-    // and after their parent, the traversal stays in the tree and terminates
-    if (nodeid != -1) {
-      return 0;
-    }
-    for (int k=0; k < 2; k++) {
-      if (child[k] <= i || child[k] >= num) {
-        return 0;
+    // internal node: no id, strict DFS preorder (left = i+1, right follows left subtree)
+    else {
+      if (nodeid != -1 || sp < 2 || child[0] != sidx[sp-1] || child[1] != sidx[sp-2]) {
+        valid = 0;
+        break;
       }
+      sidx[sp-2] = i;
+      sp--;
     }
   }
+  mju_free(sidx);
 
-  return 1;
+  return valid && sp == 1;
 }
 
 
@@ -2651,6 +2658,8 @@ static const char* validateBvh(const mjModel* m) {
 
 // validate the convex hull graphs and the octrees of the meshes
 static const char* validateMeshes(const mjModel* m) {
+  // hull blocks are packed back-to-back in mesh and vertex order, so checking all of them is linear
+  mjtSize nextblk = 0;
   for (int i=0; i < m->nmesh; i++) {
     // graph: numvert, numface, vert_edgeadr(numvert), vert_globalid(numvert),
     //        edge_localid(numvert+3*numface), face_globalid(3*numface)
@@ -2698,6 +2707,33 @@ static const char* validateMeshes(const mjModel* m) {
           return "Invalid model: mesh_extrema out of bounds.";
         }
       }
+
+      // 4-wide SoA hull edge blocks
+      mjtSize hvadr = m->mesh_hullvertadr[i];
+      if (hvadr >= 0) {
+        if (!validRange(hvadr, numvert, m->nmeshhullvert)) {
+          return "Invalid model: mesh_hullblk out of bounds.";
+        }
+        const int* hullblk = m->mesh_hullblk + 2*hvadr;
+        for (mjtSize j=0; j < numvert; j++) {
+          int b0 = hullblk[2*j];
+          int b1 = hullblk[2*j+1];
+          if (b0 != nextblk || b1 < b0 || b1 > m->nmeshhullblk) {
+            return "Invalid model: mesh_hullblk out of bounds.";
+          }
+          nextblk = b1;
+          for (int b=b0; b < b1; b++) {
+            const int* ids = m->mesh_hulledge_id + 4*(mjtSize)b;
+            for (int k=0; k < 4; k++) {
+              if (ids[k] < 0 || ids[k] >= numvert) {
+                return "Invalid model: mesh_hulledge_id out of bounds.";
+              }
+            }
+          }
+        }
+      }
+    } else if (m->mesh_hullvertadr[i] != -1) {
+      return "Invalid model: mesh_hullvertadr of a mesh without graph is not -1.";
     }
 
     // octree: the root is read without checking the number of nodes; a node is a leaf or has
@@ -2874,6 +2910,7 @@ const char* mj_validateReferences(const mjModel* m) {
   X(mesh_faceadr,       nmesh,          nmeshface     , m->mesh_facenum        ) \
   X(mesh_bvhadr,        nmesh,          nbvh          , m->mesh_bvhnum         ) \
   X(mesh_graphadr,      nmesh,          nmeshgraph    , 0                      ) \
+  X(mesh_hullvertadr,   nmesh,          nmeshhullvert , 0                      ) \
   X(mesh_polyadr,       nmesh,          nmeshpoly     , m->mesh_polynum        ) \
   X(mesh_polyvertadr,   nmeshpoly,      nmeshpolyvert , m->mesh_polyvertnum    ) \
   X(mesh_polymapadr,    nmeshvert,      nmeshpolymap  , m->mesh_polymapnum     ) \
@@ -3040,7 +3077,6 @@ const char* mj_validateReferences(const mjModel* m) {
   VALIDATE_SPARSE(B,          m->nbody,       m->nv,       m->nB,     1);
   VALIDATE_SPARSE(ten_J,      m->ntendon,     m->nv,       m->nJten,  0);
   VALIDATE_SPARSE(flexedge_J, m->nflexedge,   m->nv,       m->nJfe,   1);
-  VALIDATE_SPARSE(efm0_L,     m->nefm0dof,    m->nefm0dof, m->nefm0L, 1);
   #undef VALIDATE_SPARSE
 
   // special logic that doesn't fit in the macro:
@@ -3177,11 +3213,6 @@ const char* mj_validateReferences(const mjModel* m) {
       return "Invalid model: mapM2D out of bounds.";
     }
   }
-  for (int i=0; i < m->nefm0dof; i++) {
-    if (m->efm0_dofid[i] < 0 || m->efm0_dofid[i] >= m->nv) {
-      return "Invalid model: efm0_dofid out of bounds.";
-    }
-  }
   for (int i=0; i < m->nefmCvert; i++) {
     if (m->efmC_perm[i] < -1 || m->efmC_perm[i] >= m->nv) {
       return "Invalid model: efmC_perm out of bounds.";
@@ -3208,6 +3239,33 @@ const char* mj_validateReferences(const mjModel* m) {
       }
     }
     int dim = m->flex_dim[f];
+    if (dim == 1 && m->flex_bendingadr[f] >= 0) {
+      mjtNum nhinge = m->flex_bending[m->flex_bendingadr[f]];
+      if (!(nhinge >= 0 && nhinge < (1 << 28))) {
+        return "Invalid model: rod hinge count out of bounds.";
+      }
+      mjtSize nbend = boundedProduct((int)nhinge, mjROD_HINGE_SIZE, INT_MAX - 1);
+      if (nbend < 0 || !validRange(m->flex_bendingadr[f], 1 + nbend, m->nflexbending)) {
+        return "Invalid model: flex_bendingadr out of bounds.";
+      }
+      int nvert = m->flex_vertnum[f];
+      const mjtNum* bend = m->flex_bending + m->flex_bendingadr[f] + 1;
+      for (int h=0; h < (int)nhinge; h++) {
+        const mjtNum* hinge = bend + (mjtSize)mjROD_HINGE_SIZE * h;
+        for (int k=0; k < 3; k++) {
+          if (!(hinge[k] >= 0 && (double)hinge[k] < (double)nvert)) {
+            return "Invalid model: rod hinge vertex out of bounds.";
+          }
+        }
+        if (hinge[3] != -1 && !(hinge[3] >= 0 && (double)hinge[3] < (double)nvert)) {
+          return "Invalid model: rod hinge vertex out of bounds.";
+        }
+        if (hinge[3] < 0 &&
+            hinge[7] != -1 && !(hinge[7] >= 0 && (double)hinge[7] < (double)m->njnt)) {
+          return "Invalid model: rod twist joint out of bounds.";
+        }
+      }
+    }
     mjtSize nplastic = 0;
     if (m->flex_interp[f] > 0) {
       nplastic = 6 * (mjtSize)ncell;
@@ -3222,10 +3280,6 @@ const char* mj_validateReferences(const mjModel* m) {
       nplastic = 3 * 2 * (nyz + nxz + nxy);
     } else if (dim == 1) {
       if (m->flex_plasticadr[f] >= 0 && m->flex_bendingadr[f] >= 0) {
-        mjtNum nhinge = m->flex_bending[m->flex_bendingadr[f]];
-        if (!(nhinge >= 0 && nhinge < (1 << 28))) {
-          return "Invalid model: rod hinge count out of bounds.";
-        }
         nplastic = mj_rodStateSize(m, f);
       }
     } else {

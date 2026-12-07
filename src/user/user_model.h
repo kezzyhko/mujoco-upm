@@ -95,8 +95,6 @@ class mjCModel_ : public mjsElement {
   mjtSize nflexelemdata;   // number of element vertex ids in all flexes
   mjtSize nflexstiffness;  // number of stiffness parameters in all flexes
   mjtSize nflexbending;    // number of bending parameters in all flexes
-  mjtSize nefm0dof;        // number of dofs covered by the bending factor
-  mjtSize nefm0L;          // number of non-zeros in the bending factor
   mjtSize nefmCvert;       // number of sparse metric factor ordering slots
   mjtSize nflexelemedge;   // number of element edges in all flexes
   mjtSize nflexshelldata;  // number of shell fragment vertex ids in all flexes
@@ -109,6 +107,8 @@ class mjCModel_ : public mjsElement {
   mjtSize nmeshface;       // number of triangular faces in all meshes
   mjtSize nmeshpoly;       // number of polygon faces in all meshes
   mjtSize nmeshgraph;      // number of ints in mesh auxiliary data
+  mjtSize nmeshhullvert;   // number of hull vertices in all meshes
+  mjtSize nmeshhullblk;    // number of 4-wide hull edge blocks in all meshes
   mjtSize nmeshpolyvert;   // number of vertices in all polygon faces
   mjtSize nmeshpolymap;    // number of polygons in vertex map
   mjtSize nskinvert;       // number of vertices in all skins

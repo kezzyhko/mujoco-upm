@@ -645,8 +645,6 @@ typedef struct mjModel_ {
   mjtSize nflexelemdata;          // number of element vertex ids in all flexes
   mjtSize nflexstiffness;         // number of stiffness parameters in all flexes
   mjtSize nflexbending;           // number of bending parameters in all flexes
-  mjtSize nefm0dof;               // number of dofs covered by the constant metric factor
-  mjtSize nefm0L;                 // number of non-zeros in the constant metric factor
   mjtSize nefmCvert;              // number of sparse metric factor ordering slots
   mjtSize nflexelemedge;          // number of element edge ids in all flexes
   mjtSize nflexshelldata;         // number of shell fragment vertex ids in all flexes
@@ -659,6 +657,8 @@ typedef struct mjModel_ {
   mjtSize nmeshtexcoord;          // number of texcoords in all meshes
   mjtSize nmeshface;              // number of triangular faces in all meshes
   mjtSize nmeshgraph;             // number of ints in mesh auxiliary data
+  mjtSize nmeshhullvert;          // number of hull vertices in all meshes
+  mjtSize nmeshhullblk;           // number of 4-wide hull edge blocks in all meshes
   mjtSize nmeshpoly;              // number of polygons in all meshes
   mjtSize nmeshpolyvert;          // number of vertices in all polygons
   mjtSize nmeshpolymap;           // number of polygons in vertex map
@@ -977,11 +977,6 @@ typedef struct mjModel_ {
   mjtNum*   flex_size;            // vertex bounding box half sizes in qpos0  (nflex x 3)
   mjtNum*   flex_stiffness;       // finite element stiffness matrix          (nflexstiffness x 1)
   mjtNum*   flex_bending;         // bending stiffness                        (nflexbending x 1)
-  int*      efm0_dofid;           // constant metric factor row->dof address  (nefm0dof x 1)
-  int*      efm0_L_rownnz;        // constant metric factor row nonzeros      (nefm0dof x 1)
-  int*      efm0_L_rowadr;        // constant metric factor row addresses     (nefm0dof x 1)
-  int*      efm0_L_colind;        // constant metric factor column indices    (nefm0L x 1)
-  mjtNum*   efm0_L;               // factor of M + (dt^2+dt*d)*K_bend         (nefm0L x 1)
   int*      efmC_perm;            // sparse factor order: vertex dof or -1    (nefmCvert x 1)
   mjtNum*   flex_damping;         // Rayleigh's damping coefficient           (nflex x 1)
   mjtNum*   flex_yield;           // yield strain (stretch, bend); 0: elastic (nflex x 2)
@@ -1014,6 +1009,7 @@ typedef struct mjModel_ {
   int*      mesh_texcoordadr;     // texcoord data address; -1: no texcoord   (nmesh x 1)
   int*      mesh_texcoordnum;     // number of texcoord                       (nmesh x 1)
   int*      mesh_graphadr;        // graph data address; -1: no graph         (nmesh x 1)
+  int*      mesh_hullvertadr;     // hull vertex address; -1: no hull blocks  (nmesh x 1)
   int*      mesh_extrema;         // extremum vertices in 3x3x3 directions    (nmesh x 27)
   float*    mesh_vert;            // vertex positions for all meshes          (nmeshvert x 3)
   float*    mesh_normal;          // normals for all meshes                   (nmeshnormal x 3)
@@ -1022,6 +1018,9 @@ typedef struct mjModel_ {
   int*      mesh_facenormal;      // normal face data                         (nmeshface x 3)
   int*      mesh_facetexcoord;    // texture face data                        (nmeshface x 3)
   int*      mesh_graph;           // convex graph data                        (nmeshgraph x 1)
+  int*      mesh_hullblk;         // hull vertex block [start, end)           (nmeshhullvert x 2)
+  float*    mesh_hulledge_vert;   // 4-wide SoA neighbor coords (x4,y4,z4)    (nmeshhullblk x 12)
+  int*      mesh_hulledge_id;     // 4-wide neighbor local ids                (nmeshhullblk x 4)
   mjtNum*   mesh_scale;           // scaling applied to asset vertices        (nmesh x 3)
   mjtNum*   mesh_pos;             // translation applied to asset vertices    (nmesh x 3)
   mjtNum*   mesh_quat;            // rotation applied to asset vertices       (nmesh x 4)
@@ -2298,7 +2297,7 @@ typedef struct mjsFlex_ {          // flex specification
   mjStringVec* material;           // name of material used for rendering
   double young;                    // Young's modulus
   double poisson;                  // Poisson's ratio
-  double shear;                    // 1D torsion shear modulus; 0: young / (2 (1 + poisson))
+  double shear;                    // shear modulus (1D torsion, 2D in-plane); 0: isotropic
   double damping;                  // Rayleigh's damping
   double thickness;                // thickness (2D only)
   double stressyield[2];           // yield strain thresholds (stretch, bend); 0: elastic
@@ -2661,8 +2660,9 @@ typedef enum mjtEnableBit {       // enable optional feature bitflags
   mjENBL_DIAGEXACT    = 1<<5,     // exact diagonal of constraint inertia
   mjENBL_IPC          = 1<<6,     // IPC flex contact mode of the discrete integrator
   mjENBL_SPECULATIVE  = 1<<7,     // speculative contacts
+  mjENBL_PRIMALNOSLIP = 1<<8,     // primal NoSlip solver for Newton and CG
 
-  mjNENABLE           = 8         // number of enable flags
+  mjNENABLE           = 9         // number of enable flags
 } mjtEnableBit;
 typedef enum mjtJoint {           // type of degree of freedom
   mjJNT_FREE          = 0,        // global position and orientation (quat)       (7)
@@ -3751,7 +3751,8 @@ const char* mjENABLESTRING[mjNENABLE] = {
   "Sleep",
   "DiagExact",
   "IPC",
-  "Speculative"
+  "Speculative",
+  "PrimalNoSlip"
 };
 const char* mjTIMERSTRING[mjNTIMER]= {
   "step",

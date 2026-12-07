@@ -110,6 +110,207 @@ TEST_F(CoreSmoothTest, MjKinematicsWorldXipos) {
   EXPECT_THAT(AsVector(&data->xipos[0], 3), ElementsAre(0, 0, 0));
 }
 
+// Verify mj_kinematics1 fast paths (zero jnt_pos and near-unit quat) are
+// bit-exact against the unoptimized reference, including signed zeros.
+TEST_F(CoreSmoothTest, MjKinematics1BitExactFastPaths) {
+  constexpr char xml[] = R"(
+  <mujoco>
+    <worldbody>
+      <body name="free_b" pos="0 0 1">
+        <freejoint/>
+        <geom size="0.1"/>
+        <body name="hinge_zero_pos" pos="0 0 0">
+          <joint type="hinge" pos="0 0 0" axis="0 1 0"/>
+          <geom size="0.1"/>
+          <body name="hinge_nz_pos" pos="0.1 -0.2 0.3">
+            <joint type="hinge" pos="0.05 -0.03 0.08" axis="1 0 0"/>
+            <joint type="hinge" pos="0 0 0" axis="0 0 1"/>
+            <geom size="0.1"/>
+          </body>
+        </body>
+        <body name="ball_b" pos="-0.2 0.1 0.0">
+          <joint type="ball" pos="0 0 0"/>
+          <geom size="0.1"/>
+          <body name="ball_nz" pos="0.1 0 0">
+            <joint type="ball" pos="0.02 0.04 -0.06"/>
+            <geom size="0.1"/>
+          </body>
+        </body>
+        <body name="slide_b" pos="0 0 0">
+          <joint type="slide" pos="0 0 0" axis="0 0 1"/>
+          <geom size="0.1"/>
+        </body>
+      </body>
+      <body name="mocap_b" mocap="true" pos="0 0 0">
+        <geom size="0.1"/>
+      </body>
+    </worldbody>
+  </mujoco>
+  )";
+  char error[1024];
+  MjModelPtr model = LoadModelFromString(xml, error, sizeof(error));
+  ASSERT_THAT(model.get(), NotNull()) << error;
+  MjDataPtr data = MakeData(model);
+
+  auto ref_rot_vec_quat = [](mjtNum res[3], const mjtNum vec[3],
+                             const mjtNum q[4]) {
+    mjtNum tmp[3] = {
+        q[0] * vec[0] + q[2] * vec[2] - q[3] * vec[1],
+        q[0] * vec[1] + q[3] * vec[0] - q[1] * vec[2],
+        q[0] * vec[2] + q[1] * vec[1] - q[2] * vec[0],
+    };
+    res[0] = vec[0] + 2 * (q[2] * tmp[2] - q[3] * tmp[1]);
+    res[1] = vec[1] + 2 * (q[3] * tmp[0] - q[1] * tmp[2]);
+    res[2] = vec[2] + 2 * (q[1] * tmp[1] - q[2] * tmp[0]);
+  };
+
+  auto ref_normalize4 = [](mjtNum vec[4]) {
+    mjtNum norm = mju_sqrt((vec[0] * vec[0] + vec[1] * vec[1]) +
+                           (vec[2] * vec[2] + vec[3] * vec[3]));
+    if (norm < mjMINVAL) {
+      vec[0] = 1;
+      vec[1] = vec[2] = vec[3] = 0;
+    } else if (mju_abs(norm - 1) > mjMINVAL) {
+      mjtNum inv = 1 / norm;
+      for (int k = 0; k < 4; ++k) vec[k] *= inv;
+    }
+    return norm;
+  };
+
+  auto check_bit_exact = [&](const mjModel* m, mjData* d) {
+    // Run baseline mj_kinematics1 reference into separate arrays.
+    int nbody = m->nbody;
+    int njnt = m->njnt;
+    std::vector<mjtNum> rxpos(3 * nbody, 0), rxquat(4 * nbody, 0),
+        rxmat(9 * nbody, 0), rxanchor(3 * njnt, 0), rxaxis(3 * njnt, 0);
+    rxquat[0] = 1;
+    rxmat[0] = rxmat[4] = rxmat[8] = 1;
+    for (int i = 1; i < nbody; ++i) {
+      mjtNum xpos[3], xquat[4];
+      int jntadr = m->body_jntadr[i];
+      int jntnum = m->body_jntnum[i];
+      if (jntnum == 1 && m->jnt_type[jntadr] == mjJNT_FREE) {
+        int qadr = m->jnt_qposadr[jntadr];
+        mju_copy3(xpos, d->qpos + qadr);
+        mju_copy4(xquat, d->qpos + qadr + 3);
+        ref_normalize4(xquat);
+        mju_copy3(rxanchor.data() + 3 * jntadr, xpos);
+        mju_copy3(rxaxis.data() + 3 * jntadr, m->jnt_axis + 3 * jntadr);
+      } else {
+        int pid = m->body_parentid[i];
+        const mjtNum *bodypos, *bodyquat;
+        mjtNum quat[4];
+        if (m->body_mocapid[i] >= 0) {
+          bodypos = d->mocap_pos + 3 * m->body_mocapid[i];
+          mju_copy4(quat, d->mocap_quat + 4 * m->body_mocapid[i]);
+          ref_normalize4(quat);
+          bodyquat = quat;
+        } else {
+          bodypos = m->body_pos + 3 * i;
+          bodyquat = m->body_quat + 4 * i;
+        }
+        if (pid) {
+          mju_mulMatVec3(xpos, rxmat.data() + 9 * pid, bodypos);
+          mju_addTo3(xpos, rxpos.data() + 3 * pid);
+          mju_mulQuat(xquat, rxquat.data() + 4 * pid, bodyquat);
+        } else {
+          mju_copy3(xpos, bodypos);
+          mju_copy4(xquat, bodyquat);
+        }
+        mjtNum xanchor[3], xaxis[3];
+        for (int j = 0; j < jntnum; ++j) {
+          int jid = jntadr + j;
+          int qadr = m->jnt_qposadr[jid];
+          mjtJoint jtype = static_cast<mjtJoint>(m->jnt_type[jid]);
+          ref_rot_vec_quat(xaxis, m->jnt_axis + 3 * jid, xquat);
+          ref_rot_vec_quat(xanchor, m->jnt_pos + 3 * jid, xquat);
+          mju_addTo3(xanchor, xpos);
+          if (jtype == mjJNT_SLIDE) {
+            mju_addToScl3(xpos, xaxis, d->qpos[qadr] - m->qpos0[qadr]);
+          } else {
+            mjtNum qloc[4];
+            if (jtype == mjJNT_BALL) {
+              mju_copy4(qloc, d->qpos + qadr);
+              ref_normalize4(qloc);
+            } else {
+              mju_axisAngle2Quat(qloc, m->jnt_axis + 3 * jid,
+                                 d->qpos[qadr] - m->qpos0[qadr]);
+            }
+            mju_mulQuat(xquat, xquat, qloc);
+            mjtNum vec[3];
+            ref_rot_vec_quat(vec, m->jnt_pos + 3 * jid, xquat);
+            mju_sub3(xpos, xanchor, vec);
+          }
+          mju_copy3(rxanchor.data() + 3 * jid, xanchor);
+          mju_copy3(rxaxis.data() + 3 * jid, xaxis);
+        }
+      }
+      ref_normalize4(xquat);
+      mju_copy4(rxquat.data() + 4 * i, xquat);
+      mju_copy3(rxpos.data() + 3 * i, xpos);
+      mju_quat2Mat(rxmat.data() + 9 * i, xquat);
+    }
+
+    mj_kinematics(m, d);
+    EXPECT_EQ(std::memcmp(d->xpos, rxpos.data(), 3 * nbody * sizeof(mjtNum)),
+              0);
+    EXPECT_EQ(std::memcmp(d->xquat, rxquat.data(), 4 * nbody * sizeof(mjtNum)),
+              0);
+    EXPECT_EQ(std::memcmp(d->xmat, rxmat.data(), 9 * nbody * sizeof(mjtNum)),
+              0);
+    EXPECT_EQ(
+        std::memcmp(d->xanchor, rxanchor.data(), 3 * njnt * sizeof(mjtNum)), 0);
+    EXPECT_EQ(std::memcmp(d->xaxis, rxaxis.data(), 3 * njnt * sizeof(mjtNum)),
+              0);
+  };
+
+  // Case 1: default qpos (zero angles, unit quats, zero jnt_pos).
+  mj_resetData(model.get(), data.get());
+  check_bit_exact(model.get(), data.get());
+
+  // Case 2: -0.0 in xpos and xquat with zero hinge angles and +0.0 jnt_pos.
+  const mjtNum nz = -static_cast<mjtNum>(0.0);
+  data->qpos[0] = nz;
+  data->qpos[1] = nz;
+  data->qpos[2] = nz;
+  data->qpos[3] = static_cast<mjtNum>(1.0);
+  data->qpos[4] = nz;
+  data->qpos[5] = static_cast<mjtNum>(0.0);
+  data->qpos[6] = nz;
+  check_bit_exact(model.get(), data.get());
+
+  // Case 3: -0.0 in jnt_pos (must not trigger +0.0 jnt_pos fast path).
+  model->jnt_pos[3 * 1 + 0] = nz;
+  check_bit_exact(model.get(), data.get());
+  model->jnt_pos[3 * 1 + 0] = 0;
+
+  // Case 4: non-unit, near-unit, and zero quats + nonzero angles.
+  data->qpos[3] = static_cast<mjtNum>(1.0 + 0.5 * mjMINVAL);
+  data->qpos[4] = static_cast<mjtNum>(0.0);
+  data->qpos[5] = static_cast<mjtNum>(0.0);
+  data->qpos[6] = static_cast<mjtNum>(0.0);
+  data->qpos[7] = static_cast<mjtNum>(0.3);
+  data->qpos[8] = static_cast<mjtNum>(-0.4);
+  data->qpos[9] = static_cast<mjtNum>(0.0);
+  // Non-unit ball quat and zero mocap quat.
+  data->qpos[10] = static_cast<mjtNum>(0.5);
+  data->qpos[11] = static_cast<mjtNum>(0.5);
+  data->qpos[12] = static_cast<mjtNum>(0.5);
+  data->qpos[13] = static_cast<mjtNum>(0.6);
+  data->mocap_quat[0] = 0;
+  data->mocap_quat[1] = 0;
+  data->mocap_quat[2] = 0;
+  data->mocap_quat[3] = 0;
+  check_bit_exact(model.get(), data.get());
+
+  // Case 5: quat just outside 1.5*mjMINVAL threshold.
+  data->qpos[3] = static_cast<mjtNum>(1.0 + 2.0 * mjMINVAL);
+  data->qpos[4] = static_cast<mjtNum>(0.0);
+  data->qpos[5] = static_cast<mjtNum>(0.0);
+  data->qpos[6] = static_cast<mjtNum>(0.0);
+  check_bit_exact(model.get(), data.get());
+}
+
 // ----------------------------- mj_tendon -------------------------------------
 
 TEST_F(CoreSmoothTest, FixedTendonSortedIndices) {
@@ -675,10 +876,95 @@ TEST_F(CoreSmoothTest, SpatialTendonSharedAncestorsSpool) {
   mj_deleteData(d);
 }
 
+TEST_F(CoreSmoothTest, TendonDotZeroLengthSegmentDenseSparseAgree) {
+  static constexpr char xml[] = R"(
+  <mujoco>
+    <worldbody>
+      <site name="s0" pos="0.1 0.2 1.0"/>
+      <body name="c1" pos="0 0 0.5">
+        <joint name="h1"/>
+        <geom type="capsule" fromto="0 0 0 0.25 0 0" size="0.02" mass="0.3"
+              contype="0" conaffinity="0"/>
+        <site name="s1" pos="0.25 0.125 0"/>
+        <body name="c2" pos="0.5 0 0">
+          <joint name="h2" axis="0 1 1"/>
+          <geom type="capsule" fromto="0 0 0 -0.25 0 0" size="0.02" mass="0.3"
+                contype="0" conaffinity="0"/>
+          <site name="s2" pos="-0.25 0.125 0"/>
+        </body>
+      </body>
+    </worldbody>
+    <tendon>
+      <spatial name="t" armature="0.5">
+        <site site="s0"/>
+        <site site="s1"/>
+        <site site="s2"/>
+      </spatial>
+      <spatial name="t_rev" armature="0.5">
+        <site site="s2"/>
+        <site site="s1"/>
+        <site site="s0"/>
+      </spatial>
+    </tendon>
+  </mujoco>
+  )";
+  char error[1024];
+  MjModelPtr m = LoadModelFromString(xml, error, sizeof(error));
+  ASSERT_THAT(m.get(), NotNull()) << error;
+  MjDataPtr d = MakeData(m);
+
+  // h2 == 0 makes segment s1-s2 zero-length while h1 is common to c1 and c2
+  const std::array<std::array<mjtNum, 4>, 4> states = {{
+      {static_cast<mjtNum>(0.3), static_cast<mjtNum>(0.0),
+       static_cast<mjtNum>(0.7), static_cast<mjtNum>(-0.5)},
+      {static_cast<mjtNum>(0.3), static_cast<mjtNum>(1e-6),
+       static_cast<mjtNum>(0.7), static_cast<mjtNum>(-0.5)},
+      {static_cast<mjtNum>(0.3), static_cast<mjtNum>(-1e-6),
+       static_cast<mjtNum>(0.7), static_cast<mjtNum>(-0.5)},
+      {static_cast<mjtNum>(-0.4), static_cast<mjtNum>(0.6),
+       static_cast<mjtNum>(-1.2), static_cast<mjtNum>(0.9)},
+  }};
+
+  for (const auto& st : states) {
+    m->opt.jacobian = mjJAC_DENSE;
+    mj_resetData(m.get(), d.get());
+    d->qpos[0] = st[0];
+    d->qpos[1] = st[1];
+    d->qvel[0] = st[2];
+    d->qvel[1] = st[3];
+    mj_forward(m.get(), d.get());
+    std::vector<mjtNum> dot_dense(m->ntendon);
+    for (int t = 0; t < m->ntendon; t++) {
+      dot_dense[t] = mj_tendonDot(m.get(), d.get(), t, d->qvel);
+    }
+    std::vector<mjtNum> bias_dense(d->qfrc_bias, d->qfrc_bias + m->nv);
+
+    m->opt.jacobian = mjJAC_SPARSE;
+    mj_resetData(m.get(), d.get());
+    d->qpos[0] = st[0];
+    d->qpos[1] = st[1];
+    d->qvel[0] = st[2];
+    d->qvel[1] = st[3];
+    mj_forward(m.get(), d.get());
+    std::vector<mjtNum> dot_sparse(m->ntendon);
+    for (int t = 0; t < m->ntendon; t++) {
+      dot_sparse[t] = mj_tendonDot(m.get(), d.get(), t, d->qvel);
+    }
+    std::vector<mjtNum> bias_sparse(d->qfrc_bias, d->qfrc_bias + m->nv);
+
+    EXPECT_THAT(dot_dense, Pointwise(MjNear(1e-12, 1e-5), dot_sparse))
+        << "h2=" << st[1];
+    EXPECT_THAT(bias_dense, Pointwise(MjNear(1e-12, 1e-5), bias_sparse))
+        << "h2=" << st[1];
+  }
+}
+
 static const char* const kTen_offtree =
     "engine/testdata/core_smooth/ten_armature_offtree.xml";
 
 TEST_F(CoreSmoothTest, TendonArmature) {
+  mock_warning_handler.ExpectWarnings(
+      "inertial coupling between branches is not modeled");
   const std::string xml_path = GetTestDataFilePath(kTen_offtree);
   char error[1024];
   mjModel* m = mj_loadXML(xml_path.c_str(), nullptr, error, sizeof(error));
@@ -4466,6 +4752,8 @@ TEST_F(CoreSmoothTest, TendonArmatureAndBiasSkipSleepingDof) {
     </tendon>
   </mujoco>
   )";
+  mock_warning_handler.ExpectWarnings(
+      "inertial coupling between branches is not modeled");
   char error[1024];
   MjModelPtr model = LoadModelFromString(xml, error, sizeof(error));
   ASSERT_THAT(model.get(), NotNull()) << error;
@@ -4560,6 +4848,8 @@ TEST_F(CoreSmoothTest, TendonBiasTwoTreeArmatureInversePopulatesSleepingDof) {
     </tendon>
   </mujoco>
   )";
+  mock_warning_handler.ExpectWarnings(
+      "inertial coupling between branches is not modeled");
   char error[1024];
   MjModelPtr model = LoadModelFromString(xml, error, sizeof(error));
   ASSERT_THAT(model.get(), NotNull()) << error;
@@ -5334,6 +5624,107 @@ TEST_F(CoreSmoothTest, SpoolAnchorBodyMismatchNoOOB) {
   for (int i = 0; i < model->ntendon; ++i) {
     EXPECT_MJTNUM_EQ(data->ten_length[i], data_ref->ten_length[i]);
     EXPECT_MJTNUM_EQ(data->ten_J[i], data_ref->ten_J[i]);
+  }
+}
+
+// Verify bit-exact flexelem_aabb and dynamic BVH updates across dim=1,2,3
+// (including boundary lastvert loads, size-3 subtrees, and activelayers
+// subsets).
+TEST_F(CoreSmoothTest, FlexDynamicBVHBitExact) {
+  static constexpr char kXml[] = R"(
+  <mujoco>
+    <worldbody>
+      <flexcomp name="rod" type="grid" dim="1" count="9 1 1"
+                spacing="0.05 0.05 0.05" pos="-1 0 0.5" radius="0.004" mass="1">
+        <edge equality="true"/>
+        <contact selfcollide="bvh"/>
+      </flexcomp>
+      <flexcomp name="cloth" type="grid" dim="2" count="9 9 1"
+                spacing="0.04 0.04 0.04" pos="0 0 0.5" radius="0.004" mass="1">
+        <edge equality="true"/>
+        <contact selfcollide="bvh"/>
+      </flexcomp>
+      <flexcomp name="tet_sub" type="grid" dim="3" count="4 4 4"
+                spacing="0.04 0.04 0.04" pos="1 0 0.5" radius="0.004" mass="1"
+                dof="trilinear" cellcount="2 2 2">
+        <elasticity young="1e4" poisson="0.2"/>
+        <contact selfcollide="bvh" activelayers="1"/>
+      </flexcomp>
+    </worldbody>
+  </mujoco>
+  )";
+  char error[1024];
+  MjModelPtr model = LoadModelFromString(kXml, error, sizeof(error));
+  ASSERT_THAT(model.get(), NotNull()) << error;
+  MjDataPtr data = MakeData(model);
+  mjModel* m = model.get();
+  mjData* d = data.get();
+
+  for (int i = 0; i < m->nv; ++i) {
+    d->qvel[i] = 0.2 * std::sin(0.5 * i + 0.1);
+  }
+  mj_integratePos(m, d->qpos, d->qvel, 0.05);
+  mj_kinematics(m, d);
+  mj_flex(m, d);
+
+  auto check_bvh_exact = [&](int f) {
+    int bvhadr = m->flex_bvhadr[f];
+    int bvhnum = m->flex_bvhnum[f];
+    ASSERT_GE(bvhadr, 0);
+    ASSERT_GT(bvhnum, 0);
+    const mjtNum* bvh = d->bvh_aabb_dyn + 6 * (bvhadr - m->nbvhstatic);
+    const mjtNum* elem_aabb = d->flexelem_aabb + 6 * m->flex_elemadr[f];
+    std::vector<mjtNum> lo(3 * bvhnum), hi(3 * bvhnum);
+    for (int i = bvhnum - 1; i >= 0; --i) {
+      int nid = m->bvh_nodeid[bvhadr + i];
+      if (nid >= 0) {
+        for (int k = 0; k < 6; ++k) {
+          EXPECT_MJTNUM_EQ(bvh[6 * i + k], elem_aabb[6 * nid + k]);
+        }
+        for (int k = 0; k < 3; ++k) {
+          lo[3 * i + k] = bvh[6 * i + k] - bvh[6 * i + 3 + k];
+          hi[3 * i + k] = bvh[6 * i + k] + bvh[6 * i + 3 + k];
+        }
+      } else {
+        int c0 = m->bvh_child[2 * (bvhadr + i)];
+        int c1 = m->bvh_child[2 * (bvhadr + i) + 1];
+        ASSERT_GT(c0, i);
+        ASSERT_GT(c1, i);
+        for (int k = 0; k < 3; ++k) {
+          lo[3 * i + k] = std::min(lo[3 * c0 + k], lo[3 * c1 + k]);
+          hi[3 * i + k] = std::max(hi[3 * c0 + k], hi[3 * c1 + k]);
+          EXPECT_MJTNUM_EQ(bvh[6 * i + k],
+                           (mjtNum)0.5 * (hi[3 * i + k] + lo[3 * i + k]));
+          EXPECT_MJTNUM_EQ(bvh[6 * i + 3 + k],
+                           (mjtNum)0.5 * (hi[3 * i + k] - lo[3 * i + k]));
+        }
+      }
+    }
+  };
+
+  // Verify flexelem_aabb and MakeBVH trees for dim=1, dim=2, and dim=3 subset.
+  ASSERT_EQ(m->nflex, 3);
+  for (int f = 0; f < m->nflex; ++f) {
+    int dim = m->flex_dim[f];
+    int elemnum = m->flex_elemnum[f];
+    const int* edata = m->flex_elem + m->flex_elemdataadr[f];
+    const mjtNum* vert = d->flexvert_xpos + 3 * m->flex_vertadr[f];
+    const mjtNum* eaabb = d->flexelem_aabb + 6 * m->flex_elemadr[f];
+    mjtNum pad = m->flex_radius[f];
+    for (int e = 0; e < elemnum; ++e) {
+      for (int k = 0; k < 3; ++k) {
+        mjtNum vlo = vert[3 * edata[e * (dim + 1)] + k];
+        mjtNum vhi = vlo;
+        for (int j = 1; j <= dim; ++j) {
+          mjtNum v = vert[3 * edata[e * (dim + 1) + j] + k];
+          vlo = std::min(vlo, v);
+          vhi = std::max(vhi, v);
+        }
+        EXPECT_MJTNUM_EQ(eaabb[6 * e + k], (mjtNum)0.5 * (vhi + vlo));
+        EXPECT_MJTNUM_EQ(eaabb[6 * e + 3 + k], (mjtNum)0.5 * (vhi - vlo) + pad);
+      }
+    }
+    check_bvh_exact(f);
   }
 }
 

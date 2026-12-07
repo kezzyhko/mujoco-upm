@@ -23,6 +23,7 @@
 #include <mujoco/mjsan.h>  // IWYU pragma: keep
 #include <mujoco/mjplugin.h>
 #include "engine/engine_callback.h"
+#include "engine/engine_collision_continuous.h"
 #include "engine/engine_collision_driver.h"
 #include "engine/engine_core_constraint.h"
 #include "engine/engine_core_smooth.h"
@@ -135,6 +136,7 @@ void mj_fwdPosition(const mjModel* m, mjData* d) {
 
   // clear position-dependent flags for lazy evaluation
   d->flg_energypos = 0;
+  d->flg_energyvel = 0;  // kinetic energy depends on M, e_kinetic is a position-stage sensor
 
   TM_START;
   mj_fwdKinematics(m, d);
@@ -173,7 +175,9 @@ void mj_fwdPosition(const mjModel* m, mjData* d) {
   // implicit effective metric Mtilde = M + K: build (or deactivate) for this step. Arena
   // lifetime and skip semantics mirror the constraint data: built once per position stage,
   // value-refreshed in the velocity stage, consumed downstream.
+  TM_RESTART;
   mj_effBuild(m, d, mj_isMetric(m), /*flg_factor=*/1);
+  TM_ADD(mjTIMER_POS_INERTIA);
 
   TM_END1(mjTIMER_POSITION);
 }
@@ -362,6 +366,31 @@ static mjtNum slewLimit(mjtNum u, mjtNum u_prev, mjtNum slew_s, mjtNum dt,
 }
 
 
+// add actuator-level gravity compensation to qfrc_actuator, clamp to joint-level limits
+static void actGravcomp(const mjModel* m, mjData* d) {
+  // actuator-level gravity compensation
+  if (m->flg_gravcomp && !mjDISABLED(mjDSBL_GRAVITY) && mju_norm3(m->opt.gravity)) {
+    // number of dofs for each joint type: {mjJNT_FREE, mjJNT_BALL, mjJNT_SLIDE, mjJNT_HINGE}
+    static const int jnt_dofnum[4] = {6, 3, 1, 1};
+    int njnt = m->njnt;
+    for (int i=0; i < njnt; i++) {
+      // skip if gravcomp added as passive force
+      if (!m->jnt_actgravcomp[i]) {
+        continue;
+      }
+
+      // add gravcomp force
+      int dofnum = jnt_dofnum[m->jnt_type[i]];
+      int dofadr = m->jnt_dofadr[i];
+      mju_addTo(d->qfrc_actuator + dofadr, d->qfrc_gravcomp + dofadr, dofnum);
+    }
+  }
+
+  // clamp qfrc_actuator to joint-level actuator force limits
+  clampVec(d->qfrc_actuator, m->jnt_actfrcrange, m->jnt_actfrclimited, m->njnt, m->jnt_dofadr);
+}
+
+
 // (qpos, qvel, ctrl, act) => (qfrc_actuator, actuator_force, act_dot)
 void mj_fwdActuation(const mjModel* m, mjData* d) {
   TM_START;
@@ -377,6 +406,11 @@ void mj_fwdActuation(const mjModel* m, mjData* d) {
   // disabled or no actuation: return
   if (nactuator == 0 || mjDISABLED(mjDSBL_ACTUATION)) {
     mju_zero(d->qfrc_actuator, nv);
+
+    // actuator-level gravity compensation applies without actuators
+    if (!mjDISABLED(mjDSBL_ACTUATION)) {
+      actGravcomp(m, d);
+    }
     TM_END(mjTIMER_ACTUATION);
     return;
   }
@@ -413,192 +447,194 @@ void mj_fwdActuation(const mjModel* m, mjData* d) {
   }
 
   // act_dot for stateful actuators
-  for (int i=0; i < nactuator; i++) {
-    if (sleep_filter && mj_sleepState(m, d, mjOBJ_ACTUATOR, i) == mjS_ASLEEP) {
-      continue;
-    }
-
-    int act_first = m->actuator_actadr[i];
-    if (act_first < 0) {
-      continue;
-    }
-
-    // addresses of the actuator's input and output blocks
-    int uadr = m->actuator_ctrladr[i];
-    int oadr = m->actuator_outadr[i];
-
-    // zero act_dot for actuator plugins
-    int actnum = m->actuator_actnum[i];
-    if (actnum) {
-      mju_zero(d->act_dot + act_first, actnum);
-    }
-
-    // extract info
-    const mjtNum* dynprm = m->actuator_dynprm + i*mjNDYN;
-    mjtDyn dyntype = m->actuator_dyntype[i];
-
-    // index into the last element in act. For most actuators it's also the
-    // first element, but actuator plugins might store their own state in act
-    int act_last = act_first + actnum - 1;
-
-    // compute act_dot according to dynamics type
-    switch (dyntype) {
-    case mjDYN_INTEGRATOR: {        // simple integrator, one per control
-      int num = m->actuator_ctrlnum[i];
-      for (int j=0; j < num; j++) {
-        d->act_dot[act_last-num+1+j] = ctrl[uadr+j];
-      }
-      break;
-    }
-
-    case mjDYN_FILTER:              // linear filter: dynprm = tau
-    case mjDYN_FILTEREXACT: {
-      // rotational setpoint: filter toward the representative nearest the current act
-      mjtNum period = wrapPeriod(m, i);
-      mjtNum u = period > 0 ? wrapSetpoint(ctrl[uadr], d->act[act_last], period) : ctrl[uadr];
-      tau = mju_max(mjMINVAL, dynprm[0]);
-      d->act_dot[act_last] = (u - d->act[act_last]) / tau;
-      break;
-    }
-
-    case mjDYN_MUSCLE:              // muscle model: dynprm = (tau_act, tau_deact)
-      d->act_dot[act_last] = mju_muscleDynamics(ctrl[uadr], d->act[act_last], dynprm);
-      break;
-
-    case mjDYN_PID: {               // PID controller states, slot order: slew, integral
-      int adr = act_first;
-      mjtNum period = wrapPeriod(m, i);
-
-      // slew rate limiting of the position setpoint
-      mjtNum slew_s = dynprm[1];
-      if (slew_s > 0) {
-        ctrl[uadr] = slewLimit(ctrl[uadr], d->act[adr], slew_s, m->opt.timestep,
-                               period, d->act_dot + adr);
-        adr++;
+  if (m->na) {
+    for (int i=0; i < nactuator; i++) {
+      int act_first = m->actuator_actadr[i];
+      if (act_first < 0) {
+        continue;
       }
 
-      // integral of the position error
-      if (m->actuator_gainprm[mjNGAIN*i] > 0) {
-        mjtNum err = ctrl[uadr] - d->actuator_length[oadr];
+      if (sleep_filter && mj_actuatorSleepState(m, d, i) == mjS_ASLEEP) {
+        continue;
+      }
 
-        // rotational transmission: error on the circle
-        if (period > 0) {
-          err -= period*mju_round(err/period);
+      // addresses of the actuator's input and output blocks
+      int uadr = m->actuator_ctrladr[i];
+      int oadr = m->actuator_outadr[i];
+
+      // zero act_dot for actuator plugins
+      int actnum = m->actuator_actnum[i];
+      if (actnum) {
+        mju_zero(d->act_dot + act_first, actnum);
+      }
+
+      // extract info
+      const mjtNum* dynprm = m->actuator_dynprm + i*mjNDYN;
+      mjtDyn dyntype = m->actuator_dyntype[i];
+
+      // index into the last element in act. For most actuators it's also the
+      // first element, but actuator plugins might store their own state in act
+      int act_last = act_first + actnum - 1;
+
+      // compute act_dot according to dynamics type
+      switch (dyntype) {
+      case mjDYN_INTEGRATOR: {        // simple integrator, one per control
+        int num = m->actuator_ctrlnum[i];
+        for (int j=0; j < num; j++) {
+          d->act_dot[act_last-num+1+j] = ctrl[uadr+j];
+        }
+        break;
+      }
+
+      case mjDYN_FILTER:              // linear filter: dynprm = tau
+      case mjDYN_FILTEREXACT: {
+        // rotational setpoint: filter toward the representative nearest the current act
+        mjtNum period = wrapPeriod(m, i);
+        mjtNum u = period > 0 ? wrapSetpoint(ctrl[uadr], d->act[act_last], period) : ctrl[uadr];
+        tau = mju_max(mjMINVAL, dynprm[0]);
+        d->act_dot[act_last] = (u - d->act[act_last]) / tau;
+        break;
+      }
+
+      case mjDYN_MUSCLE:              // muscle model: dynprm = (tau_act, tau_deact)
+        d->act_dot[act_last] = mju_muscleDynamics(ctrl[uadr], d->act[act_last], dynprm);
+        break;
+
+      case mjDYN_PID: {               // PID controller states, slot order: slew, integral
+        int adr = act_first;
+        mjtNum period = wrapPeriod(m, i);
+
+        // slew rate limiting of the position setpoint
+        mjtNum slew_s = dynprm[1];
+        if (slew_s > 0) {
+          ctrl[uadr] = slewLimit(ctrl[uadr], d->act[adr], slew_s, m->opt.timestep,
+                                 period, d->act_dot + adr);
+          adr++;
         }
 
-        // anti-windup: stop accumulating beyond imax
-        mjtNum imax = dynprm[0];
-        if (imax > 0) {
-          mjtNum z = d->act[adr];
-          if (z >= imax) {
-            err = mju_min(err, 0);
-          } else if (z <= -imax) {
-            err = mju_max(err, 0);
+        // integral of the position error
+        if (m->actuator_gainprm[mjNGAIN*i] > 0) {
+          mjtNum err = ctrl[uadr] - d->actuator_length[oadr];
+
+          // rotational transmission: error on the circle
+          if (period > 0) {
+            err -= period*mju_round(err/period);
           }
-        }
-        d->act_dot[adr] = err;
-      }
-      break;
-    }
 
-    case mjDYN_DCMOTOR: {           // DC motor: up to 5 optional states
-      const mjtNum* gainprm = m->actuator_gainprm + mjNGAIN*i;
-
-      // verify allocated state size matches parameters; SHOULD NOT OCCUR
-      if (mj_dcmotorSlots(dynprm, gainprm).num_slots != actnum) {
-        mjERROR("inconsistent state array dimension in DC motor (actuator %d)", i);
-      }
-
-      int adr = act_first;
-      mjtNum velocity = d->actuator_velocity[oadr];
-      mjtNum R = gainprm[0];   // resistance
-      mjtNum K = gainprm[1];   // motor constant
-      mjtNum ki = gainprm[5];  // integral gain
-      mjtNum te = dynprm[0];   // electrical time constant
-
-      // slot order: slew, integral, temperature, bristle, current
-
-      // controller state: slew rate limiting
-      mjtNum slew_s = dynprm[7];  // slew rate limit
-      if (slew_s > 0) {
-        ctrl[uadr] = slewLimit(ctrl[uadr], d->act[adr], slew_s, m->opt.timestep,
-                               0, d->act_dot + adr);
-        adr++;
-      }
-
-      // controller state: integral of the position error (setpoint mode only)
-      mjtNum x_I = 0;
-      if (ki > 0) {
-        x_I = d->act[adr];
-        mjtNum Imax = dynprm[8];   // integral clamp
-        mjtNum act_dot = ctrl[uadr] - d->actuator_length[oadr];
-
-        // clamp act_dot based on integral state
-        if (Imax > 0) {
-          if (x_I >= Imax) {
-            act_dot = mju_min(act_dot, 0);
-          } else if (x_I <= -Imax) {
-            act_dot = mju_max(act_dot, 0);
+          // anti-windup: stop accumulating beyond imax
+          mjtNum imax = dynprm[0];
+          if (imax > 0) {
+            mjtNum z = d->act[adr];
+            if (z >= imax) {
+              err = mju_min(err, 0);
+            } else if (z <= -imax) {
+              err = mju_max(err, 0);
+            }
           }
+          d->act_dot[adr] = err;
         }
-        d->act_dot[adr] = act_dot;
-        adr++;
+        break;
       }
 
-      // compute physical voltage to feed into current and temperature equations
-      mjtNum V = dcmotorVoltage(ctrl + uadr, m->actuator_ctrlspec[i],
-                                d->actuator_length[oadr], velocity, x_I, gainprm);
+      case mjDYN_DCMOTOR: {           // DC motor: up to 5 optional states
+        const mjtNum* gainprm = m->actuator_gainprm + mjNGAIN*i;
 
-      // temperature: dT/dt = (R*i^2 - T/RT) / C, where T = delta above ambient
-      mjtNum RT = dynprm[2];  // thermal resistance
-      if (RT > 0) {
-        mjtNum C = dynprm[3];       // thermal capacitance
-        mjtNum Ta = dynprm[4];      // ambient temperature
-        mjtNum alpha = gainprm[2];  // temperature coefficient
-        mjtNum T0 = gainprm[3];     // reference temperature
-        mjtNum T = d->act[adr];     // temperature rise above ambient
-        R *= 1 + alpha * (T + Ta - T0);
-
-        // get current: from act_last if stateful, from (V - K*omega)/R if stateless
-        mjtNum current = (te > 0) ? d->act[act_last] : (V - K * velocity) / R;
-        d->act_dot[adr] = (R*current*current - T / RT) / C;
-        adr++;
-      }
-
-      // LuGre bristle state: dz/dt = v - sigma0 * |v| / g(v) * z
-      mjtNum sigma0 = dynprm[5];  // bristle stiffness
-      if (sigma0 > 0) {
-        const mjtNum* biasprm = m->actuator_biasprm + mjNBIAS*i;
-        mjtNum F_C = biasprm[3];  // Coulomb friction
-        mjtNum F_S = biasprm[4];  // static friction
-        mjtNum v_S = biasprm[5];  // Stribeck velocity
-        mjtNum z = d->act[adr];   // bristle state
-        mjtNum g = mj_lugreStribeck(velocity, F_C, F_S, v_S);
-        mjtNum a = -sigma0 * mju_abs(velocity) / mju_max(mjMINVAL, g);
-        d->act_dot[adr] = a * z + velocity;
-        adr++;
-      }
-
-      // current state: di/dt = (V/R - K/R*omega - i) / te
-      if (te > 0) {
-        mjtNum dimax = dynprm[1];  // current rate limit (di/dt)_max
-        mjtNum i_dot = (V/R - K/R*velocity - d->act[act_last]) / te;
-        if (dimax > 0) {
-          i_dot = mju_clip(i_dot, -dimax, dimax);
+        // verify allocated state size matches parameters; SHOULD NOT OCCUR
+        if (mj_dcmotorSlots(dynprm, gainprm).num_slots != actnum) {
+          mjERROR("inconsistent state array dimension in DC motor (actuator %d)", i);
         }
-        d->act_dot[act_last] = i_dot;
-      }
-      break;
-    }
 
-    default:                        // user dynamics
-      if (mjcb_act_dyn) {
-        if (actnum == 1) {
-          // scalar activation dynamics, get act_dot
-          d->act_dot[act_last] = mj_callActDyn(m, d, i);
-        } else {
-          // higher-order dynamics, mjcb_act_dyn writes into act_dot directly
-          mj_callActDyn(m, d, i);
+        int adr = act_first;
+        mjtNum velocity = d->actuator_velocity[oadr];
+        mjtNum R = gainprm[0];   // resistance
+        mjtNum K = gainprm[1];   // motor constant
+        mjtNum ki = gainprm[5];  // integral gain
+        mjtNum te = dynprm[0];   // electrical time constant
+
+        // slot order: slew, integral, temperature, bristle, current
+
+        // controller state: slew rate limiting
+        mjtNum slew_s = dynprm[7];  // slew rate limit
+        if (slew_s > 0) {
+          ctrl[uadr] = slewLimit(ctrl[uadr], d->act[adr], slew_s, m->opt.timestep,
+                                 0, d->act_dot + adr);
+          adr++;
+        }
+
+        // controller state: integral of the position error (setpoint mode only)
+        mjtNum x_I = 0;
+        if (ki > 0) {
+          x_I = d->act[adr];
+          mjtNum Imax = dynprm[8];   // integral clamp
+          mjtNum act_dot = ctrl[uadr] - d->actuator_length[oadr];
+
+          // clamp act_dot based on integral state
+          if (Imax > 0) {
+            if (x_I >= Imax) {
+              act_dot = mju_min(act_dot, 0);
+            } else if (x_I <= -Imax) {
+              act_dot = mju_max(act_dot, 0);
+            }
+          }
+          d->act_dot[adr] = act_dot;
+          adr++;
+        }
+
+        // compute physical voltage to feed into current and temperature equations
+        mjtNum V = dcmotorVoltage(ctrl + uadr, m->actuator_ctrlspec[i],
+                                  d->actuator_length[oadr], velocity, x_I, gainprm);
+
+        // temperature: dT/dt = (R*i^2 - T/RT) / C, where T = delta above ambient
+        mjtNum RT = dynprm[2];  // thermal resistance
+        if (RT > 0) {
+          mjtNum C = dynprm[3];       // thermal capacitance
+          mjtNum Ta = dynprm[4];      // ambient temperature
+          mjtNum alpha = gainprm[2];  // temperature coefficient
+          mjtNum T0 = gainprm[3];     // reference temperature
+          mjtNum T = d->act[adr];     // temperature rise above ambient
+          R *= 1 + alpha * (T + Ta - T0);
+
+          // get current: from act_last if stateful, from (V - K*omega)/R if stateless
+          mjtNum current = (te > 0) ? d->act[act_last] : (V - K * velocity) / R;
+          d->act_dot[adr] = (R*current*current - T / RT) / C;
+          adr++;
+        }
+
+        // LuGre bristle state: dz/dt = v - sigma0 * |v| / g(v) * z
+        mjtNum sigma0 = dynprm[5];  // bristle stiffness
+        if (sigma0 > 0) {
+          const mjtNum* biasprm = m->actuator_biasprm + mjNBIAS*i;
+          mjtNum F_C = biasprm[3];  // Coulomb friction
+          mjtNum F_S = biasprm[4];  // static friction
+          mjtNum v_S = biasprm[5];  // Stribeck velocity
+          mjtNum z = d->act[adr];   // bristle state
+          mjtNum g = mj_lugreStribeck(velocity, F_C, F_S, v_S);
+          mjtNum a = -sigma0 * mju_abs(velocity) / mju_max(mjMINVAL, g);
+          d->act_dot[adr] = a * z + velocity;
+          adr++;
+        }
+
+        // current state: di/dt = (V/R - K/R*omega - i) / te
+        if (te > 0) {
+          mjtNum dimax = dynprm[1];  // current rate limit (di/dt)_max
+          mjtNum i_dot = (V/R - K/R*velocity - d->act[act_last]) / te;
+          if (dimax > 0) {
+            i_dot = mju_clip(i_dot, -dimax, dimax);
+          }
+          d->act_dot[act_last] = i_dot;
+        }
+        break;
+      }
+
+      default:                        // user dynamics
+        if (mjcb_act_dyn) {
+          if (actnum == 1) {
+            // scalar activation dynamics, get act_dot
+            d->act_dot[act_last] = mj_callActDyn(m, d, i);
+          } else {
+            // higher-order dynamics, mjcb_act_dyn writes into act_dot directly
+            mj_callActDyn(m, d, i);
+          }
         }
       }
     }
@@ -624,7 +660,7 @@ void mj_fwdActuation(const mjModel* m, mjData* d) {
   // force = gain .* [ctrl/act] + bias
   for (int i=0; i < nactuator; i++) {
     // skip if sleeping
-    if (sleep_filter && mj_sleepState(m, d, mjOBJ_ACTUATOR, i) == mjS_ASLEEP) {
+    if (sleep_filter && mj_actuatorSleepState(m, d, i) == mjS_ASLEEP) {
       continue;
     }
 
@@ -946,7 +982,7 @@ void mj_fwdActuation(const mjModel* m, mjData* d) {
     if (m->actuator_biastype[i] != mjBIAS_DCMOTOR) {
       continue;
     }
-    if (sleep_filter && mj_sleepState(m, d, mjOBJ_ACTUATOR, i) == mjS_ASLEEP) {
+    if (sleep_filter && mj_actuatorSleepState(m, d, i) == mjS_ASLEEP) {
       continue;
     }
     if (mj_actuatorDisabled(m, i) || m->actuator_plugin[i] >= 0) {
@@ -981,26 +1017,8 @@ void mj_fwdActuation(const mjModel* m, mjData* d) {
   mju_mulMatTVecSparse(d->qfrc_actuator, d->actuator_moment, force, nout, nv,
                        d->moment_rownnz, d->moment_rowadr, d->moment_colind);
 
-  // actuator-level gravity compensation
-  if (m->flg_gravcomp && !mjDISABLED(mjDSBL_GRAVITY) && mju_norm3(m->opt.gravity)) {
-    // number of dofs for each joint type: {mjJNT_FREE, mjJNT_BALL, mjJNT_SLIDE, mjJNT_HINGE}
-    static const int jnt_dofnum[4] = {6, 3, 1, 1};
-    int njnt = m->njnt;
-    for (int i=0; i < njnt; i++) {
-      // skip if gravcomp added as passive force
-      if (!m->jnt_actgravcomp[i]) {
-        continue;
-      }
-
-      // add gravcomp force
-      int dofnum = jnt_dofnum[m->jnt_type[i]];
-      int dofadr = m->jnt_dofadr[i];
-      mju_addTo(d->qfrc_actuator + dofadr, d->qfrc_gravcomp + dofadr, dofnum);
-    }
-  }
-
-  // clamp qfrc_actuator to joint-level actuator force limits
-  clampVec(d->qfrc_actuator, m->jnt_actfrcrange, m->jnt_actfrclimited, m->njnt, m->jnt_dofadr);
+  // actuator-level gravity compensation, clamp to joint-level actuator force limits
+  actGravcomp(m, d);
 
   mj_freeStack(d);
   TM_END(mjTIMER_ACTUATION);
@@ -1285,8 +1303,9 @@ static void fwdConstraint(const mjModel* m, mjData* d, mjtSolver solver, int flg
       break;
     }
 
-    // run noslip solver per island if enabled
-    if (m->opt.noslip_iterations > 0) {
+    // run dual noslip solver per island if enabled (with mjENBL_PRIMALNOSLIP, Newton/CG handle
+    // noslip inside mj_solPrimal)
+    if (m->opt.noslip_iterations > 0 && (solver == mjSOL_PGS || !mjENABLED(mjENBL_PRIMALNOSLIP))) {
       for (int island=0; island < nisland; island++) {
         mj_solNoSlip_island(m, d, island, m->opt.noslip_iterations);
       }
@@ -1309,14 +1328,15 @@ static void fwdConstraint(const mjModel* m, mjData* d, mjtSolver solver, int flg
       break;
     }
 
-    // run noslip solver if enabled
-    if (m->opt.noslip_iterations > 0) {
+    // run dual noslip solver if enabled (with mjENBL_PRIMALNOSLIP, Newton/CG handle noslip inside
+    // mj_solPrimal)
+    if (m->opt.noslip_iterations > 0 && (solver == mjSOL_PGS || !mjENABLED(mjENBL_PRIMALNOSLIP))) {
       mj_solNoSlip(m, d, m->opt.noslip_iterations);
     }
   }
 
   // dual solvers: map efc_force to joint space (always monolithic)
-  if (solver == mjSOL_PGS || m->opt.noslip_iterations > 0) {
+  if (mj_isDual(m)) {
     mj_dualFinish(m, d);
   }
 
@@ -1565,7 +1585,7 @@ static void advanceFinish(const mjModel* m, mjData* d, const mjtNum* qvel) {
       if (m->tendon_plasticadr[i] < 0) {
         continue;
       }
-      if (sleep_filter && mj_sleepState(m, d, mjOBJ_TENDON, i) != mjS_AWAKE) {
+      if (sleep_filter && mj_tendonSleepState(m, d, i) != mjS_AWAKE) {
         continue;
       }
       mjtNum* lengthspring = d->plastic + m->tendon_plasticadr[i];
@@ -2445,18 +2465,19 @@ void mj_checkDiscrete(const mjModel* m) {
     return;
   }
   for (int f=0; f < m->nflex; f++) {
-    if (!m->flex_rigid[f] && (m->flex_edgestiffness[f] > 0 || m->flex_edgedamping[f] > 0)) {
+    if (!m->flex_rigid[f] && (m->flex_edgestiffness[f] != 0 || m->flex_edgedamping[f] != 0)) {
       mjERROR("discrete integrator: flex edge stiffness and damping are not supported; "
               "use <elasticity> or <edge equality> instead");
     }
   }
-  if (m->opt.solver == mjSOL_PGS || m->opt.noslip_iterations > 0) {
+  if (mj_isDual(m)) {
     // the dual solvers assemble the constraint-space AR from an explicit factorization of
     // the metric, and the only factor is the qH backbone. Under PGS the tendon and
     // actuator classes are therefore excluded from the metric and integrate explicitly
-    // (mj_effCouplings), and the backbone IS the metric; under a primal solver, the
-    // noslip post-pass consumes the backbone AR as an approximation. Flex cannot be
-    // excluded: explicit flex elasticity is the divergence the metric exists to prevent
+    // (mj_effCouplings), and the backbone IS the metric; under a primal solver without
+    // mjENBL_PRIMALNOSLIP, the noslip post-pass consumes the backbone AR as an approximation.
+    // Flex cannot be excluded: explicit flex elasticity is the divergence the metric exists
+    // to prevent
     if (mj_effFlexAny(m)) {
       mjERROR("discrete integrator: PGS and noslip not yet supported with flex");
     }
@@ -2600,12 +2621,12 @@ void mj_implicit(const mjModel* m, mjData* d) {
 
 //-------------------------- top-level API ---------------------------------------------------------
 
-// under the ipc flag a model with a dim-2 flex takes its constraint solves inside mj_ipc, so the
-// forward pipeline skips its own (mj_ipc would discard it); a rigid-only model keeps it
+// under the ipc flag a model with an IPC-owned flex takes its constraint solves inside mj_ipc, so
+// the forward pipeline skips its own (mj_ipc would discard it); a rigid-only model keeps it
 static int ipcSkipConstraint(const mjModel* m) {
   if (!mjENABLED(mjENBL_IPC)) return 0;
   for (int i = 0; i < m->nflex; i++) {
-    if (m->flex_dim[i] == 2) return 1;
+    if (mjc_ipcOwnsFlexFlex(m, i, i)) return 1;
   }
   return 0;
 }
@@ -2618,9 +2639,27 @@ static void fwdConstraintStage(const mjModel* m, mjData* d) {
   if (ipcSkipConstraint(m)) {
     mju_copy(d->qacc, d->qacc_smooth, m->nv);
     mju_zeroInt(d->solver_niter, mjNISLAND);
+    d->timer[mjTIMER_CONSTRAINT].number++;
   } else {
     mj_fwdConstraint(m, d);
   }
+}
+
+
+// effective actuation, deferred discrete constraint prep, and smooth acceleration
+static void fwdMetricAcc(const mjModel* m, mjData* d, int flg_diag) {
+  TM_START;
+  mj_effActuation(m, d, /*flg_factor=*/1);
+  TM_ADD(mjTIMER_ACTUATION);
+
+  // timed with the constraint stage, whose count is incremented by every caller
+  TM_RESTART;
+  if (mj_isMetric(m)) {
+    mj_regularizeConstraint(m, d, /*flg_AR=*/1, flg_diag);
+    mj_referenceConstraint(m, d);
+  }
+  mj_fwdAcceleration(m, d);
+  TM_ADD(mjTIMER_CONSTRAINT);
 }
 
 
@@ -2667,12 +2706,7 @@ void mj_forwardSkip(const mjModel* m, mjData* d, int skipstage, int skipsensor) 
   }
 
   mj_fwdActuation(m, d);
-  mj_effActuation(m, d, /*flg_factor=*/1);
-  if (mj_isMetric(m)) {
-    mj_regularizeConstraint(m, d, /*flg_AR=*/1);
-    mj_referenceConstraint(m, d);
-  }
-  mj_fwdAcceleration(m, d);
+  fwdMetricAcc(m, d, /*flg_diag=*/skipstage >= mjSTAGE_POS);
   fwdConstraintStage(m, d);
   if (!skipsensor) {
     d->flg_rnepost = 0;  // clear flag for lazy evaluation
@@ -2775,12 +2809,7 @@ void mj_step1(const mjModel* m, mjData* d) {
 void mj_step2(const mjModel* m, mjData* d) {
   TM_START;
   mj_fwdActuation(m, d);
-  mj_effActuation(m, d, /*flg_factor=*/1);
-  if (mj_isMetric(m)) {
-    mj_regularizeConstraint(m, d, /*flg_AR=*/1);
-    mj_referenceConstraint(m, d);
-  }
-  mj_fwdAcceleration(m, d);
+  fwdMetricAcc(m, d, /*flg_diag=*/1);
   fwdConstraintStage(m, d);
   d->flg_rnepost = 0;  // clear flag for lazy evaluation
   mj_sensorAcc(m, d);

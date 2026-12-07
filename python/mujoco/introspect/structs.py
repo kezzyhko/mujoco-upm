@@ -1089,16 +1089,6 @@ STRUCTS: Mapping[str, StructDecl] = dict([
                  doc='number of bending parameters in all flexes',
              ),
              StructFieldDecl(
-                 name='nefm0dof',
-                 type=ValueType(name='mjtSize'),
-                 doc='number of dofs covered by the constant metric factor',
-             ),
-             StructFieldDecl(
-                 name='nefm0L',
-                 type=ValueType(name='mjtSize'),
-                 doc='number of non-zeros in the constant metric factor',
-             ),
-             StructFieldDecl(
                  name='nefmCvert',
                  type=ValueType(name='mjtSize'),
                  doc='number of sparse metric factor ordering slots',
@@ -1157,6 +1147,16 @@ STRUCTS: Mapping[str, StructDecl] = dict([
                  name='nmeshgraph',
                  type=ValueType(name='mjtSize'),
                  doc='number of ints in mesh auxiliary data',
+             ),
+             StructFieldDecl(
+                 name='nmeshhullvert',
+                 type=ValueType(name='mjtSize'),
+                 doc='number of hull vertices in all meshes',
+             ),
+             StructFieldDecl(
+                 name='nmeshhullblk',
+                 type=ValueType(name='mjtSize'),
+                 doc='number of 4-wide hull edge blocks in all meshes',
              ),
              StructFieldDecl(
                  name='nmeshpoly',
@@ -3196,46 +3196,6 @@ STRUCTS: Mapping[str, StructDecl] = dict([
                  array_extent=('nflexbending',),
              ),
              StructFieldDecl(
-                 name='efm0_dofid',
-                 type=PointerType(
-                     inner_type=ValueType(name='int'),
-                 ),
-                 doc='constant metric factor row->dof address',
-                 array_extent=('nefm0dof',),
-             ),
-             StructFieldDecl(
-                 name='efm0_L_rownnz',
-                 type=PointerType(
-                     inner_type=ValueType(name='int'),
-                 ),
-                 doc='constant metric factor row nonzeros',
-                 array_extent=('nefm0dof',),
-             ),
-             StructFieldDecl(
-                 name='efm0_L_rowadr',
-                 type=PointerType(
-                     inner_type=ValueType(name='int'),
-                 ),
-                 doc='constant metric factor row addresses',
-                 array_extent=('nefm0dof',),
-             ),
-             StructFieldDecl(
-                 name='efm0_L_colind',
-                 type=PointerType(
-                     inner_type=ValueType(name='int'),
-                 ),
-                 doc='constant metric factor column indices',
-                 array_extent=('nefm0L',),
-             ),
-             StructFieldDecl(
-                 name='efm0_L',
-                 type=PointerType(
-                     inner_type=ValueType(name='mjtNum'),
-                 ),
-                 doc='factor of M + (dt^2+dt*d)*K_bend',
-                 array_extent=('nefm0L',),
-             ),
-             StructFieldDecl(
                  name='efmC_perm',
                  type=PointerType(
                      inner_type=ValueType(name='int'),
@@ -3476,6 +3436,14 @@ STRUCTS: Mapping[str, StructDecl] = dict([
                  array_extent=('nmesh',),
              ),
              StructFieldDecl(
+                 name='mesh_hullvertadr',
+                 type=PointerType(
+                     inner_type=ValueType(name='int'),
+                 ),
+                 doc='hull vertex address; -1: no hull blocks',
+                 array_extent=('nmesh',),
+             ),
+             StructFieldDecl(
                  name='mesh_extrema',
                  type=PointerType(
                      inner_type=ValueType(name='int'),
@@ -3538,6 +3506,30 @@ STRUCTS: Mapping[str, StructDecl] = dict([
                  ),
                  doc='convex graph data',
                  array_extent=('nmeshgraph',),
+             ),
+             StructFieldDecl(
+                 name='mesh_hullblk',
+                 type=PointerType(
+                     inner_type=ValueType(name='int'),
+                 ),
+                 doc='hull vertex block [start, end)',
+                 array_extent=('nmeshhullvert', 2),
+             ),
+             StructFieldDecl(
+                 name='mesh_hulledge_vert',
+                 type=PointerType(
+                     inner_type=ValueType(name='float'),
+                 ),
+                 doc='4-wide SoA neighbor coords (x4,y4,z4)',
+                 array_extent=('nmeshhullblk', 12),
+             ),
+             StructFieldDecl(
+                 name='mesh_hulledge_id',
+                 type=PointerType(
+                     inner_type=ValueType(name='int'),
+                 ),
+                 doc='4-wide neighbor local ids',
+                 array_extent=('nmeshhullblk', 4),
              ),
              StructFieldDecl(
                  name='mesh_scale',
@@ -8926,7 +8918,7 @@ STRUCTS: Mapping[str, StructDecl] = dict([
              StructFieldDecl(
                  name='shear',
                  type=ValueType(name='double'),
-                 doc='1D torsion shear modulus; 0: young / (2 (1 + poisson))',
+                 doc='shear modulus (1D torsion, 2D in-plane); 0: isotropic',
              ),
              StructFieldDecl(
                  name='damping',
