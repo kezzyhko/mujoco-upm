@@ -444,6 +444,8 @@ void mj_effMulAdd(const mjModel* m, mjData* d, mjtNum* res, const mjtNum* vec, i
 #define EFF_CHOL_MAXVERT 8192
 #define EFF_CHOL_PIVOT 1e-12
 #define EFF_CHOL_MF_BIT (1 << 30)
+#define EFF_TREE_BLK_MAX 36
+#define EFF_TREE_BLK_CAP 16384
 
 typedef struct {
   int nb, n, nL;
@@ -1225,21 +1227,38 @@ static int effCholBendFlaps(const mjModel* m, int f) {
   if (scale <= 0) {
     return 0;
   }
-  const mjtNum* bend = m->flex_bending + m->flex_bendingadr[f];
-  int eadr = m->flex_edgeadr[f], vadr = m->flex_vertadr[f];
-  for (int e=0; e < m->flex_edgenum[f]; e++) {
-    const int* flap = m->flex_edgeflap + 2*(eadr + e);
-    if (flap[1] == -1) {
+  const mjtNum* M_base = m->flex_bending + m->flex_bendingadr[f] + m->flex_edgenum[f];
+  const int* eedges = m->flex_elemedge + m->flex_elemedgeadr[f];
+  const int* fflap = m->flex_edgeflap + 2*m->flex_edgeadr[f];
+  const mjtNum* rest = m->flexedge_length0 + m->flex_edgeadr[f];
+  int vadr = m->flex_vertadr[f];
+  static const int diag_idx[3] = {0, 3, 5};
+  for (int t=0; t < m->flex_elemnum[f]; t++) {
+    const mjtNum* Mt = M_base + mjSHELL_BEND_SIZE*t;
+    mjtNum L0 = rest[eedges[3*t + 0]];
+    mjtNum L1 = rest[eedges[3*t + 1]];
+    mjtNum L2 = rest[eedges[3*t + 2]];
+    mjtNum two_A_sq = 0.25 * (L0 + L1 + L2) * (-L0 + L1 + L2) *
+                      (L0 - L1 + L2) * (L0 + L1 - L2);
+    if (two_A_sq <= mjMINVAL*mjMINVAL) {
       continue;
     }
-    mjtNum q = scale * mju_abs(bend[17*e + 11]);
-    int b0 = m->flex_vertbodyid[vadr + flap[0]];
-    int b1 = m->flex_vertbodyid[vadr + flap[1]];
-    mjtNum m0 = (b0 >= 0 && m->body_dofnum[b0] == 3) ? m->dof_M0[m->body_dofadr[b0]] : 0;
-    mjtNum m1 = (b1 >= 0 && m->body_dofnum[b1] == 3) ? m->dof_M0[m->body_dofadr[b1]] : 0;
-    mjtNum mmin = (m0 > 0 && m1 > 0) ? mju_min(m0, m1) : mju_max(m0, m1);
-    if (mmin > 0 && q > 0.05 * mmin) {
-      return 1;
+    mjtNum Ls[3] = {L0, L1, L2};
+    for (int k=0; k < 3; k++) {
+      int e = eedges[3*t + k];
+      const int* flap = fflap + 2*e;
+      if (flap[1] == -1) {
+        continue;
+      }
+      mjtNum q = scale * 2 * mju_abs(Mt[diag_idx[k]]) * (Ls[k] * Ls[k]) / two_A_sq;
+      int b0 = m->flex_vertbodyid[vadr + flap[0]];
+      int b1 = m->flex_vertbodyid[vadr + flap[1]];
+      mjtNum m0 = (b0 >= 0 && m->body_dofnum[b0] == 3) ? m->dof_M0[m->body_dofadr[b0]] : 0;
+      mjtNum m1 = (b1 >= 0 && m->body_dofnum[b1] == 3) ? m->dof_M0[m->body_dofadr[b1]] : 0;
+      mjtNum mmin = (m0 > 0 && m1 > 0) ? mju_min(m0, m1) : mju_max(m0, m1);
+      if (mmin > 0 && q > 0.05 * mmin) {
+        return 1;
+      }
     }
   }
   return 0;
@@ -1256,7 +1275,8 @@ static size_t effCholFlexPairs(const mjModel* m) {
         np += mj_rodHingeVert(bend + 1 + mjROD_HINGE_SIZE*h) == 3 ? 1 : 3;
       }
     } else if (effCholBendFlaps(m, f)) {
-      np += (size_t)m->flex_edgenum[f];
+      // up to 15 vertex pairs per 6-vertex triangle bending patch
+      np += 15 * (size_t)m->flex_elemnum[f];
     }
   }
   return np;
@@ -1357,21 +1377,27 @@ static int effCholGraph(mjData* d, const mjModel* m, int nb, const int* dofid, c
         }
       }
     } else if (effCholBendFlaps(m, f)) {
-      for (int e=0; e < m->flex_edgenum[f]; e++) {
-        const int* flap = m->flex_edgeflap + 2*(m->flex_edgeadr[f]+e);
-        if (flap[1] == -1) {
-          continue;
-        }
-        int kf[2];
-        for (int s=0; s < 2; s++) {
-          int b = m->flex_vertbodyid[m->flex_vertadr[f]+flap[s]];
+      const int* fflap = m->flex_edgeflap + 2*m->flex_edgeadr[f];
+      const int* eedges = m->flex_elemedge + m->flex_elemedgeadr[f];
+      const int* elems = m->flex_elem + m->flex_elemdataadr[f];
+      for (int t=0; t < m->flex_elemnum[f]; t++) {
+        int patch[6];
+        int npatch = mj_shellBendPatch(elems + 3*t, eedges + 3*t, fflap, patch);
+        int kp[6];
+        for (int s=0; s < npatch; s++) {
+          int b = m->flex_vertbodyid[m->flex_vertadr[f] + patch[s]];
           int da = (b >= 0 && m->body_dofnum[b] == 3) ? m->body_dofadr[b] : -1;
-          kf[s] = (da >= 0 && blk[da] >= 0 && dofid[blk[da]] == da) ? blk[da] : -1;
+          kp[s] = (da >= 0 && blk[da] >= 0 && dofid[blk[da]] == da) ? blk[da] : -1;
         }
-        if (kf[0] >= 0 && kf[1] >= 0 && kf[0] != kf[1]) {
-          apair[2*np] = kf[0];
-          apair[2*np+1] = kf[1];
-          np++;
+        for (int i=0; i < npatch; i++) {
+          if (kp[i] < 0) continue;
+          for (int j=i+1; j < npatch; j++) {
+            if (kp[j] >= 0 && kp[i] != kp[j]) {
+              apair[2*np] = kp[i];
+              apair[2*np+1] = kp[j];
+              np++;
+            }
+          }
         }
       }
     }
@@ -2275,31 +2301,95 @@ static int effFindDof(const int* dofid, int nb, int dof, int* lo) {
   return (l < nb && dofid[l] == dof) ? l : -1;
 }
 
-// length of the per-dof diagonal fold for covered flex triples and 1D DER rod twist chains,
-// 0 if none
+// size in mjtNum of packed dense Cholesky blocks for uncovered awake trees in scope
+static int effTreeBlockSize(const mjModel* m, const mjData* d, int island) {
+  int sleep_filter = (island < 0) && mjENABLED(mjENBL_SLEEP) && d->ntree_awake < m->ntree;
+  int ntree = (island >= 0) ? d->island_ntree[island] : m->ntree;
+  const int* itree2tree = (island >= 0) ? d->map_itree2tree + d->island_itreeadr[island] : NULL;
+  int cov_lo = 0, used = 0;
+  for (int ti = 0; ti < ntree; ti++) {
+    int t = itree2tree ? itree2tree[ti] : ti;
+    int bn = m->tree_dofnum[t];
+    if (bn <= 0 || bn > EFF_TREE_BLK_MAX) {
+      continue;
+    }
+    if (sleep_filter && d->tree_awake[t] == 0) {
+      continue;
+    }
+    int g0 = m->tree_dofadr[t];
+    while (cov_lo < d->nefmdof && d->efm_dofid[cov_lo] < g0) {
+      cov_lo++;
+    }
+    if (cov_lo < d->nefmdof && d->efm_dofid[cov_lo] < g0 + bn) {
+      continue;
+    }
+    int need = 2 + bn*bn;
+    if (used + need > EFF_TREE_BLK_CAP) {
+      continue;
+    }
+    used += need;
+  }
+  return used;
+}
+
+// zero uncovered tree blocks stored in L[nv+1..] before the backbone mj_solveLD sweep
+static void effTreeBlocksZero(mjtNum* x, const mjtNum* L, int nv) {
+  int nblk = (int)L[nv];
+  if (nblk <= 0) {
+    return;
+  }
+  const mjtNum* p = L + nv + 1;
+  for (int bi = 0; bi < nblk; bi++) {
+    int loc0 = (int)p[0], bn = (int)p[1];
+    mju_zero(x + loc0, bn);
+    p += 2 + bn*bn;
+  }
+}
+
+// apply factored dense tree blocks stored in L[nv+1..]
+static void effTreeBlocksSolve(mjtNum* x, const mjtNum* rhs, const mjtNum* L, int nv) {
+  int nblk = (int)L[nv];
+  if (nblk <= 0) {
+    return;
+  }
+  const mjtNum* p = L + nv + 1;
+  for (int bi = 0; bi < nblk; bi++) {
+    int loc0 = (int)p[0], bn = (int)p[1];
+    mju_cholSolve(x + loc0, p + 2, rhs + loc0, bn);
+    p += 2 + bn*bn;
+  }
+}
+
+// length of the folded CG preconditioner buffer (per-dof diagonal for covered flex triples and
+// 1D DER rod twist chains, plus packed Cholesky blocks for uncovered awake trees), 0 if none
 int mj_effFoldDiagSize(const mjModel* m, const mjData* d, int island) {
   if (!d->efm_active) {
     return 0;
   }
+  int has_cov = 0;
   if (d->nefmdof > 0) {
     if (island < 0) {
-      return m->nv;
-    }
-    mjEffIsland isl;
-    if (effIslandStep(d, &isl)) {
-      if (isl.cov_adr[island] < isl.cov_adr[island + 1]) {
-        return d->island_nv[island];
-      }
+      has_cov = 1;
     } else {
-      const int* idof2dof = d->map_idof2dof + d->island_idofadr[island];
-      int inv = d->island_nv[island];
-      for (int c = 0, lo = 0; c + 2 < inv; c++) {
-        int i = idof2dof[c];
-        if (d->efm_K_rownnz[i] > 0 && effFindDof(d->efm_dofid, d->nefmdof, i, &lo) >= 0) {
-          return inv;
+      mjEffIsland isl;
+      if (effIslandStep(d, &isl)) {
+        has_cov = (isl.cov_adr[island] < isl.cov_adr[island + 1]);
+      } else {
+        const int* idof2dof = d->map_idof2dof + d->island_idofadr[island];
+        int inv = d->island_nv[island];
+        for (int c = 0, lo = 0; c + 2 < inv; c++) {
+          int i = idof2dof[c];
+          if (d->efm_K_rownnz[i] > 0 && effFindDof(d->efm_dofid, d->nefmdof, i, &lo) >= 0) {
+            has_cov = 1;
+            break;
+          }
         }
       }
     }
+  }
+  if (has_cov) {
+    int ncol = (island >= 0) ? d->island_nv[island] : m->nv;
+    return ncol + 1 + effTreeBlockSize(m, d, island);
   }
   int passive = !(mjDISABLED(mjDSBL_SPRING) && mjDISABLED(mjDSBL_DAMPER));
   if (!passive || !mj_effCouplings(m)) {
@@ -2312,10 +2402,10 @@ int mj_effFoldDiagSize(const mjModel* m, const mjData* d, int island) {
     }
     if (island >= 0) {
       if (flexIsland(m, d, f) == island) {
-        return d->island_nv[island];
+        return d->island_nv[island] + 1;
       }
     } else if (!sleep_filter || mj_sleepState(m, d, mjOBJ_FLEX, f) == mjS_AWAKE) {
-      return m->nv;
+      return m->nv + 1;
     }
   }
   return 0;
@@ -2501,6 +2591,9 @@ static void effBlockApply(const mjModel* m, mjData* d, const mjtNum* L, mjtNum* 
     for (int k = 0; k < d->nefmdof; k++) {
       mju_zero(x + d->efm_dofid[k], 3);
     }
+    if (use_fold) {
+      effTreeBlocksZero(x, L, nv);
+    }
   }
   int sleep_filter = mjENABLED(mjENBL_SLEEP) && d->nv_awake < nv;
   if (mj_effUseQH(d)) {
@@ -2527,6 +2620,7 @@ static void effBlockApply(const mjModel* m, mjData* d, const mjtNum* L, mjtNum* 
         x[i+2] = rhs[i+2] * L[i+2];
       }
     }
+    effTreeBlocksSolve(x, rhs, L, nv);
   } else if (use_chol) {
     effCholApply(d, &cs, x, rhs, effCholStepValues(d, &cs));
   }
@@ -3703,22 +3797,327 @@ static void effInvertTripleDiag(const mjModel* m, const mjData* d, int i, int li
 }
 
 
-// fold the passive-contact and efc row diagonals into L (mj_effFoldDiagSize) for covered flex
-// triples and 1D DER rod twist chains; returns 1 when folded, 0 if none
-int mj_effPrecFold(const mjModel* m, mjData* d, mjtNum* L, int island, int nefc,
+// accumulate scale * row' * row into the lower triangles of matching uncovered tree blocks
+static void effAccumRowToBlocks(mjtNum* L, const int* dof2blk, const int* blk_loc0,
+                                const int* blk_bn, const int* blk_off, int ncol,
+                                const int* dof2idof, int idofadr,
+                                const int* colind, const mjtNum* val, int nnz, mjtNum scale) {
+  int r_blk[64], r_loc[64];
+  mjtNum r_val[64];
+  int nact = 0, overflow = 0;
+
+  for (int a = 0; a < nnz; a++) {
+    int la = dof2idof ? (dof2idof[colind[a]] - idofadr) : colind[a];
+    if ((unsigned)la >= (unsigned)ncol) {
+      continue;
+    }
+    int bi = dof2blk[la];
+    if (bi >= 0) {
+      if (nact < 64) {
+        r_blk[nact] = bi;
+        r_loc[nact] = la - blk_loc0[bi];
+        r_val[nact] = val[a];
+        nact++;
+      } else {
+        overflow = 1;
+        break;
+      }
+    }
+  }
+  if (!nact) {
+    return;
+  }
+
+  if (!overflow) {
+    for (int a = 0; a < nact; a++) {
+      int bi = r_blk[a], ra = r_loc[a], bn = blk_bn[bi];
+      mjtNum* B = L + blk_off[bi];
+      mjtNum sva = scale * r_val[a];
+      for (int b = 0; b <= a; b++) {
+        if (r_blk[b] != bi) {
+          continue;
+        }
+        int rb = r_loc[b];
+        int i = ra >= rb ? ra : rb;
+        int j = ra >= rb ? rb : ra;
+        B[i*bn + j] += sva * r_val[b];
+      }
+    }
+    return;
+  }
+
+  // fallback for rows touching > 64 tree-block DOFs
+  for (int a = 0; a < nnz; a++) {
+    int la = dof2idof ? (dof2idof[colind[a]] - idofadr) : colind[a];
+    if ((unsigned)la >= (unsigned)ncol) {
+      continue;
+    }
+    int bi = dof2blk[la];
+    if (bi < 0) {
+      continue;
+    }
+    int ra = la - blk_loc0[bi], bn = blk_bn[bi];
+    mjtNum* B = L + blk_off[bi];
+    mjtNum sva = scale * val[a];
+    for (int b = 0; b <= a; b++) {
+      int lb = dof2idof ? (dof2idof[colind[b]] - idofadr) : colind[b];
+      if ((unsigned)lb >= (unsigned)ncol || dof2blk[lb] != bi) {
+        continue;
+      }
+      int rb = lb - blk_loc0[bi];
+      int i = ra >= rb ? ra : rb;
+      int j = ra >= rb ? rb : ra;
+      B[i*bn + j] += sva * val[b];
+    }
+  }
+}
+
+
+// build and Cholesky-factor dense per-tree blocks M_t + S_t + J_t'*D*J_t into L[ncol+1..] for
+// touched uncovered awake trees; L[ncol] receives the number of factored blocks
+static void effPrecFoldTreeBlocks(const mjModel* m, mjData* d, mjtNum* L, int island, int ncol,
+                                  int cap, int use_conK, const mjEffConK* ck, int nefc,
+                                  const mjtNum* efc_D, int is_sparse, const mjtNum* J,
+                                  const int* J_rownnz, const int* J_rowadr, const int* J_colind) {
+  int ntree = (island >= 0) ? d->island_ntree[island] : m->ntree;
+  int max_blk = mjMIN(ntree, cap / 3);
+  if (max_blk <= 0) {
+    return;
+  }
+  size_t need = mj_stackFrameBytes() + effIntBytes(ncol) + 4*effIntBytes(max_blk);
+  if (mj_stackBytesAvailable(d) < need) {
+    return;
+  }
+
+  mj_markStack(d);
+  int* dof2blk  = effInts(d, ncol);
+  int* blk_loc0 = effInts(d, max_blk);
+  int* blk_bn   = effInts(d, max_blk);
+  int* blk_off  = effInts(d, max_blk);
+  int* blk_g0   = effInts(d, max_blk);
+  for (int i = 0; i < ncol; i++) {
+    dof2blk[i] = -1;
+  }
+
+  int idofadr = (island >= 0) ? d->island_idofadr[island] : 0;
+  int sleep_filter = (island < 0) && mjENABLED(mjENBL_SLEEP) && d->ntree_awake < m->ntree;
+
+  // exclude 1-dof trees handled by effTwistSolve
+  if (d->efm_sdiag) {
+    for (int f = 0; f < m->nflex; f++) {
+      if (m->flex_rigid[f] || !mj_rodHasTwist(m, f)) {
+        continue;
+      }
+      if (island >= 0) {
+        if (flexIsland(m, d, f) != island) {
+          continue;
+        }
+      } else if (sleep_filter && mj_sleepState(m, d, mjOBJ_FLEX, f) != mjS_AWAKE) {
+        continue;
+      }
+      int e0, e1;
+      if (!effTwistChain(m, f, &e0, &e1)) {
+        continue;
+      }
+      for (int e = e0; e <= e1; e++) {
+        int dof = mj_rodChainTwistDof(m, f, e);
+        int loc = (island >= 0) ? (d->map_dof2idof[dof] - idofadr) : dof;
+        if ((unsigned)loc < (unsigned)ncol) {
+          dof2blk[loc] = -2;
+        }
+      }
+    }
+  }
+
+  // select touched, awake, uncovered eligible trees
+  const int* itree2tree = (island >= 0) ? d->map_itree2tree + d->island_itreeadr[island] : NULL;
+  int nblk = 0, used = 0, cov_lo = 0;
+  for (int ti = 0; ti < ntree; ti++) {
+    int t = itree2tree ? itree2tree[ti] : ti;
+    int bn = m->tree_dofnum[t];
+    if (bn <= 0 || bn > EFF_TREE_BLK_MAX) {
+      continue;
+    }
+    if (sleep_filter && d->tree_awake[t] == 0) {
+      continue;
+    }
+    int g0 = m->tree_dofadr[t];
+    while (cov_lo < d->nefmdof && d->efm_dofid[cov_lo] < g0) {
+      cov_lo++;
+    }
+    if (cov_lo < d->nefmdof && d->efm_dofid[cov_lo] < g0 + bn) {
+      continue;
+    }
+    int loc0 = (island >= 0) ? (d->map_dof2idof[g0] - idofadr) : g0;
+    if (bn == 1 && dof2blk[loc0] == -2) {
+      continue;
+    }
+    int touched = 0;
+    for (int r = 0; r < bn; r++) {
+      if (L[loc0 + r] > 0) {
+        touched = 1;
+        break;
+      }
+    }
+    if (!touched) {
+      continue;
+    }
+    int need_slot = 2 + bn*bn;
+    if (nblk >= max_blk) {
+      break;
+    }
+    if (used + need_slot > cap) {
+      continue;
+    }
+    blk_loc0[nblk] = loc0;
+    blk_bn[nblk]   = bn;
+    blk_off[nblk]  = ncol + 1 + used + 2;
+    blk_g0[nblk]   = g0;
+    for (int r = 0; r < bn; r++) {
+      dof2blk[loc0 + r] = nblk;
+    }
+    used += need_slot;
+    nblk++;
+  }
+
+  if (!nblk) {
+    mj_freeStack(d);
+    return;
+  }
+
+  // assemble M + efm_diag + efm_fluid + efm_K (+ aggregated passive contacts) per block
+  for (int bi = 0; bi < nblk; bi++) {
+    int g0 = blk_g0[bi], bn = blk_bn[bi];
+    mjtNum* B = L + blk_off[bi];
+
+    for (int r = 0; r < bn; r++) {
+      int g = g0 + r;
+      int start = m->M_rowadr[g], end = start + m->M_rownnz[g];
+      for (int a = start; a < end; a++) {
+        int c = m->M_colind[a] - g0;
+        B[r*bn + c] += d->M[a] + (d->efm_fluid ? d->efm_fluid[a] : 0);
+      }
+      if (d->efm_diag) {
+        B[r*bn + r] += d->efm_diag[g];
+      }
+    }
+
+    if (d->nefmK) {
+      for (int r = 0; r < bn; r++) {
+        int g = g0 + r;
+        int start = d->efm_K_rowadr[g], end = start + d->efm_K_rownnz[g];
+        for (int a = start; a < end; a++) {
+          int col = d->efm_K_colind[a];
+          if (col > g) {
+            break;
+          }
+          if (col >= g0) {
+            B[r*bn + (col - g0)] += d->efm_K_val[a];
+          }
+        }
+      }
+    }
+
+    if (use_conK) {
+      for (int r = 0; r < bn; r++) {
+        int g = g0 + r;
+        int start = ck->rowadr[g], end = start + ck->rownnz[g];
+        for (int a = start; a < end; a++) {
+          int col = ck->colind[a];
+          if (col >= g0) {
+            B[r*bn + (col - g0)] += ck->val[a];
+          }
+        }
+      }
+    }
+  }
+
+  // accumulate within-tree rank-1 terms (tendons, actuators, raw passive contacts, rod twist)
+  const int* dof2idof = (island >= 0) ? d->map_dof2idof : NULL;
+  mjEffRank1Iter it = {0};
+  mjEffRank1 e;
+  while (mj_effRank1Next(m, d, &it, &e, /*flg_contact=*/!use_conK)) {
+    if (island >= 0 && d->tree_island[m->dof_treeid[e.colind[0]]] != island) {
+      continue;
+    }
+    effAccumRowToBlocks(L, dof2blk, blk_loc0, blk_bn, blk_off, ncol, dof2idof, idofadr,
+                        e.colind, e.val, e.nnz, e.scale);
+  }
+
+  // accumulate within-tree J'*D*J from efc rows (D > 0)
+  for (int r = 0; r < nefc; r++) {
+    mjtNum D = efc_D[r];
+    if (D <= 0) {
+      continue;
+    }
+    if (is_sparse) {
+      int adr = J_rowadr[r], nnz = J_rownnz[r];
+      effAccumRowToBlocks(L, dof2blk, blk_loc0, blk_bn, blk_off, ncol, NULL, 0,
+                          J_colind + adr, J + adr, nnz, D);
+    } else {
+      const mjtNum* Jr = J + (size_t)r*ncol;
+      for (int bi = 0; bi < nblk; bi++) {
+        const mjtNum* Jb = Jr + blk_loc0[bi];
+        int bn = blk_bn[bi];
+        mjtNum* B = L + blk_off[bi];
+        for (int i = 0; i < bn; i++) {
+          mjtNum ji = Jb[i];
+          if (ji) {
+            mjtNum dji = D * ji;
+            mjtNum* Bi = B + i*bn;
+            for (int j = 0; j <= i; j++) {
+              Bi[j] += dji * Jb[j];
+            }
+          }
+        }
+      }
+    }
+  }
+
+  // factor each block in place; drop any rank-deficient block (falls back to qH)
+  int nout = 0, write_off = ncol + 1;
+  for (int bi = 0; bi < nblk; bi++) {
+    int loc0 = blk_loc0[bi], bn = blk_bn[bi], off = blk_off[bi];
+    mjtNum* B = L + off;
+    if (mju_cholFactor(B, bn, mjMINVAL) == bn) {
+      L[write_off]     = (mjtNum)loc0;
+      L[write_off + 1] = (mjtNum)bn;
+      if (write_off + 2 != off) {
+        memmove(L + write_off + 2, B, sizeof(mjtNum)*(size_t)(bn*bn));
+      }
+      write_off += 2 + bn*bn;
+      nout++;
+    }
+  }
+  L[ncol] = (mjtNum)nout;
+  if (nout < nblk && write_off < ncol + 1 + cap) {
+    mju_zero(L + write_off, ncol + 1 + cap - write_off);
+  }
+  mj_freeStack(d);
+}
+
+
+// fold passive-contact and efc row curvature into L of length nL (up to mj_effFoldDiagSize) for
+// covered flex triples, 1D DER rod twist chains, and touched uncovered awake trees; returns 1 when
+// folded
+int mj_effPrecFold(const mjModel* m, mjData* d, mjtNum* L, int nL, int island, int nefc,
                    const mjtNum* efc_D, int is_sparse, const mjtNum* J,
                    const int* J_rownnz, const int* J_rowadr, const int* J_colind) {
   int nfold = mj_effFoldDiagSize(m, d, island);
   int ncol = island >= 0 ? d->island_nv[island] : m->nv;
-  if (!nfold || !d->efm_active || ncol <= 0) {
+  if (!nfold || !d->efm_active || ncol <= 0 || nL < ncol + 1) {
     return 0;
+  }
+  if (nL < nfold) {
+    nfold = nL;
   }
   int idofadr = island >= 0 ? d->island_idofadr[island] : 0;
   mju_zero(L, nfold);
 
   // passive-contact diagonal
   mjEffConK ck;
-  if (effConKReady(d, /*is_island=*/island >= 0, &ck)) {
+  int use_conK = effConKReady(d, /*is_island=*/island >= 0, &ck);
+  if (use_conK) {
     for (int k=0; k < ncol; k++) {
       int i = island >= 0 ? d->map_idof2dof[idofadr + k] : k;
       int nnz = ck.rownnz[i];
@@ -3793,6 +4192,12 @@ int mj_effPrecFold(const mjModel* m, mjData* d, mjtNum* L, int island, int nefc,
         }
       }
     }
+
+    // dense per-tree blocks for touched uncovered awake trees
+    if (nfold > ncol + 1) {
+      effPrecFoldTreeBlocks(m, d, L, island, ncol, nfold - ncol - 1, use_conK, &ck, nefc,
+                            efc_D, is_sparse, J, J_rownnz, J_rowadr, J_colind);
+    }
   }
   return 1;
 }
@@ -3816,17 +4221,27 @@ int mj_effCGMonolithic(const mjModel* m, const mjData* d, int solver) {
 }
 
 
-// return 1 when forward dynamics can skip qacc_smooth and efc_b under constrained discrete Newton:
-// requires active effective metric, Newton solver, warmstart enabled, no IPC, no dual NoSlip,
-// positive iteration budget, nefc > 0, and every awake DOF belonging to a constrained island
-// (or monolithic Newton with all DOFs awake)
+// return 1 when forward dynamics can skip qacc_smooth and efc_b under constrained discrete primal
+// solvers (Newton and CG): requires active effective metric, Newton or CG solver, warmstart
+// enabled, no IPC, no dual NoSlip, positive iteration budget, nefc > 0, and every awake DOF
+// belonging to a constrained island (or monolithic solve with all DOFs awake)
 int mj_effSkipQaccSmooth(const mjModel* m, const mjData* d) {
-  if (!d->efm_active || m->opt.solver != mjSOL_NEWTON || mjDISABLED(mjDSBL_WARMSTART) ||
-      mjENABLED(mjENBL_IPC) || m->opt.iterations <= 0 || d->nefc == 0 ||
+  if (!d->efm_active || (m->opt.solver != mjSOL_NEWTON && m->opt.solver != mjSOL_CG) ||
+      mjDISABLED(mjDSBL_WARMSTART) || mjENABLED(mjENBL_IPC) ||
+      m->opt.iterations <= 0 || d->nefc == 0 ||
       (m->opt.noslip_iterations > 0 && !mjENABLED(mjENBL_PRIMALNOSLIP))) {
     return 0;
   }
-  if (d->nisland > 0) {
+  // 1D bending rods have O(N^4) conditioning under CG's diagonal preconditioner, whereas their
+  // O(N) sparse Cholesky qacc_smooth solve is cheap and avoids CG stagnation
+  if (m->opt.solver == mjSOL_CG) {
+    for (int f=0; f < m->nflex; f++) {
+      if (m->flex_dim[f] == 1 && m->flex_bendingadr[f] >= 0 && !m->flex_rigid[f]) {
+        return 0;
+      }
+    }
+  }
+  if (d->nisland > 0 && !mj_effCGMonolithic(m, d, m->opt.solver)) {
     int nv_expected = mjENABLED(mjENBL_SLEEP) ? d->nv_awake : m->nv;
     if (d->nidof != nv_expected) {
       return 0;
@@ -3862,8 +4277,11 @@ size_t mj_effMulAddScratch(const mjModel* m, const mjData* d) {
     if (m->flex_interp[f] || m->flex_rigid[f]) continue;
     if (m->flex_dim[f] == 1 && m->flex_bendingadr[f] < 0) continue;
     if (!d->nefmK || !mj_flexSimple(m, f)) {
-      // bending and stretch: the gathered vector and result
+      // bending and stretch: the gathered vector and result, plus per-edge gdotv/tau for 2D bend
       size_t b = frame + 2*mj_stackBytes(sizeof(mjtNum)*3*m->flex_vertnum[f], _Alignof(mjtNum));
+      if (m->flex_dim[f] == 2 && m->flex_bendingadr[f] >= 0) {
+        b += 2*mj_stackBytes(sizeof(mjtNum)*m->flex_edgenum[f], _Alignof(mjtNum));
+      }
       bytes = mjMAX(bytes, b);
     }
   }
@@ -4784,6 +5202,9 @@ void mj_effPrecIsland(const mjModel* m, mjData* d, mjtNum* x, const mjtNum* b, i
         }
       }
     }
+    if (use_fold) {
+      effTreeBlocksZero(x, L, nv);
+    }
   }
   mj_solveLD(x, qLD, qLDiagInv, nv, 1, M_rownnz, M_rowadr, M_colind, NULL);
   if (has_twist) {
@@ -4813,6 +5234,7 @@ void mj_effPrecIsland(const mjModel* m, mjData* d, mjtNum* x, const mjtNum* b, i
         }
       }
     }
+    effTreeBlocksSolve(x, rhs, L, nv);
   } else if (use_chol) {
     effCholApplyIsland(d, &cs, island, x, rhs);
   }

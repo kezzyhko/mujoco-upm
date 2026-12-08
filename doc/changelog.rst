@@ -17,16 +17,37 @@ Upcoming Version (not yet released)
      **Migration:** Remove any direct reads of ``mjModel.efm0_*`` or ``nefm0*``; use the standard ``mjData.efm_K_*``
      effective-metric fields instead.
 
-   - Under the :ref:`discrete<geIntegration>` integrator with the ``Newton`` solver, :ref:`mj_forward` and
+   - Under the :ref:`discrete<geIntegration>` integrator with the ``Newton`` or ``CG`` solver, :ref:`mj_forward` and
      :ref:`mj_step` no longer compute ``mjData.qacc_smooth`` or ``mjData.efc_b`` (setting both to zero) on constrained
-     steps when the conditions in :ref:`Warmstart<soWarmstart>` hold, speeding up constrained discrete Newton flex
-     scenes by 5%--23%. Previously, ``qacc_smooth`` and ``efc_b`` were always computed.
+     steps when the conditions in :ref:`Warmstart<soWarmstart>` hold, speeding up constrained discrete flex scenes by
+     5%--24%. Previously, ``qacc_smooth`` and ``efc_b`` were always computed.
 
      **Migration:** Call :ref:`mj_fwdAcceleration` after :ref:`mj_forward` if ``qacc_smooth`` is needed; ``efc_b`` can
      then be computed as ``J * qacc_smooth - efc_aref`` (e.g., via :ref:`mj_mulJacVec`).
 
+   - Changed the ``mjModel.flex_bending`` layout for non-interpolated 2D flexes from ``17 * flex_edgenum[f]``
+     (Cubic Shells stencils) to ``flex_edgenum[f] + 6 * flex_elemnum[f]``: one rest dihedral angle
+     :math:`\theta_{0,e} \in [-\pi, \pi]` per edge followed by the upper triangle of the symmetric :math:`3 \times 3`
+     area-weighted Crouzeix-Raviart (:math:`CR_1`) bending matrix :math:`M_T` per triangle (indexed by
+     ``flex_elemedge``). Bending plastic states in ``mjData.plastic`` now store wrapped dihedral-angle offsets directly
+     rather than Cubic Shells coefficient offsets.
+
+     **Migration:** Update any direct reads or writes of ``mjModel.flex_bending`` (for ``dim == 2``,
+     ``flex_interp == 0``) to use ``flex_edgenum[f] + 6 * flex_elemnum[f]`` entries per flex, and interpret 2D bending
+     entries in ``mjData.plastic`` as radians.
+
+General
+^^^^^^^
+- Removed Intel (``x86_64``) and ``universal2`` support from pre-built macOS releases and nightly Python dev wheels.
+  Pre-built macOS binaries now target Apple Silicon (``arm64``) only, and the release disk image is renamed from
+  ``mujoco-<version>-macos-universal2.dmg`` to ``mujoco-<version>-macos-arm64.dmg``.
+
 Engine
 ^^^^^^
+- Improved ``discrete`` ``CG`` convergence on mixed flex/rigid scenes by preconditioning constrained rigid-body trees
+  alongside flex DOFs, cutting iterations by 24--50% and constraint solve time by 8--29% on CPU (1.25x faster step time
+  on ``model/flex/bag.xml``), and up to 32% faster step time in MuJoCo Warp (1.48x on
+  ``model/flex/poncho_edgeequality.xml``).
 - Added the :ref:`primalnoslip<option-flag-primalnoslip>` enable flag (:ref:`mjENBL_PRIMALNOSLIP<mjtEnableBit>`), which
   runs :ref:`NoSlip<soNoSlip>` inside the Newton and CG solvers instead of as a dual PGS post-processing pass. This is
   faster, by 1.2x to 2.1x on the `house of cards <https://github.com/google-deepmind/mujoco/tree/main/model/cards/>`__
@@ -51,6 +72,11 @@ Engine
 
 Deformables
 ^^^^^^^^^^^
+- 2D flex bending now uses an area-weighted Crouzeix-Raviart (:math:`CR_1`) discretization instead of Cubic Shells (in
+  both MuJoCo and MuJoCo Warp). Previously, bending on structured grids was up to 2.8x stiffer along one diagonal,
+  ignored Poisson coupling (producing wrong-sign anticlastic curvature), carried nonzero rest forces and indefinite
+  stiffness on curved meshes and sharp creases, damped rigid rotations, and clipped bending plasticity near
+  :math:`\pm 1.3` rad. Existing 2D flex models will change behavior.
 - Added 1:1 hardware-scale IPC connector examples: ``model/flex/osfp.xml`` (OSFP-800G transceiver with spring-steel side
   latches and pull-tab cam release), ``model/flex/usbc.xml`` (USB-IF Type-C), and ``model/flex/rj45.xml`` (RJ45 Ethernet
   with cantilevered bending latch and thumb release).
@@ -152,6 +178,16 @@ Bug fixes
   actuators. Previously the compensating force was dropped and the body fell under gravity.
 - Fixed the :ref:`e_kinetic<sensor-e_kinetic>` sensor with ``<flag energy="enable"/>``: it returned the kinetic energy
   of the previous :ref:`mj_forward` or :ref:`mj_inverse` call.
+- Fixed :ref:`mj_rayHfield` missing grazing horizontal rays along ``z=0`` and ``z=size[2]`` in single precision.
+  Previously, box exit-face rounding could clip the ray segment short of triangles touching the top-box boundary.
+- Fixed :ref:`mj_multiRay` to match :ref:`mj_ray` exactly. Previously, its spherical-coordinate culling could suffer
+  from pole singularities and its per-body bounding-sphere check could skip visual-only geoms offset from a body's
+  colliding geoms.
+- Fixed a crash and wrong results in :ref:`mju_QP` when a constraint multiplier exceeded ``1e30``.
+- Fixed :ref:`mesh<asset-mesh>` asset cache key collisions and dropped updates. Previously, loading the same mesh file
+  with different attributes (:at:`scale`, :at:`refpos`, :at:`refquat`, :at:`inertia`, :at:`smoothnormal`,
+  :at:`maxhullvert`, or inline overrides) missed forever or leaked stale overrides, and SDF octrees computed on a cache
+  hit were not persisted across reloads.
 
 Version 4.1.0 (December 1, 2026)
 --------------------------------

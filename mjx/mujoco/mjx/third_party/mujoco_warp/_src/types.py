@@ -30,6 +30,7 @@ MJ_MINMU = mujoco.mjMINMU  # minimum friction
 MJ_MINAWAKE = mujoco.mjMINAWAKE  # minimum number of timesteps before sleeping
 FLEX_STIFFNESS_3D = 24  # flex_stiffness values per 3D element
 ROD_HINGE_SIZE = 10  # flex_bending values per 1D rod hinge record
+SHELL_BEND_SIZE = 6  # flex_bending upper-triangle M_T values per 2D triangle
 
 # maximum size (by number of edges) of an horizon in EPA algorithm
 MJ_MAX_EPAHORIZON = 24
@@ -57,6 +58,11 @@ _NPLUGINATTR = 128
 
 # max nodes per interpolated flex cell ((2 + 1)^3 for quadratic)
 FLEX_INTERP_MAX_NODES = 27
+
+# max DOFs per uncovered tree factored into dense discrete CG preconditioner blocks
+EFM_TREE_BLK_MAX = 36
+# max total packed lower-triangle floats per world for uncovered discrete CG tree blocks
+EFM_TREE_BLK_CAP = 16384
 
 
 # TODO(team): add check that all wp.launch_tiled 'block_dim' settings are configurable
@@ -1128,9 +1134,11 @@ class Option:
       zeros out the contacts at each step)
     run_rne_postconstraint: if True, evaluates rne_postconstraint after the solver step even if
       sensors are disabled or no sensors are present
-    run_qacc_smooth: if False, the Newton solver starts every world from qacc_warmstart and the
-      step skips computing qacc_smooth (left stale) and factorizing M (experimental); ignored with
-      CG, disabled warmstart, noslip, or zero njmax or iterations
+    run_qacc_smooth: if False (default for DISCRETE, True otherwise), the Newton solver (and
+      DISCRETE CG, except CG with 1D bending rods keeps computing qacc_smooth) starts every world
+      from qacc_warmstart and the step skips computing qacc_smooth (left stale) and unused
+      factorizations; ignored with non-DISCRETE CG, disabled warmstart, dual noslip, or zero njmax
+      or iterations
     contact_sensor_maxmatch: max number of contacts considered by contact sensor matching criteria
                              contacts matched after this value is exceded will be ignored
     warn_overflow: overflow warning bitmask (OverflowType)
@@ -1682,6 +1690,9 @@ class Model:
     nefmdof: number of covered flex vertex triples
     nefmL: number of non-zeros in 1D rod effective Cholesky factor
     nefmBT: number of off-diagonal 3x3 blocks in 1D rod effective Cholesky factor
+    nefm_tree_blk: number of eligible uncovered tree blocks for discrete CG preconditioning
+    nefm_tree_val: total packed lower-triangle floats per world across eligible tree blocks
+    efm_tree_row_off: per-row upper bound on off-diagonal tree-block writes in sparse efc.J
     efm_K_rownnz: row non-zeros in effective flex stiffness CSR (nv,)
     efm_K_rowadr: row addresses in effective flex stiffness CSR (nv,)
     efm_K_colind: column indices in effective flex stiffness CSR (nefmK,)
@@ -1695,6 +1706,9 @@ class Model:
     efm_BT_off: supernodal update block column offsets (nefmBT,)
     efm_L_M_src: M/qH CSR index for each diagonal block entry in efm_L (nefmL,)
     efm_L_K_src: efm_K CSR index for each entry in efm_L (nefmL,)
+    efm_tree_id: tree index for each eligible uncovered discrete CG block (nefm_tree_blk,)
+    efm_tree_off: packed lower-triangle offset for each eligible tree block (nefm_tree_blk,)
+    efm_dof2blk: eligible uncovered tree block index per DOF, or -1 (nv,)
     callback: custom physics callbacks
     nbranch: number of branches (leaf-to-root paths)
     nv_pad: number of degrees of freedom + padding
@@ -2300,6 +2314,9 @@ class Model:
   nefmdof: int
   nefmL: int
   nefmBT: int
+  nefm_tree_blk: int
+  nefm_tree_val: int
+  efm_tree_row_off: int
   efm_K_rownnz: array("nv", int)
   efm_K_rowadr: array("nv", int)
   efm_K_colind: array("nefmK", int)
@@ -2313,6 +2330,9 @@ class Model:
   efm_BT_off: array("nefmBT", int)
   efm_L_M_src: array("nefmL", int)
   efm_L_K_src: array("nefmL", int)
+  efm_tree_id: array("nefm_tree_blk", int)
+  efm_tree_off: array("nefm_tree_blk", int)
+  efm_dof2blk: array("nv", int)
   callback: Callback
   nbranch: int
   nv_pad: int
@@ -3020,6 +3040,8 @@ class SolverContext:
   flex_scratch: Optional[tuple] = None
   solve_ld_scratch: Optional[wp.array] = None
   tw_diag: Optional[wp.array] = None
+  tree_blk_val: Optional[wp.array] = None
+  tree_blk_active: Optional[wp.array] = None
   # dense elliptic Newton: virtual Hessian rows of cone-state rows (solver._cone_virtual_row)
   cone_coef: Optional[wp.array] = None
   cone_weight: Optional[wp.array] = None

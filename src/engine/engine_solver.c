@@ -1794,7 +1794,8 @@ typedef struct {
   const mjModel* fm;      // model, for the metric calls
   mjData* fd;             // data, for the metric calls
   mjtNum* epL;            // CG: per-dof diagonal with efc and contact rows folded in
-                          // (mj_effPrecFold), mj_effFoldDiagSize, or NULL
+                          // (mj_effPrecFold), length nep (up to mj_effFoldDiagSize), or NULL
+  int nep;                // allocated length of epL in mjtNum, 0 when epL is NULL
 
   // Newton: lower-triangle view of the metric matrix S = diag(h*D+h^2*K) + K_csr, built by
   // mj_effLower on the solver stack, merged into the Hessian alongside M
@@ -2283,6 +2284,13 @@ static void PrimalAllocate(const mjModel* m, mjData* d, mjPrimalContext* ctx, in
         size_t scratch = mjMAX(mj_effPrecScratch(m, d), mj_effMulAddScratch(m, d));
         size_t need = mj_stackBytes(sizeof(mjtNum)*nNum, _Alignof(mjtNum)) +
                       mj_stackBytes(sizeof(int)*nInt, _Alignof(int)) + scratch;
+        // on tight arenas, drop the optional rigid-tree block tail before giving up on epL
+        if (need > mj_stackBytesAvailable(d) && nep > nv + 1) {
+          nNum -= nep - (nv + 1);
+          nep = nv + 1;
+          need = mj_stackBytes(sizeof(mjtNum)*nNum, _Alignof(mjtNum)) +
+                 mj_stackBytes(sizeof(int)*nInt, _Alignof(int)) + scratch;
+        }
         if (need > mj_stackBytesAvailable(d)) {
           nNum -= nep;
           nep = 0;
@@ -2387,8 +2395,10 @@ static void PrimalAllocate(const mjModel* m, mjData* d, mjPrimalContext* ctx, in
       }
       CARVE_NUM(qfrc_eff, nv);
       ctx->epL = NULL;
+      ctx->nep = 0;
       if (nep) {
         CARVE_NUM(ctx->epL, nep);
+        ctx->nep = nep;
       }
     }
   }
@@ -5947,8 +5957,8 @@ static void mj_solPrimal(const mjModel* m, mjData* d, int island, int maxiter, i
 
   // CG: fold the efc rows and the rank-1 classes into the solver's copy of the metric blocks, so
   // the preconditioner sees the curvature the operator carries on the flex dofs
-  if (ctx.epL && !mj_effPrecFold(m, d, ctx.epL, island, nefc, ctx.efc_D, ctx.is_sparse, ctx.J,
-                                 ctx.J_rownnz, ctx.J_rowadr, ctx.J_colind)) {
+  if (ctx.epL && !mj_effPrecFold(m, d, ctx.epL, ctx.nep, island, nefc, ctx.efc_D, ctx.is_sparse,
+                                 ctx.J, ctx.J_rownnz, ctx.J_rowadr, ctx.J_colind)) {
     ctx.epL = NULL;
   }
 
@@ -5966,13 +5976,13 @@ static void mj_solPrimal(const mjModel* m, mjData* d, int island, int maxiter, i
   // when flg_gradient is false (Newton computes H \ grad below; only the arena-exhaustion CG
   // fallback needs M \ grad in that case)
   int flg_gap = 0;
-  int skip_smooth = flg_Newton && flg_skip_smooth;
+  int skip_newton_mgrad = flg_Newton && flg_skip_smooth;
   int flg_mgrad_ready = !flg_Newton || flg_gradient;
   if (flg_mgrad_ready) {
     // when qacc_smooth was skipped under constrained discrete Newton, check the zero-iteration
     // certificate with the already-factored backbone qLD/qH instead of triggering a
     // lazy effCholFill; defer full PrimalUpdateMgrad to the CG fallback if needed
-    if (skip_smooth) {
+    if (skip_newton_mgrad) {
       mju_copy(ctx.Mgrad, ctx.grad, nv);
       mj_solveLD(ctx.Mgrad, ctx.qLD, ctx.qLDiagInv, nv, 1,
                  ctx.M_rownnz, ctx.M_rowadr, ctx.M_colind, NULL);
@@ -6049,7 +6059,7 @@ static void mj_solPrimal(const mjModel* m, mjData* d, int island, int maxiter, i
         if (!flg_done) {
           if (flg_Newton && !flg_hessian_ready) {
             primalInitNewton(m, d, &ctx, &flg_Newton, &flg_hessian_ready, &flg_done,
-                             flg_gap, flg_gradient, /*flg_mgrad_ready=*/!skip_smooth,
+                             flg_gap, flg_gradient, /*flg_mgrad_ready=*/!skip_newton_mgrad,
                              inner_tol);
           }
           if (!flg_done) {
@@ -6161,14 +6171,14 @@ static void mj_solPrimal(const mjModel* m, mjData* d, int island, int maxiter, i
 
 
 // CG entry point
-void mj_solCG(const mjModel* m, mjData* d, int maxiter) {
-  mj_solPrimal(m, d, /*island=*/-1, maxiter, /*flg_Newton=*/0, /*flg_skip_smooth=*/0);
+void mj_solCG(const mjModel* m, mjData* d, int maxiter, int flg_skip_smooth) {
+  mj_solPrimal(m, d, /*island=*/-1, maxiter, /*flg_Newton=*/0, flg_skip_smooth);
 }
 
 
 // CG entry point (one island)
-void mj_solCG_island(const mjModel* m, mjData* d, int island, int maxiter) {
-  mj_solPrimal(m, d, island, maxiter, /*flg_Newton=*/0, /*flg_skip_smooth=*/0);
+void mj_solCG_island(const mjModel* m, mjData* d, int island, int maxiter, int flg_skip_smooth) {
+  mj_solPrimal(m, d, island, maxiter, /*flg_Newton=*/0, flg_skip_smooth);
 }
 
 

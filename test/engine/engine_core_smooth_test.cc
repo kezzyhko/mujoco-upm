@@ -311,6 +311,216 @@ TEST_F(CoreSmoothTest, MjKinematics1BitExactFastPaths) {
   check_bit_exact(model.get(), data.get());
 }
 
+// Verify mj_kinematics2 inlined local-to-global helper matches the full
+// reference bit-for-bit across all mjtSameFrame modes and sleep states.
+TEST_F(CoreSmoothTest, MjKinematics2BitExact) {
+  constexpr char xml[] = R"(
+  <mujoco>
+    <option>
+      <flag sleep="enable"/>
+    </option>
+    <worldbody>
+      <geom name="g_world" size="0.1"/>
+      <site name="s_world" pos="0.1 -0.2 0.3" euler="10 20 30"/>
+      <body name="b_body" pos="0.2 -0.1 0.5">
+        <freejoint/>
+        <inertial pos="0 0 0" mass="1" diaginertia="0.1 0.1 0.1"/>
+        <geom size="0.05"/>
+      </body>
+      <body name="b_bodyrot" pos="-0.3 0.4 0.5">
+        <joint axis="0 1 0"/>
+        <inertial pos="0.05 -0.02 0.03" mass="1" diaginertia="0.1 0.1 0.1"/>
+        <geom size="0.05"/>
+      </body>
+      <body name="b_none" pos="0.4 0.2 0.8">
+        <freejoint/>
+        <inertial pos="0.1 -0.05 0.02" quat="0.7 0.2 -0.3 0.6" mass="1"
+                  diaginertia="0.1 0.2 0.3"/>
+        <geom name="g_none" pos="0.03 0.04 -0.02" quat="0.6 0.3 0.5 -0.4"
+              size="0.05"/>
+        <geom name="g_body" size="0.05"/>
+        <geom name="g_bodyrot" pos="0.07 -0.01 0.02" size="0.05"/>
+        <geom name="g_inertia" pos="0.1 -0.05 0.02" quat="0.7 0.2 -0.3 0.6"
+              size="0.05"/>
+        <geom name="g_inertiarot" pos="-0.04 0.06 0.01" quat="0.7 0.2 -0.3 0.6"
+              size="0.05"/>
+        <site name="s_none" pos="-0.02 0.03 0.05" quat="0.5 -0.4 0.3 0.7"/>
+        <site name="s_body"/>
+        <site name="s_bodyrot" pos="0.01 -0.06 0.04"/>
+        <site name="s_inertia" pos="0.1 -0.05 0.02" quat="0.7 0.2 -0.3 0.6"/>
+        <site name="s_inertiarot" pos="0.08 0.02 -0.03"
+              quat="0.7 0.2 -0.3 0.6"/>
+      </body>
+      <body name="b_asleep" pos="2 0 1" sleep="init">
+        <freejoint/>
+        <geom size="0.05" pos="0.1 0 0"/>
+        <site pos="0.2 0 0"/>
+      </body>
+    </worldbody>
+  </mujoco>
+  )";
+  char error[1024];
+  MjModelPtr model = LoadModelFromString(xml, error, sizeof(error));
+  ASSERT_THAT(model, NotNull()) << error;
+  mjModel* m = model.get();
+  MjDataPtr data = MakeData(model);
+  mjData* d = data.get();
+
+  // Confirm all sameframe enum modes are exercised.
+  EXPECT_EQ(m->body_sameframe[1], mjSAMEFRAME_BODY);
+  EXPECT_EQ(m->body_sameframe[2], mjSAMEFRAME_BODYROT);
+  EXPECT_EQ(m->body_sameframe[3], mjSAMEFRAME_NONE);
+  EXPECT_EQ(m->geom_sameframe[mj_name2id(m, mjOBJ_GEOM, "g_none")],
+            mjSAMEFRAME_NONE);
+  EXPECT_EQ(m->geom_sameframe[mj_name2id(m, mjOBJ_GEOM, "g_body")],
+            mjSAMEFRAME_BODY);
+  EXPECT_EQ(m->geom_sameframe[mj_name2id(m, mjOBJ_GEOM, "g_bodyrot")],
+            mjSAMEFRAME_BODYROT);
+  EXPECT_EQ(m->geom_sameframe[mj_name2id(m, mjOBJ_GEOM, "g_inertia")],
+            mjSAMEFRAME_INERTIA);
+  EXPECT_EQ(m->geom_sameframe[mj_name2id(m, mjOBJ_GEOM, "g_inertiarot")],
+            mjSAMEFRAME_INERTIAROT);
+  EXPECT_EQ(m->site_sameframe[mj_name2id(m, mjOBJ_SITE, "s_none")],
+            mjSAMEFRAME_NONE);
+  EXPECT_EQ(m->site_sameframe[mj_name2id(m, mjOBJ_SITE, "s_body")],
+            mjSAMEFRAME_BODY);
+  EXPECT_EQ(m->site_sameframe[mj_name2id(m, mjOBJ_SITE, "s_bodyrot")],
+            mjSAMEFRAME_BODYROT);
+  EXPECT_EQ(m->site_sameframe[mj_name2id(m, mjOBJ_SITE, "s_inertia")],
+            mjSAMEFRAME_INERTIA);
+  EXPECT_EQ(m->site_sameframe[mj_name2id(m, mjOBJ_SITE, "s_inertiarot")],
+            mjSAMEFRAME_INERTIAROT);
+
+  // Set non-trivial poses (including a negative zero component).
+  d->qpos[0] = -mjtNum{0};
+  mjtNum q1[4] = {0.8, -0.3, 0.4, 0.2};
+  mju_normalize4(q1);
+  mju_copy4(d->qpos + 3, q1);
+  d->qpos[7] = 0.6;
+  mjtNum q3[4] = {0.5, 0.6, -0.2, 0.5};
+  mju_normalize4(q3);
+  mju_copy4(d->qpos + 11, q3);
+
+  auto ref_l2g = [](const mjtNum* bpos, const mjtNum* bquat, const mjtNum* bmat,
+                    const mjtNum* ipos, const mjtNum* iquat, const mjtNum* imat,
+                    mjtNum* xpos, mjtNum* xquat, mjtNum* xmat,
+                    const mjtNum pos[3], const mjtNum quat[4], int sf) {
+    switch (sf) {
+      case mjSAMEFRAME_NONE:
+      case mjSAMEFRAME_BODYROT:
+      case mjSAMEFRAME_INERTIAROT:
+        mju_mulMatVec3(xpos, bmat, pos);
+        mju_addTo3(xpos, bpos);
+        break;
+      case mjSAMEFRAME_BODY:
+        mju_copy3(xpos, bpos);
+        break;
+      case mjSAMEFRAME_INERTIA:
+        mju_copy3(xpos, ipos);
+        break;
+    }
+    switch (sf) {
+      case mjSAMEFRAME_NONE:
+        mju_mulQuat(xquat, bquat, quat);
+        mju_quat2Mat(xmat, xquat);
+        break;
+      case mjSAMEFRAME_BODY:
+      case mjSAMEFRAME_BODYROT:
+        mju_copy4(xquat, bquat);
+        mju_copy(xmat, bmat, 9);
+        break;
+      case mjSAMEFRAME_INERTIA:
+      case mjSAMEFRAME_INERTIAROT:
+        mju_copy4(xquat, iquat);
+        mju_copy(xmat, imat, 9);
+        break;
+    }
+  };
+
+  int nb = m->nbody, ng = m->ngeom, ns = m->nsite;
+  auto check_all = [&]() {
+    mj_kinematics(m, d);
+    std::vector<mjtNum> xipos(d->xipos, d->xipos + 3 * nb);
+    std::vector<mjtNum> xiquat(d->xiquat, d->xiquat + 4 * nb);
+    std::vector<mjtNum> ximat(d->ximat, d->ximat + 9 * nb);
+    std::vector<mjtNum> gpos(d->geom_xpos, d->geom_xpos + 3 * ng);
+    std::vector<mjtNum> gquat(d->geom_xquat, d->geom_xquat + 4 * ng);
+    std::vector<mjtNum> gmat(d->geom_xmat, d->geom_xmat + 9 * ng);
+    std::vector<mjtNum> spos(d->site_xpos, d->site_xpos + 3 * ns);
+    std::vector<mjtNum> squat(d->site_xquat, d->site_xquat + 4 * ns);
+    std::vector<mjtNum> smat(d->site_xmat, d->site_xmat + 9 * ns);
+
+    std::vector<mjtNum> rxipos(3 * nb, 7.0), rxiquat(4 * nb, 7.0),
+        rximat(9 * nb, 7.0);
+    std::vector<mjtNum> rgpos(3 * ng, 7.0), rgquat(4 * ng, 7.0),
+        rgmat(9 * ng, 7.0);
+    std::vector<mjtNum> rspos(3 * ns, 7.0), rsquat(4 * ns, 7.0),
+        rsmat(9 * ns, 7.0);
+    int sleep_on = mjENABLED(mjENBL_SLEEP);
+    for (int i = 1; i < nb; i++) {
+      if (sleep_on && d->body_awake[i] != mjS_AWAKE) continue;
+      ref_l2g(
+          d->xpos + 3 * i, d->xquat + 4 * i, d->xmat + 9 * i,
+          rxipos.data() + 3 * i, rxiquat.data() + 4 * i, rximat.data() + 9 * i,
+          rxipos.data() + 3 * i, rxiquat.data() + 4 * i, rximat.data() + 9 * i,
+          m->body_ipos + 3 * i, m->body_iquat + 4 * i, m->body_sameframe[i]);
+      EXPECT_EQ(std::memcmp(xipos.data() + 3 * i, rxipos.data() + 3 * i,
+                            3 * sizeof(mjtNum)),
+                0);
+      EXPECT_EQ(std::memcmp(xiquat.data() + 4 * i, rxiquat.data() + 4 * i,
+                            4 * sizeof(mjtNum)),
+                0);
+      EXPECT_EQ(std::memcmp(ximat.data() + 9 * i, rximat.data() + 9 * i,
+                            9 * sizeof(mjtNum)),
+                0);
+    }
+    for (int g = 0; g < ng; g++) {
+      int i = m->geom_bodyid[g];
+      if (sleep_on && d->body_awake[i] != mjS_AWAKE) continue;
+      ref_l2g(d->xpos + 3 * i, d->xquat + 4 * i, d->xmat + 9 * i,
+              rxipos.data() + 3 * i, rxiquat.data() + 4 * i,
+              rximat.data() + 9 * i, rgpos.data() + 3 * g,
+              rgquat.data() + 4 * g, rgmat.data() + 9 * g, m->geom_pos + 3 * g,
+              m->geom_quat + 4 * g, m->geom_sameframe[g]);
+      EXPECT_EQ(std::memcmp(gpos.data() + 3 * g, rgpos.data() + 3 * g,
+                            3 * sizeof(mjtNum)),
+                0);
+      EXPECT_EQ(std::memcmp(gquat.data() + 4 * g, rgquat.data() + 4 * g,
+                            4 * sizeof(mjtNum)),
+                0);
+      EXPECT_EQ(std::memcmp(gmat.data() + 9 * g, rgmat.data() + 9 * g,
+                            9 * sizeof(mjtNum)),
+                0);
+    }
+    for (int s = 0; s < ns; s++) {
+      int i = m->site_bodyid[s];
+      if (sleep_on && d->body_awake[i] != mjS_AWAKE) continue;
+      ref_l2g(d->xpos + 3 * i, d->xquat + 4 * i, d->xmat + 9 * i,
+              rxipos.data() + 3 * i, rxiquat.data() + 4 * i,
+              rximat.data() + 9 * i, rspos.data() + 3 * s,
+              rsquat.data() + 4 * s, rsmat.data() + 9 * s, m->site_pos + 3 * s,
+              m->site_quat + 4 * s, m->site_sameframe[s]);
+      EXPECT_EQ(std::memcmp(spos.data() + 3 * s, rspos.data() + 3 * s,
+                            3 * sizeof(mjtNum)),
+                0);
+      EXPECT_EQ(std::memcmp(squat.data() + 4 * s, rsquat.data() + 4 * s,
+                            4 * sizeof(mjtNum)),
+                0);
+      EXPECT_EQ(std::memcmp(smat.data() + 9 * s, rsmat.data() + 9 * s,
+                            9 * sizeof(mjtNum)),
+                0);
+    }
+  };
+
+  // Sleep-filtered path (b_asleep stays asleep; world body is static).
+  ASSERT_LT(d->nbody_awake, m->nbody);
+  check_all();
+
+  // Dense (non-sleep) path covering all bodies including world body (0).
+  m->opt.enableflags &= ~mjENBL_SLEEP;
+  check_all();
+}
+
 // ----------------------------- mj_tendon -------------------------------------
 
 TEST_F(CoreSmoothTest, FixedTendonSortedIndices) {
@@ -598,6 +808,206 @@ TEST_F(CoreSmoothTest, SpatialTendonSharedAncestors) {
   }
 
   mj_deleteData(d);
+}
+
+// verify sparse ten_J matches dense mj_jac across contiguous, gapped, and empty
+// colind rows, welded/mocap bodies, separate trees, cylinder wrap, and pulleys
+TEST_F(CoreSmoothTest, SpatialTendonJacobianTopology) {
+  static constexpr char xml[] = R"(
+  <mujoco>
+    <worldbody>
+      <site name="s_world" pos="0.1 -0.2 0.8"/>
+      <body name="weld_world" pos="0.2 0.1 0.5">
+        <geom size=".02"/>
+        <site name="s_ww" pos="0.03 -0.04 0.05"/>
+      </body>
+      <body name="mocap_b" mocap="true" pos="-0.2 0.3 0.7">
+        <geom size=".02"/>
+        <site name="s_mocap" pos="0.01 0.02 -0.01"/>
+      </body>
+      <body name="tree_a" pos="0 0 1">
+        <freejoint/>
+        <geom size=".05"/>
+        <body name="branch_left" pos="-0.2 0 0">
+          <joint axis="0 1 0"/>
+          <geom size=".03"/>
+          <site name="s_left" pos="0 0.05 -0.1"/>
+          <body name="left_welded" pos="0 0 -0.15">
+            <geom size=".02"/>
+            <site name="s_left_w" pos="0.02 -0.03 0"/>
+          </body>
+        </body>
+        <body name="branch_mid" pos="0 0.2 0">
+          <joint axis="1 0 0"/>
+          <joint axis="0 0 1"/>
+          <geom size=".03"/>
+        </body>
+        <body name="branch_right" pos="0.2 0 0">
+          <joint type="ball"/>
+          <geom name="cyl" type="cylinder" size=".06 .05" zaxis="0 1 0"/>
+          <site name="side_cyl" pos="0 0 0.15"/>
+          <site name="s_right" pos="0 -0.04 -0.12"/>
+        </body>
+      </body>
+      <body name="tree_b" pos="0.5 0 1">
+        <joint name="jb" axis="0 1 0"/>
+        <geom size=".04"/>
+        <site name="s_b" pos="-0.05 0.02 -0.08"/>
+      </body>
+    </worldbody>
+    <tendon>
+      <spatial name="contig_serial">
+        <site site="s_world"/>
+        <site site="s_left_w"/>
+      </spatial>
+      <spatial name="gapped_branch">
+        <site site="s_left"/>
+        <site site="s_right"/>
+      </spatial>
+      <spatial name="gapped_wrap_pulley">
+        <site site="s_left_w"/>
+        <geom geom="cyl" sidesite="side_cyl"/>
+        <site site="s_right"/>
+        <pulley divisor="2.5"/>
+        <site site="s_right"/>
+        <site site="s_b"/>
+      </spatial>
+      <spatial name="world_to_mocap">
+        <site site="s_ww"/>
+        <site site="s_mocap"/>
+      </spatial>
+      <spatial name="same_weld">
+        <site site="s_left"/>
+        <site site="s_left_w"/>
+      </spatial>
+      <spatial name="gapped_branch_rev">
+        <site site="s_right"/>
+        <site site="s_left"/>
+      </spatial>
+      <spatial name="movable_to_mocap">
+        <site site="s_left_w"/>
+        <site site="s_mocap"/>
+      </spatial>
+    </tendon>
+  </mujoco>
+  )";
+  char error[1024];
+  MjModelPtr model = LoadModelFromString(xml, error, sizeof(error));
+  ASSERT_THAT(model, NotNull()) << error;
+  mjModel* m = model.get();
+  MjDataPtr data = MakeData(model);
+  mjData* d = data.get();
+
+  // verify contiguous, gapped, and empty colind row patterns
+  auto is_contig = [m](int t) {
+    int nnz = m->ten_J_rownnz[t], adr = m->ten_J_rowadr[t];
+    return nnz > 0 &&
+           (m->ten_J_colind[adr + nnz - 1] - m->ten_J_colind[adr] == nnz - 1);
+  };
+  int t_contig = mj_name2id(m, mjOBJ_TENDON, "contig_serial");
+  int t_gapped = mj_name2id(m, mjOBJ_TENDON, "gapped_branch");
+  int t_pulley = mj_name2id(m, mjOBJ_TENDON, "gapped_wrap_pulley");
+  EXPECT_TRUE(is_contig(t_contig));
+  EXPECT_FALSE(is_contig(t_gapped));
+  EXPECT_FALSE(is_contig(t_pulley));
+  EXPECT_EQ(m->ten_J_rownnz[mj_name2id(m, mjOBJ_TENDON, "world_to_mocap")], 0);
+  EXPECT_EQ(m->ten_J_rownnz[mj_name2id(m, mjOBJ_TENDON, "same_weld")], 0);
+
+  // perturb all joints so rotations and cylinder wrap are active
+  mjtNum q0[4] = {0.9, 0.2, -0.3, 0.15};
+  mju_normalize4(q0);
+  mju_copy4(d->qpos + 3, q0);
+  d->qpos[7] = 0.4;
+  d->qpos[8] = -0.25;
+  d->qpos[9] = 0.3;
+  mjtNum q1[4] = {0.8, -0.25, 0.35, -0.2};
+  mju_normalize4(q1);
+  mju_copy4(d->qpos + 10, q1);
+  d->qpos[14] = -0.45;
+  mj_kinematics(m, d);
+  mj_comPos(m, d);
+  mj_tendon(m, d);
+  ASSERT_EQ(d->ten_wrapnum[t_pulley],
+            7);  // s_left_w, 2 cyl, s_right, pulley, s_right, s_b
+
+  // build dense reference J from mj_jac on each straight wrap segment
+  int nv = m->nv;
+  std::vector<mjtNum> j0(3 * nv), j1(3 * nv), jdif(3 * nv);
+  auto add_seg = [&](std::vector<mjtNum>& row, int b0, int b1,
+                     const mjtNum p0[3], const mjtNum p1[3], mjtNum divisor) {
+    mjtNum dir[3];
+    mju_sub3(dir, p1, p0);
+    mju_normalize3(dir);
+    mj_jac(m, d, j0.data(), nullptr, p0, b0);
+    mj_jac(m, d, j1.data(), nullptr, p1, b1);
+    mju_sub(jdif.data(), j1.data(), j0.data(), 3 * nv);
+    for (int k = 0; k < nv; k++) {
+      row[k] += (jdif[k] * dir[0] + jdif[nv + k] * dir[1] +
+                 jdif[2 * nv + k] * dir[2]) /
+                divisor;
+    }
+  };
+
+  auto check_dense = [&](int t, const std::vector<mjtNum>& ref) {
+    std::vector<mjtNum> got(nv, 0);
+    mju_sparse2dense(got.data(), d->ten_J, 1, nv, m->ten_J_rownnz + t,
+                     m->ten_J_rowadr + t, m->ten_J_colind);
+    for (int k = 0; k < nv; k++) {
+      EXPECT_NEAR(got[k], ref[k], MjTol(1e-12, 1e-5))
+          << "t=" << t << " k=" << k;
+    }
+  };
+
+  auto s_pos = [&](const char* name) {
+    return d->site_xpos + 3 * mj_name2id(m, mjOBJ_SITE, name);
+  };
+  auto s_body = [&](const char* name) {
+    return m->site_bodyid[mj_name2id(m, mjOBJ_SITE, name)];
+  };
+  const mjtNum* wp = d->wrap_xpos + 3 * d->ten_wrapadr[t_pulley];
+  int b_cyl = m->geom_bodyid[mj_name2id(m, mjOBJ_GEOM, "cyl")];
+
+  std::vector<mjtNum> r0(nv, 0), r1(nv, 0), r2(nv, 0);
+  add_seg(r0, s_body("s_world"), s_body("s_left_w"), s_pos("s_world"),
+          s_pos("s_left_w"), 1);
+  add_seg(r1, s_body("s_left"), s_body("s_right"), s_pos("s_left"),
+          s_pos("s_right"), 1);
+  add_seg(r2, s_body("s_left_w"), b_cyl, wp, wp + 3, 1);
+  add_seg(r2, b_cyl, s_body("s_right"), wp + 6, wp + 9, 1);
+  add_seg(r2, s_body("s_right"), s_body("s_b"), s_pos("s_right"), s_pos("s_b"),
+          2.5);
+  check_dense(t_contig, r0);
+  check_dense(t_gapped, r1);
+  check_dense(t_pulley, r2);
+
+  // reversed cross-branch (da0 > da1, exercises multiple while-loop steps)
+  int t_rev = mj_name2id(m, mjOBJ_TENDON, "gapped_branch_rev");
+  ASSERT_GT(m->body_dofadr[m->body_weldid[s_body("s_right")]],
+            m->body_dofadr[m->body_weldid[s_body("s_left")]]);
+  EXPECT_FALSE(is_contig(t_rev));
+  check_dense(t_rev, r1);
+
+  // movable-to-mocap (da0 >= 0, da1 == -1)
+  int t_mocap = mj_name2id(m, mjOBJ_TENDON, "movable_to_mocap");
+  ASSERT_GT(m->body_dofnum[m->body_weldid[s_body("s_left_w")]], 0);
+  ASSERT_EQ(m->body_dofnum[m->body_weldid[s_body("s_mocap")]], 0);
+  EXPECT_TRUE(is_contig(t_mocap));
+  std::vector<mjtNum> r_mocap(nv, 0);
+  add_seg(r_mocap, s_body("s_left_w"), s_body("s_mocap"), s_pos("s_left_w"),
+          s_pos("s_mocap"), 1);
+  check_dense(t_mocap, r_mocap);
+
+  // cross-body norm reuse vs welded/mocap mju_dist3 lengths
+  EXPECT_NEAR(d->ten_length[t_rev],
+              mju_dist3(s_pos("s_right"), s_pos("s_left")), MjTol(1e-12, 1e-5));
+  EXPECT_NEAR(d->ten_length[t_mocap],
+              mju_dist3(s_pos("s_left_w"), s_pos("s_mocap")),
+              MjTol(1e-12, 1e-5));
+  EXPECT_NEAR(d->ten_length[mj_name2id(m, mjOBJ_TENDON, "same_weld")],
+              mju_dist3(s_pos("s_left"), s_pos("s_left_w")),
+              MjTol(1e-12, 1e-5));
+  EXPECT_NEAR(d->ten_length[mj_name2id(m, mjOBJ_TENDON, "world_to_mocap")],
+              mju_dist3(s_pos("s_ww"), s_pos("s_mocap")), MjTol(1e-12, 1e-5));
 }
 
 TEST_F(CoreSmoothTest, SpatialTendonSharedAncestorsChain) {

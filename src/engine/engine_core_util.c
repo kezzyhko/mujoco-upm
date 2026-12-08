@@ -1898,10 +1898,10 @@ void mj_objectAcceleration(const mjModel* m, const mjData* d,
 }
 
 
-// map from body local to global Cartesian position, quaternion and matrix
-void mj_local2GlobalQuat(mjData* d, mjtNum* restrict xpos, mjtNum* restrict xquat,
-                         mjtNum* restrict xmat, const mjtNum pos[3], const mjtNum quat[4],
-                         int body, mjtByte sameframe) {
+// map from body local to global Cartesian coordinates
+void mj_local2Global(mjData* d, mjtNum xpos[3], mjtNum xmat[9],
+                     const mjtNum pos[3], const mjtNum quat[4],
+                     int body, mjtByte sameframe) {
   mjtSameFrame sf = sameframe;
 
   // position
@@ -1923,34 +1923,23 @@ void mj_local2GlobalQuat(mjData* d, mjtNum* restrict xpos, mjtNum* restrict xqua
   }
 
   // orientation
-  if ((xquat || xmat) && quat) {
+  if (xmat && quat) {
     mjtNum tmp[4];
-    mjtNum* q = xquat ? xquat : tmp;
     switch (sf) {
     case mjSAMEFRAME_NONE:
-      mji_mulQuat(q, d->xquat+4*body, quat);
-      if (xmat) mji_quat2Mat(xmat, q);
+      mji_mulQuat(tmp, d->xquat+4*body, quat);
+      mji_quat2Mat(xmat, tmp);
       break;
     case mjSAMEFRAME_BODY:
     case mjSAMEFRAME_BODYROT:
-      if (xquat) mji_copy4(xquat, d->xquat+4*body);
-      if (xmat) mji_copy9(xmat, d->xmat+9*body);
+      mji_copy9(xmat, d->xmat+9*body);
       break;
     case mjSAMEFRAME_INERTIA:
     case mjSAMEFRAME_INERTIAROT:
-      if (xquat) mji_copy4(xquat, d->xiquat+4*body);
-      if (xmat) mji_copy9(xmat, d->ximat+9*body);
+      mji_copy9(xmat, d->ximat+9*body);
       break;
     }
   }
-}
-
-
-// map from body local to global Cartesian coordinates
-void mj_local2Global(mjData* d, mjtNum xpos[3], mjtNum xmat[9],
-                     const mjtNum pos[3], const mjtNum quat[4],
-                     int body, mjtByte sameframe) {
-  mj_local2GlobalQuat(d, xpos, NULL, xmat, pos, quat, body, sameframe);
 }
 
 
@@ -2559,6 +2548,10 @@ int mj_effFlexStiffPossible(const mjModel* m, int f) {
   if (badr < 0) {
     return 0;
   }
+  if (m->flex_dim[f] == 2 && !m->flex_interp[f]) {
+    return !mju_isZero(m->flex_bending + badr + m->flex_edgenum[f],
+                       mjSHELL_BEND_SIZE * m->flex_elemnum[f]);
+  }
   int end = m->nflexbending;
   for (int g=f+1; g < m->nflex; g++) {
     if (m->flex_bendingadr[g] >= 0) {
@@ -2879,6 +2872,73 @@ int mj_rodHinge(const mjtNum xa[3], const mjtNum xv[3], const mjtNum xb[3],
       J[9*r+c]   = -A0[3*r+c];
       J[9*r+3+c] = A0[3*r+c] - A1[3*r+c];
       J[9*r+6+c] = A1[3*r+c];
+    }
+  }
+  return 1;
+}
+
+
+// signed dihedral angle theta in (-pi, pi] between triangles (x0, x1, x2) and (x1, x0, x3) across
+// shared edge (x0, x1), and its exact gradient grad[0..3] with respect to (x0, x1, x2, x3)
+int mj_dihedralAngleGrad(const mjtNum x0[3], const mjtNum x1[3],
+                         const mjtNum x2[3], const mjtNum x3[3],
+                         mjtNum* theta_out, mjtNum grad[4][3]) {
+  mjtNum e0[3], e1[3], e2[3], e3[3], e4[3];
+  mji_sub3(e0, x1, x0);
+  mji_sub3(e1, x2, x0);
+  mji_sub3(e2, x3, x0);
+  mji_sub3(e3, x2, x1);
+  mji_sub3(e4, x3, x1);
+
+  mjtNum n1[3], n2[3];
+  mji_cross(n1, e0, e1);
+  mji_cross(n2, e2, e0);
+
+  mjtNum L2 = mju_dot3(e0, e0);
+  mjtNum n1_sq = mju_dot3(n1, n1);
+  mjtNum n2_sq = mju_dot3(n2, n2);
+  if (L2 <= mjMINVAL*mjMINVAL || n1_sq <= mjMINVAL*mjMINVAL || n2_sq <= mjMINVAL*mjMINVAL) {
+    return 0;
+  }
+  mjtNum L = mju_sqrt(L2);
+
+  if (theta_out) {
+    mjtNum n1xn2[3];
+    mji_cross(n1xn2, n1, n2);
+    mjtNum s = mju_dot3(n1xn2, e0) / L;
+    mjtNum c = mju_dot3(n1, n2);
+    *theta_out = mju_atan2(s, c);
+  }
+
+  if (grad) {
+    // shared aspect-ratio floor (altitude/edge >= 1e-3) bounds 1/|n|^2 on collapsed flaps while
+    // scaling both flaps equally so exact torque cancellation (rigid-rotation invariance) holds
+    mjtNum floor = (mjtNum)1e-6 * L2 * L2;
+    mjtNum inv1, inv2;
+    if (n1_sq < floor && n1_sq <= n2_sq) {
+      inv1 = 1 / (L * floor);
+      inv2 = (n1_sq / n2_sq) / (L * floor);
+    } else if (n2_sq < floor) {
+      inv1 = (n2_sq / n1_sq) / (L * floor);
+      inv2 = 1 / (L * floor);
+    } else {
+      inv1 = 1 / (L * n1_sq);
+      inv2 = 1 / (L * n2_sq);
+    }
+    mjtNum u1[3], u2[3];
+    mji_scl3(u1, n1, inv1);
+    mji_scl3(u2, n2, inv2);
+
+    mjtNum c01 = -mju_dot3(e0, e3);
+    mjtNum c02 = -mju_dot3(e0, e4);
+    mjtNum c11 =  mju_dot3(e0, e1);
+    mjtNum c12 =  mju_dot3(e0, e2);
+
+    for (int j = 0; j < 3; j++) {
+      grad[0][j] = c01 * u1[j] + c02 * u2[j];
+      grad[1][j] = c11 * u1[j] + c12 * u2[j];
+      grad[2][j] = -L2 * u1[j];
+      grad[3][j] = -L2 * u2[j];
     }
   }
   return 1;

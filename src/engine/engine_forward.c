@@ -1198,11 +1198,11 @@ static void warmstart(const mjModel* m, mjData* d) {
 
 // mju_dispatch callback: solve one island
 static void solveIslandTask(const mjModel* m, mjData* d, void* arg, int thread_id, int island) {
+  int skip_smooth = arg ? *(const int*)arg : 0;
   if (m->opt.solver == mjSOL_NEWTON) {
-    int skip_smooth = arg ? *(const int*)arg : 0;
     mj_solNewton_island(m, d, island, m->opt.iterations, skip_smooth);
   } else if (m->opt.solver == mjSOL_CG) {
-    mj_solCG_island(m, d, island, m->opt.iterations);
+    mj_solCG_island(m, d, island, m->opt.iterations, skip_smooth);
   } else {
     mj_solPGS_island(m, d, island, m->opt.iterations);
   }
@@ -1267,12 +1267,12 @@ static void fwdConstraint(const mjModel* m, mjData* d, mjtSolver solver, int flg
     return;
   }
 
-  // when qacc_smooth was skipped (constrained discrete Newton), zero efc_b and start directly
+  // when qacc_smooth was skipped (constrained discrete Newton/CG), zero efc_b and start directly
   // from qacc_warmstart (sleeping DOFs stay at zero)
   if (skip_smooth) {
     mju_zero(d->efc_b, nefc);
     mju_copy(d->qacc, d->qacc_warmstart, nv);
-    if (d->nisland > 0 && d->nidof < nv) {
+    if (mjENABLED(mjENBL_SLEEP) && d->nisland > 0 && d->nidof < nv) {
       for (int i=d->nidof; i < nv; i++) {
         d->qacc[d->map_idof2dof[i]] = 0;
       }
@@ -1364,7 +1364,7 @@ static void fwdConstraint(const mjModel* m, mjData* d, mjtSolver solver, int flg
       break;
 
     case mjSOL_CG:                      // CG
-      mj_solCG(m, d, m->opt.iterations);
+      mj_solCG(m, d, m->opt.iterations, skip_smooth);
       break;
 
     case mjSOL_NEWTON:                  // Newton
@@ -2032,36 +2032,31 @@ static void advanceFinish(const mjModel* m, mjData* d, const mjtNum* qvel) {
             if (v[3] == -1) {
               continue;
             }
-            const mjtNum* be = b + 17 * e;
-            mjtNum b23 = be[11];
-            if (b23 <= mjMINVAL) {
+
+            mjtNum theta = 0;
+            if (!mj_dihedralAngleGrad(xpos + 3*v[0], xpos + 3*v[1],
+                                      xpos + 3*v[2], xpos + 3*v[3],
+                                      &theta, NULL)) {
               continue;
             }
 
-            mjtNum ed[3][3], frc2[3], frc3[3];
+            mjtNum ed[3][3], n1[3], n2[3];
             mji_sub3(ed[0], xpos + 3*v[1], xpos + 3*v[0]);
             mji_sub3(ed[1], xpos + 3*v[2], xpos + 3*v[0]);
             mji_sub3(ed[2], xpos + 3*v[3], xpos + 3*v[0]);
-            mji_cross(frc2, ed[2], ed[0]);
-            mji_cross(frc3, ed[0], ed[1]);
-
-            mjtNum two_a1 = mju_norm3(frc3);
-            mjtNum two_a2 = mju_norm3(frc2);
+            mji_cross(n1, ed[0], ed[1]);
+            mji_cross(n2, ed[2], ed[0]);
             mjtNum l0 = rest[e];
-            mjtNum denom = two_a1 * two_a2;
-            if (denom <= mjMINVAL || l0 <= mjMINVAL) {
+            if (l0 <= mjMINVAL) {
               continue;
             }
 
-            mjtNum omega = mju_dot3(ed[2], frc3);
-            mjtNum theta = mju_atan2(omega * l0, mju_dot3(frc2, frc3));
-            mjtNum theta_p = mju_atan2(-(be[16] + bend_plastic[e]) * l0, b23);
-            mjtNum theta_yield = 0.5 * (two_a1 + two_a2) / l0 * kappa_yield;
-            mjtNum theta_el = theta - theta_p;
-            if (theta_el > theta_yield || theta_el < -theta_yield) {
-              theta_p = (theta_el > theta_yield) ? theta - theta_yield : theta + theta_yield;
-              theta_p = mju_clip(theta_p, -1.3, 1.3);
-              bend_plastic[e] = -(b23 / l0) * mju_tan(theta_p) - be[16];
+            mjtNum theta_yield = 0.5 * (mju_norm3(n1) + mju_norm3(n2)) / l0 * kappa_yield;
+            mjtNum theta_el = mj_wrapAngle(theta - (b[e] + bend_plastic[e]));
+            if (theta_el > theta_yield) {
+              bend_plastic[e] = mj_wrapAngle(bend_plastic[e] + theta_el - theta_yield);
+            } else if (theta_el < -theta_yield) {
+              bend_plastic[e] = mj_wrapAngle(bend_plastic[e] + theta_el + theta_yield);
             }
           }
         }
