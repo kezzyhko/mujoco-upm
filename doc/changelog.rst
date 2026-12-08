@@ -17,6 +17,14 @@ Upcoming Version (not yet released)
      **Migration:** Remove any direct reads of ``mjModel.efm0_*`` or ``nefm0*``; use the standard ``mjData.efm_K_*``
      effective-metric fields instead.
 
+   - Under the :ref:`discrete<geIntegration>` integrator with the ``Newton`` solver, :ref:`mj_forward` and
+     :ref:`mj_step` no longer compute ``mjData.qacc_smooth`` or ``mjData.efc_b`` (setting both to zero) on constrained
+     steps when the conditions in :ref:`Warmstart<soWarmstart>` hold, speeding up constrained discrete Newton flex
+     scenes by 5%--23%. Previously, ``qacc_smooth`` and ``efc_b`` were always computed.
+
+     **Migration:** Call :ref:`mj_fwdAcceleration` after :ref:`mj_forward` if ``qacc_smooth`` is needed; ``efc_b`` can
+     then be computed as ``J * qacc_smooth - efc_aref`` (e.g., via :ref:`mj_mulJacVec`).
+
 Engine
 ^^^^^^
 - Added the :ref:`primalnoslip<option-flag-primalnoslip>` enable flag (:ref:`mjENBL_PRIMALNOSLIP<mjtEnableBit>`), which
@@ -77,6 +85,9 @@ Deformables
 - Fixed a crash when compiling an interpolated :ref:`flex<deformable-flex>` whose vertices are given in a single body.
 - Fixed a load error ("flexedge_J_rownnz too small") for a rigid :ref:`flex<deformable-flex>` with edge stiffness or
   damping on a moving body.
+- :ref:`mj_energyPos` (and the :ref:`e_potential<sensor-e_potential>` sensor) now includes bending and twist elastic
+  energy for 1D :ref:`flexes<deformable-flex>` (discrete elastic rods), in both CPU MuJoCo and MuJoCo Warp. Previously
+  only edge-stretch energy was summed.
 
 Rendering
 ^^^^^^^^^
@@ -97,6 +108,9 @@ Rendering
 - Fixed Filament box mirrors reflecting and clipping at the box's center rather than its front face. Previously, thick
   mirrors displaced their reflections, and a thin geom flush against a mirror's back could appear in the reflection
   once the camera was far enough away. Geoms entirely behind a mirror are now also hidden from its reflection.
+- Filament now renders each :ref:`height field<asset-hfield>` cell as the same two triangles used for collision.
+  Previously, it added a vertex in the middle of each cell, so the rendered surface did not match the collision
+  geometry.
 
 Studio
 ^^^^^^

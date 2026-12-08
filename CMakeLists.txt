@@ -197,13 +197,12 @@ endif()
 target_compile_options(
   mujoco
   PRIVATE ${AVX_COMPILE_OPTIONS}
+          ${MUJOCO_MATH_COMPILE_OPTIONS}
+          ${MUJOCO_OUTLINE_ATOMICS_OPTION}
           ${MUJOCO_MACOS_COMPILE_OPTIONS}
           ${EXTRA_COMPILE_OPTIONS}
           ${MUJOCO_CXX_FLAGS}
 )
-if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU" OR (CMAKE_CXX_COMPILER_ID MATCHES "Clang" AND NOT MSVC))
-  target_compile_options(mujoco PRIVATE -ffp-contract=off -fno-math-errno)
-endif()
 target_link_options(
   mujoco
   PRIVATE
@@ -235,6 +234,8 @@ if(NOT EMSCRIPTEN)
     target_link_options(
       mujoco PRIVATE "-Wl,--version-script,${CMAKE_CURRENT_SOURCE_DIR}/mujoco.lds"
     )
+    # Bind internal function calls directly to bypass the PLT.
+    target_link_options(mujoco PRIVATE -Wl,-Bsymbolic-functions)
     set_property(
       TARGET mujoco
       APPEND
