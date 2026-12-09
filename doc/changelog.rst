@@ -70,6 +70,12 @@ Engine
   ``mesh_hullvertadr``, ``mesh_hullblk``, ``mesh_hulledge_vert``, ``mesh_hulledge_id``) for meshes with at least
   10 vertices.
 
+Compiler
+^^^^^^^^
+- Added ``needhull`` to :ref:`mjsMesh` (mirroring ``needsdf``), allowing :ref:`mjSpec` callers to request convex hull
+  compilation (``mjModel.mesh_graph``) for meshes not referenced by a collision geom at compile time without changing
+  ``inertia``.
+
 Deformables
 ^^^^^^^^^^^
 - 2D flex bending now uses an area-weighted Crouzeix-Raviart (:math:`CR_1`) discretization instead of Cubic Shells (in
@@ -166,6 +172,8 @@ Models
 
 Bug fixes
 ^^^^^^^^^
+- Models that set the per-geom or per-flex :ref:`solmix<body-geom-solmix>` attribute, removed in 4.1.0, load again. The
+  attribute is accepted and ignored, and is not saved. It will be removed in a future release.
 - Fixed NaN accelerations and a spurious ill-conditioning warning under the discrete integrator with
   :ref:`tolerance<option-tolerance>` set to 0.
 - Fixed crashes in sensors: the :ref:`tactile<sensor-tactile>` sensor aborted on contact with an SDF geom without a
@@ -188,6 +196,8 @@ Bug fixes
   with different attributes (:at:`scale`, :at:`refpos`, :at:`refquat`, :at:`inertia`, :at:`smoothnormal`,
   :at:`maxhullvert`, or inline overrides) missed forever or leaked stale overrides, and SDF octrees computed on a cache
   hit were not persisted across reloads.
+- Fixed :ref:`mj_rayMesh` missing grazing or oblique rays when ``float``-narrowed mesh vertices protrude slightly
+  outside their double-precision BVH bounding boxes.
 
 Version 4.1.0 (December 1, 2026)
 --------------------------------
