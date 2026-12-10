@@ -682,7 +682,7 @@ def rne_postconstraint(m: Model, d: Data) -> Data:
   connect_id = m.eq_type == EqType.CONNECT
   nconnect = connect_id.sum()
 
-  if nconnect:
+  if d._impl.ne and nconnect:
     cfrc_connect_force = d._impl.efc_force[: 3 * nconnect].reshape(
         (nconnect, 3)
     )
@@ -731,7 +731,7 @@ def rne_postconstraint(m: Model, d: Data) -> Data:
   weld_id = m.eq_type == EqType.WELD
   nweld = weld_id.sum()
 
-  if nweld:
+  if d._impl.ne and nweld:
     cfrc_weld = d._impl.efc_force[
         3 * nconnect : 3 * nconnect + 6 * nweld
     ].reshape((nweld, 6))
@@ -817,7 +817,7 @@ def rne_postconstraint(m: Model, d: Data) -> Data:
     cfrc_ext_equality.append(jp.vstack([cfrc_com1_weld, cfrc_com2_weld]))
     cfrc_ext_equality_adr.append(jp.concatenate([k1_weld, k2_weld]))
 
-  if nconnect or nweld:
+  if cfrc_ext_equality:
     cfrc_ext = cfrc_ext.at[jp.concatenate(cfrc_ext_equality_adr)].add(
         jp.vstack(cfrc_ext_equality)
     )
@@ -900,7 +900,9 @@ def _tendon_chain(
   nchain = radius.shape[0]
   xpos = geom_xpos[0]
 
-  # map to the frame of the first cylinder, whose xy plane contains all circles
+  # map to an axis-only frame of the first cylinder, whose xy plane contains all
+  # circles (independent of spin about the cylinder axis)
+  xmat = support.axis_frame(xmat[:, 2])
   p0 = (x0 - xpos) @ xmat
   p1 = (x1 - xpos) @ xmat
   end = jp.concatenate([p0[:2], p1[:2]])
@@ -1027,7 +1029,9 @@ def _tendon_spool_chain(
   xpos = geom_xpos[0]
   r0 = radius[0]
 
-  # map to the frame of the drum, whose xy plane contains all circles
+  # map to an axis-only frame of the drum, whose xy plane contains all circles
+  # (independent of spin about the cylinder axis)
+  xmat = support.axis_frame(xmat[:, 2])
   p0 = (x0 - xpos) @ xmat
   p1 = (x1 - xpos) @ xmat
   center = ((geom_xpos[1:] - xpos) @ xmat)[:, :2]
@@ -1061,7 +1065,7 @@ def _tendon_spool_chain(
           jp.concatenate([anchor, p1[:2]]),
       ]),
       jp.stack([r0, 0.0]),
-      jp.stack([o0, 0.0]),
+      jp.stack([o0, jp.where(can_wind, o0, 0.0)]),
   )
   exit_ = start_c[0]
 

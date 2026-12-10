@@ -35,6 +35,14 @@ Upcoming Version (not yet released)
      **Migration:** Update any direct reads or writes of ``mjModel.flex_bending`` (for ``dim == 2``,
      ``flex_interp == 0``) to use ``flex_edgenum[f] + 6 * flex_elemnum[f]`` entries per flex, and interpret 2D bending
      entries in ``mjData.plastic`` as radians.
+   - ``dof="quadratic"`` and ``equality="strain"`` (:ref:`mjEQ_FLEXSTRAIN<mjtEq>`) are no longer supported with
+     :ref:`elastic2d<flex-elasticity-elastic2d>` on interpolated shell flexes, and ``mjMAXFLEXINTERPW`` was reduced
+     from 98 to 27 (interpolated shells now use shrink-wrapped closed triangle cages with 4-node linear barycentric
+     vertex tracking instead of Coons transfinite interpolation).
+
+     **Migration:** Replace ``dof="quadratic"`` with ``dof="trilinear"`` and finer
+     :ref:`cellcount<body-flexcomp-cellcount>` (for example, doubling ``cellcount`` along each axis), and replace
+     ``elastic2d="bend"`` + ``<edge equality="strain"/>`` with ``elastic2d="both"`` on interpolated shell flexes.
 
 General
 ^^^^^^^
@@ -44,6 +52,8 @@ General
 
 Engine
 ^^^^^^
+- Sped up 2D and 3D ``discrete`` flex simulations by 1.11x--1.20x on CPU by streamlining metric assembly, stretch
+  force/plasticity evaluation, and stiffness-shift computation.
 - Improved ``discrete`` ``CG`` convergence on mixed flex/rigid scenes by preconditioning constrained rigid-body trees
   alongside flex DOFs, cutting iterations by 24--50% and constraint solve time by 8--29% on CPU (1.25x faster step time
   on ``model/flex/bag.xml``), and up to 32% faster step time in MuJoCo Warp (1.48x on
@@ -78,16 +88,30 @@ Compiler
 
 Deformables
 ^^^^^^^^^^^
+- Added elasto-plastic bending and torsion for 1D :ref:`flexes<deformable-flex>` via
+  :ref:`yield<flex-elasticity-yield>` (in both MuJoCo and MuJoCo Warp). Open DER chains apply
+  frame-indifferent von Mises radial return mapping across principal curvatures and Saint-Venant torsion for both
+  circular and ``section="box"`` cross-sections, while non-DER 1D rods (closed loops, twistless or branched rods)
+  support curvature and dihedral torsion plasticity; all plastic state lives in ``mjData.plastic``.
 - 2D flex bending now uses an area-weighted Crouzeix-Raviart (:math:`CR_1`) discretization instead of Cubic Shells (in
   both MuJoCo and MuJoCo Warp). Previously, bending on structured grids was up to 2.8x stiffer along one diagonal,
   ignored Poisson coupling (producing wrong-sign anticlastic curvature), carried nonzero rest forces and indefinite
   stiffness on curved meshes and sharp creases, damped rigid rotations, and clipped bending plasticity near
   :math:`\pm 1.3` rad. Existing 2D flex models will change behavior.
+- Replaced box-lattice transfinite interpolation (TFI) for interpolated shells (``dof="trilinear"`` with
+  :ref:`elastic2d<flex-elasticity-elastic2d>` other than ``none``) with a shrink-wrapped coarse triangulated shell
+  cage in both MuJoCo and MuJoCo Warp (adding ``nflexcagevert``, ``flex_cagevertadr``, ``flex_cagediag``,
+  ``flex_vertnode``, and ``flex_vertweight`` on :ref:`mjModel`). Interpolated shells now share the same membrane
+  stretching, area-weighted :math:`CR_1` bending, implicit bending derivatives, and bending :at:`yield` plasticity as
+  ``dof="full"`` shells (1.1x--1.5x faster on matching elastic and IPC shells, eliminating 10x--1000x+ curved-shell
+  compliance errors). ``dof="quadratic"`` and ``equality="strain"`` are no longer supported for interpolated shells
+  (use ``dof="trilinear"`` with a finer ``cellcount`` and ``elastic2d="stretch"`` or ``"both"`` instead). Existing
+  interpolated shell models can change behavior.
 - Added 1:1 hardware-scale IPC connector examples: ``model/flex/osfp.xml`` (OSFP-800G transceiver with spring-steel side
   latches and pull-tab cam release), ``model/flex/usbc.xml`` (USB-IF Type-C), and ``model/flex/rj45.xml`` (RJ45 Ethernet
   with cantilevered bending latch and thumb release).
-- Interpolated :ref:`flexes<deformable-flex>` (``dof="trilinear"`` and ``dof="quadratic"``, both volume and shell
-  modes, ``dim="2"`` surface meshes and ``dim="3"`` tetrahedral meshes via their boundary shell) can now use the
+- Interpolated :ref:`flexes<deformable-flex>` (``dof="trilinear"`` volume and shell modes, ``dof="quadratic"`` volume
+  mode, ``dim="2"`` surface meshes and ``dim="3"`` tetrahedral meshes via their boundary shell) can now use the
   experimental :ref:`IPC<option-flag-ipc>` contact mode (``<flag ipc="enable"/>``), enabling intersection-free contact
   and lagged Coulomb friction for deformable and almost-rigid concave geometries without convex decomposition or SDFs.
   Lattice nodes may ride static bodies or slide-only articulated chains.
@@ -198,6 +222,14 @@ Bug fixes
   hit were not persisted across reloads.
 - Fixed :ref:`mj_rayMesh` missing grazing or oblique rays when ``float``-narrowed mesh vertices protrude slightly
   outside their double-precision BVH bounding boxes.
+- Fixed the wrap side of a spatial tendon flipping between steps when a :ref:`side site<spatial-geom-sidesite>` of a
+  :ref:`wrapping chain<CWrapChain>` or :ref:`spool<CSpool>` lies on the line through the centers of neighboring
+  cylinders. The compiler now warns about such side sites.
+- Fixed the ``implicit`` and ``implicitfast`` :ref:`integrators<geIntegrators>` for tendons and actuators that couple
+  different branches of the kinematic tree. Their velocity-dependent forces were made partly implicit, which acted as
+  spurious inertia and could destabilize the simulation; they are now integrated explicitly, as documented. A model that
+  runs such a force close to its explicit stability limit may need more armature, a smaller timestep or the ``discrete``
+  integrator. MJX, which treats these forces implicitly, is unchanged.
 
 Version 4.1.0 (December 1, 2026)
 --------------------------------

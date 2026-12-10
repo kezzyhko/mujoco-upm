@@ -1581,7 +1581,7 @@ static void advanceFinish(const mjModel* m, mjData* d, const mjtNum* qvel) {
   if (m->nplastic) {
     int sleep_filter = mjENABLED(mjENBL_SLEEP) && d->ntree_awake < m->ntree;
     for (int f = 0; f < m->nflex; f++) {
-      if (m->flex_dim[f] != 1 || m->flex_plasticadr[f] < 0) {
+      if (m->flex_dim[f] != 1 || m->flex_plasticadr[f] < 0 || !mj_rodHasTwist(m, f)) {
         continue;
       }
       if (sleep_filter && mj_sleepState(m, d, mjOBJ_FLEX, f) != mjS_AWAKE) {
@@ -1684,20 +1684,17 @@ static void advanceFinish(const mjModel* m, mjData* d, const mjtNum* qvel) {
       int mode = m->flex_plasticmode[f];  // 1: bending, 2: stretching
       mjtNum* plastic = d->plastic + m->flex_plasticadr[f];
 
-      // interpolated flex: cell-center / face-center corotational strain return mapping
-      if (m->flex_interp[f] != 0) {
+      // volumetric interpolated flex: cell-center corotational strain return mapping
+      if (m->flex_interp[f] > 0) {
         if (m->flex_edgeequality[f] == 3 || !mj_flexHasStiffness(m, f)) {
           continue;
         }
         int order = m->flex_interp[f];
-        int shell_mode = order < 0;
-        order = order < 0 ? -order : order;
         int cx = m->flex_cellnum[3*f + 0];
         int cy = m->flex_cellnum[3*f + 1];
         int cz = m->flex_cellnum[3*f + 2];
-        int npe = shell_mode ? (order + 1) * (order + 1)
-                             : (order + 1) * (order + 1) * (order + 1);
-        int nelem_fe = shell_mode ? 2 * (cy*cz + cx*cz + cx*cy) : cx * cy * cz;
+        int npe = (order + 1) * (order + 1) * (order + 1);
+        int nelem_fe = cx * cy * cz;
         int nodenum = m->flex_nodenum[f];
         int nstart = m->flex_nodeadr[f];
         const int* bodyid = m->flex_nodebodyid + nstart;
@@ -1750,115 +1747,63 @@ static void advanceFinish(const mjModel* m, mjData* d, const mjtNum* qvel) {
 
         for (int fe = 0; fe < nelem_fe; fe++) {
           const mjtNum* k_elem = k + fe * 3*npe * 3*npe;
-          if (!shell_mode && k_elem[0] == 0) {
+          if (k_elem[0] == 0) {
             continue;
           }
 
           mjtNum quat[4];
-          if (shell_mode) {
-            mju_flexGatherFaceState(order, cx, cy, cz, fe, xpos_g, NULL, xpos0,
-                                    xpos_e, NULL, xpos0_e, NULL, quat);
-          } else {
-            int ci = fe / (cy * cz);
-            int cj = (fe / cz) % cy;
-            int ck = fe % cz;
-            mju_flexGatherCellState(order, cy, cz, ci, cj, ck, xpos_g, NULL,
-                                    xpos0, xpos_e, NULL, xpos0_e, NULL, quat);
-          }
+          int ci = fe / (cy * cz);
+          int cj = (fe / cz) % cy;
+          int ck = fe % cz;
+          mju_flexGatherCellState(order, cy, cz, ci, cj, ck, xpos_g, NULL,
+                                  xpos0, xpos_e, NULL, xpos0_e, NULL, quat);
 
           for (int n = 0; n < npe; n++) {
             mju_rotVecQuat(xpos_e + 3*n, xpos_e + 3*n, quat);
             mji_sub3(displ_e + 3*n, xpos_e + 3*n, xpos0_e + 3*n);
           }
 
-          if (shell_mode) {
-            int normal_axis = (fe < 2*cy*cz) ? 0 : (fe < 2*(cy*cz + cx*cz)) ? 1 : 2;
-            int axis0 = (normal_axis + 1) % 3;
-            int axis1 = (normal_axis + 2) % 3;
-            mjtNum d0 = xpos0_e[3*(npe - 1) + axis0] - xpos0_e[axis0];
-            mjtNum d1 = xpos0_e[3*(npe - 1) + axis1] - xpos0_e[axis1];
-            if (d0 <= mjMINVAL || d1 <= mjMINVAL) {
-              continue;
+          mjtNum dx = xpos0_e[3*(npe - 1) + 0] - xpos0_e[0];
+          mjtNum dy = xpos0_e[3*(npe - 1) + 1] - xpos0_e[1];
+          mjtNum dz = xpos0_e[3*(npe - 1) + 2] - xpos0_e[2];
+          if (dx <= mjMINVAL || dy <= mjMINVAL || dz <= mjMINVAL) {
+            continue;
+          }
+          mjtNum p_center[3] = {0.5, 0.5, 0.5};
+          mjtNum grad_d[9];
+          mju_defGradient(grad_d, p_center, displ_e, order);
+          mjtNum* sp = plastic + 6 * fe;
+          mjtNum e_el[6] = {
+            grad_d[0] / dx - sp[0],
+            grad_d[4] / dy - sp[1],
+            grad_d[8] / dz - sp[2],
+            (grad_d[1] / dy + grad_d[3] / dx) - sp[3],
+            (grad_d[2] / dz + grad_d[6] / dx) - sp[4],
+            (grad_d[5] / dz + grad_d[7] / dy) - sp[5]
+          };
+          mjtNum mean = (e_el[0] + e_el[1] + e_el[2]) / 3;
+          mjtNum dev[6] = {
+            e_el[0] - mean,
+            e_el[1] - mean,
+            e_el[2] - mean,
+            e_el[3],
+            e_el[4],
+            e_el[5]
+          };
+          mjtNum dev_norm_sq = dev[0]*dev[0] + dev[1]*dev[1] + dev[2]*dev[2] +
+                               0.5 * (dev[3]*dev[3] + dev[4]*dev[4] + dev[5]*dev[5]);
+          mjtNum eps_eq = mju_sqrt((2 * dev_norm_sq) / 3);
+          if (eps_eq > yield) {
+            mjtNum scale = 1 - yield / eps_eq;
+            for (int c = 0; c < 6; c++) {
+              sp[c] += scale * dev[c];
             }
-            mjtNum t1[3] = {0, 0, 0}, t2[3] = {0, 0, 0};
-            int idx = 0;
-            for (int l0 = 0; l0 <= order; l0++) {
-              for (int l1 = 0; l1 <= order; l1++) {
-                mjtNum grad0 = mju_flexDphi(0.5, l0, order) * mju_flexPhi(0.5, l1, order);
-                mjtNum grad1 = mju_flexPhi(0.5, l0, order) * mju_flexDphi(0.5, l1, order);
-                for (int c = 0; c < 3; c++) {
-                  t1[c] += displ_e[3*idx + c] * grad0;
-                  t2[c] += displ_e[3*idx + c] * grad1;
-                }
-                idx++;
-              }
-            }
-            mjtNum* sp = plastic + 3 * fe;
-            mjtNum e0 = t1[axis0] / d0 - sp[0];
-            mjtNum e1 = t2[axis1] / d1 - sp[1];
-            mjtNum g01 = (t2[axis0] / d1 + t1[axis1] / d0) - sp[2];
-            mjtNum alpha = 0.5 * (e0 + e1);
-            mjtNum alpha_pos = mju_max(0, alpha);
-            mjtNum dev0 = 0.5 * (e0 - e1);
-            mjtNum dev1 = -dev0;
-            mjtNum dev_norm_sq = 2 * dev0 * dev0 + 0.5 * g01 * g01;
-            mjtNum eps_eq = mju_sqrt((2 * dev_norm_sq) / 3 + alpha_pos * alpha_pos);
-            if (eps_eq > yield) {
-              mjtNum scale = 1 - yield / eps_eq;
-              sp[0] += scale * (dev0 + alpha_pos);
-              sp[1] += scale * (dev1 + alpha_pos);
-              sp[2] += scale * g01;
-              mjtNum fnorm_sq = sp[0]*sp[0] + sp[1]*sp[1] + 0.5 * sp[2]*sp[2];
-              if (fnorm_sq > 0.1225) {
-                mjtNum clamp_scale = 0.35 / mju_sqrt(fnorm_sq);
-                sp[0] *= clamp_scale;
-                sp[1] *= clamp_scale;
-                sp[2] *= clamp_scale;
-              }
-            }
-          } else {
-            mjtNum dx = xpos0_e[3*(npe - 1) + 0] - xpos0_e[0];
-            mjtNum dy = xpos0_e[3*(npe - 1) + 1] - xpos0_e[1];
-            mjtNum dz = xpos0_e[3*(npe - 1) + 2] - xpos0_e[2];
-            if (dx <= mjMINVAL || dy <= mjMINVAL || dz <= mjMINVAL) {
-              continue;
-            }
-            mjtNum p_center[3] = {0.5, 0.5, 0.5};
-            mjtNum grad_d[9];
-            mju_defGradient(grad_d, p_center, displ_e, order);
-            mjtNum* sp = plastic + 6 * fe;
-            mjtNum e_el[6] = {
-              grad_d[0] / dx - sp[0],
-              grad_d[4] / dy - sp[1],
-              grad_d[8] / dz - sp[2],
-              (grad_d[1] / dy + grad_d[3] / dx) - sp[3],
-              (grad_d[2] / dz + grad_d[6] / dx) - sp[4],
-              (grad_d[5] / dz + grad_d[7] / dy) - sp[5]
-            };
-            mjtNum mean = (e_el[0] + e_el[1] + e_el[2]) / 3;
-            mjtNum dev[6] = {
-              e_el[0] - mean,
-              e_el[1] - mean,
-              e_el[2] - mean,
-              e_el[3],
-              e_el[4],
-              e_el[5]
-            };
-            mjtNum dev_norm_sq = dev[0]*dev[0] + dev[1]*dev[1] + dev[2]*dev[2] +
-                                 0.5 * (dev[3]*dev[3] + dev[4]*dev[4] + dev[5]*dev[5]);
-            mjtNum eps_eq = mju_sqrt((2 * dev_norm_sq) / 3);
-            if (eps_eq > yield) {
-              mjtNum scale = 1 - yield / eps_eq;
+            mjtNum fnorm_sq = sp[0]*sp[0] + sp[1]*sp[1] + sp[2]*sp[2] +
+                              0.5 * (sp[3]*sp[3] + sp[4]*sp[4] + sp[5]*sp[5]);
+            if (fnorm_sq > 0.1225) {
+              mjtNum clamp_scale = 0.35 / mju_sqrt(fnorm_sq);
               for (int c = 0; c < 6; c++) {
-                sp[c] += scale * dev[c];
-              }
-              mjtNum fnorm_sq = sp[0]*sp[0] + sp[1]*sp[1] + sp[2]*sp[2] +
-                                0.5 * (sp[3]*sp[3] + sp[4]*sp[4] + sp[5]*sp[5]);
-              if (fnorm_sq > 0.1225) {
-                mjtNum clamp_scale = 0.35 / mju_sqrt(fnorm_sq);
-                for (int c = 0; c < 6; c++) {
-                  sp[c] *= clamp_scale;
-                }
+                sp[c] *= clamp_scale;
               }
             }
           }
@@ -1867,37 +1812,64 @@ static void advanceFinish(const mjModel* m, mjData* d, const mjtNum* qvel) {
         continue;
       }
 
-      if (m->flex_dim[f] < 2) {
+      int is_cage = m->flex_interp[f] < 0;
+      if (!is_cage && m->flex_dim[f] == 1) {
+        if (mode & 1) {
+          mj_rodPlasticReturn(m, d, f, qvel);
+        }
         continue;
       }
 
-      int dim = m->flex_dim[f];
+      if (!is_cage && m->flex_dim[f] < 2) {
+        continue;
+      }
+
+      int dim = is_cage ? 2 : m->flex_dim[f];
       int nedge = (dim == 2) ? 3 : 6;
-      int vertnum = m->flex_vertnum[f];
-      int edgenum = m->flex_edgenum[f];
-      int elemnum = m->flex_elemnum[f];
+      int vertnum = is_cage ? m->flex_nodenum[f] : m->flex_vertnum[f];
+      int edgenum = is_cage ? mj_flexCageEdgeNum(m, f) : m->flex_edgenum[f];
+      int elemnum = is_cage ? mj_flexCageElemNum(m, f) : m->flex_elemnum[f];
 
       mj_markStack(d);
+      int *cage_ee = NULL, *cage_edge = NULL, *cage_flap = NULL;
+      mjtNum* cage_rest = NULL;
+      if (is_cage) {
+        mj_flexCageTopoStack(m, d, f, NULL,
+                             (mode & 2) ? &cage_ee : NULL,
+                             &cage_edge,
+                             (mode & 1) ? &cage_flap : NULL);
+        cage_rest = mjSTACKALLOC(d, edgenum, mjtNum);
+        mj_flexCageEdgeLen0(m, f, cage_edge, edgenum, cage_rest);
+      }
       mjtNum* xpos = mjSTACKALLOC(d, 3 * vertnum, mjtNum);
-      mj_flexGather(m, d, f, xpos, qvel);
-      mju_addScl(xpos, d->flexvert_xpos + 3 * m->flex_vertadr[f], xpos,
-                 m->opt.timestep, 3 * vertnum);
+      if (is_cage) {
+        mjtNum* npos0 = mjSTACKALLOC(d, 3 * vertnum, mjtNum);
+        mju_flexGatherState(m, d, f, npos0, NULL);
+        mj_flexNodeGather(m, d, f, xpos, qvel);
+        mju_addScl(xpos, npos0, xpos, m->opt.timestep, 3 * vertnum);
+      } else {
+        mj_flexGather(m, d, f, xpos, qvel);
+        mju_addScl(xpos, d->flexvert_xpos + 3 * m->flex_vertadr[f], xpos,
+                   m->opt.timestep, 3 * vertnum);
+      }
 
       // element stretch return mapping (von Mises / J2 deviatoric strain)
       int stiffnessadr = m->flex_stiffnessadr[f];
       int stretch_pnum = (mode & 2) ? nedge * elemnum : 0;
       if (stretch_pnum > 0) {
         const mjtNum* k = m->flex_stiffness + stiffnessadr;
-        const int* eelem = m->flex_elemedge + m->flex_elemedgeadr[f];
-        const int* edges = m->flex_edge + 2 * m->flex_edgeadr[f];
-        const mjtNum* rest = m->flexedge_length0 + m->flex_edgeadr[f];
+        const int* eelem = is_cage ? cage_ee : (m->flex_elemedge + m->flex_elemedgeadr[f]);
+        const int* edges = is_cage ? cage_edge : (m->flex_edge + 2 * m->flex_edgeadr[f]);
+        const mjtNum* rest = is_cage ? cage_rest : (m->flexedge_length0 + m->flex_edgeadr[f]);
         int stride = (dim == 2) ? 21 : 24;
 
         mjtNum* deformed_sq = mjSTACKALLOC(d, edgenum, mjtNum);
+        mjtNum* rest_sq = mjSTACKALLOC(d, edgenum, mjtNum);
         for (int e = 0; e < edgenum; e++) {
           mjtNum diff[3];
           mju_sub3(diff, xpos + 3 * edges[2*e + 1], xpos + 3 * edges[2*e]);
           deformed_sq[e] = mju_dot3(diff, diff);
+          rest_sq[e] = rest[e] * rest[e];
         }
 
         for (int t = 0; t < elemnum; t++) {
@@ -1905,16 +1877,45 @@ static void advanceFinish(const mjModel* m, mjData* d, const mjtNum* qvel) {
           const int* te = eelem + nedge * t;
           mjtNum* splastic = plastic + nedge * t;
 
-          mjtNum g[6], s_el[6];
-          for (int e = 0; e < nedge; e++) {
-            int idx = te[e];
-            g[e] = rest[idx] * rest[idx];
-            s_el[e] = deformed_sq[idx] - g[e] - splastic[e];
-          }
+          mjtNum g[6], s_el[6], f_vec[6], h_vec[6], trPK = 0;
+          if (dim == 3) {
+            for (int e = 0; e < 6; e++) {
+              int idx = te[e];
+              g[e] = rest_sq[idx];
+              s_el[e] = deformed_sq[idx] - g[e] - splastic[e];
+            }
+            mj_stretchTension6(f_vec, packed, s_el);
+            mj_stretchTension6(h_vec, packed, g);
 
-          mjtNum metric[36], f_vec[6], h_vec[6];
-          mj_stretchElasticity(metric, f_vec, packed, s_el, nedge);
-          mj_stretchTension(h_vec, metric, g, nedge);
+            // compute tr(P * K_t) directly from packed[0..20] without unpacking metric[36]
+            trPK = g[0]*g[0]*packed[0]  + g[1]*g[1]*packed[6]  + g[2]*g[2]*packed[11] +
+                   g[3]*g[3]*packed[15] + g[4]*g[4]*packed[18] + g[5]*g[5]*packed[20];
+            mjtNum d01 = g[0]+g[1]-g[2], d02 = g[0]+g[2]-g[1], d12 = g[1]+g[2]-g[0];
+            mjtNum d04 = g[0]+g[4]-g[5], d05 = g[0]+g[5]-g[4], d45 = g[4]+g[5]-g[0];
+            mjtNum d13 = g[1]+g[3]-g[5], d15 = g[1]+g[5]-g[3], d35 = g[3]+g[5]-g[1];
+            mjtNum d23 = g[2]+g[3]-g[4], d24 = g[2]+g[4]-g[3], d34 = g[3]+g[4]-g[2];
+            mjtNum s0 = g[0]+g[3], s1 = g[1]+g[4], s2 = g[2]+g[5];
+            mjtNum d03 = s1-s2, d14 = s2-s0, d25 = s0-s1;
+            trPK += 0.5 * (d01*d01*packed[1]  + d02*d02*packed[2]  + d12*d12*packed[7]  +
+                           d04*d04*packed[4]  + d05*d05*packed[5]  + d45*d45*packed[19] +
+                           d13*d13*packed[8]  + d15*d15*packed[10] + d35*d35*packed[17] +
+                           d23*d23*packed[12] + d24*d24*packed[13] + d34*d34*packed[16] +
+                           d03*d03*packed[3]  + d14*d14*packed[9]  + d25*d25*packed[14]);
+          } else {
+            for (int e = 0; e < 3; e++) {
+              int idx = te[e];
+              g[e] = rest_sq[idx];
+              s_el[e] = deformed_sq[idx] - g[e] - splastic[e];
+            }
+            mj_stretchTension3(f_vec, packed, s_el);
+            mj_stretchTension3(h_vec, packed, g);
+
+            mjtNum d01 = g[0] + g[1] - g[2];
+            mjtNum d02 = g[0] + g[2] - g[1];
+            mjtNum d12 = g[1] + g[2] - g[0];
+            trPK = g[0]*g[0]*packed[0] + g[1]*g[1]*packed[3] + g[2]*g[2]*packed[5] +
+                   0.5 * (d01*d01*packed[1] + d02*d02*packed[2] + d12*d12*packed[4]);
+          }
 
           mjtNum g_h = mju_dot(g, h_vec, nedge);
           if (mju_abs(g_h) <= mjMINVAL) {
@@ -1926,40 +1927,6 @@ static void advanceFinish(const mjModel* m, mjData* d, const mjtNum* qvel) {
           for (int e = 0; e < nedge; e++) {
             s_dev[e] = s_el[e] - alpha * g[e];
             f_dev[e] = f_vec[e] - alpha * h_vec[e];
-          }
-
-          // compute tr(P * K_t) where P_ab = (e0_a . e0_b)^2
-          mjtNum trPK = 0;
-          for (int a = 0; a < nedge; a++) {
-            trPK += g[a] * g[a] * metric[nedge * a + a];
-          }
-          if (dim == 2) {
-            mjtNum d01 = g[0] + g[1] - g[2];
-            mjtNum d02 = g[0] + g[2] - g[1];
-            mjtNum d12 = g[1] + g[2] - g[0];
-            trPK += 0.5 * (d01 * d01 * metric[3*0 + 1] +
-                           d02 * d02 * metric[3*0 + 2] +
-                           d12 * d12 * metric[3*1 + 2]);
-          } else {
-            static const int faces[4][3] = {
-              {0, 1, 2}, {0, 4, 5}, {1, 3, 5}, {2, 3, 4}
-            };
-            for (int fi = 0; fi < 4; fi++) {
-              int a = faces[fi][0], b = faces[fi][1], c = faces[fi][2];
-              mjtNum dab = g[a] + g[b] - g[c];
-              mjtNum dac = g[a] + g[c] - g[b];
-              mjtNum dbc = g[b] + g[c] - g[a];
-              trPK += 0.5 * (dab * dab * metric[6*a + b] +
-                             dac * dac * metric[6*a + c] +
-                             dbc * dbc * metric[6*b + c]);
-            }
-            mjtNum s0 = g[0] + g[3];
-            mjtNum s1 = g[1] + g[4];
-            mjtNum s2 = g[2] + g[5];
-            mjtNum d03 = s1 - s2, d14 = s2 - s0, d25 = s0 - s1;
-            trPK += 0.5 * (d03 * d03 * metric[6*0 + 3] +
-                           d14 * d14 * metric[6*1 + 4] +
-                           d25 * d25 * metric[6*2 + 5]);
           }
 
           mjtNum mu_t = (trPK - g_h / dim) / (nedge - 1);
@@ -2031,18 +1998,20 @@ static void advanceFinish(const mjModel* m, mjData* d, const mjtNum* qvel) {
 
       // 2D shell bending return mapping in dihedral angle space
       int bendingadr = m->flex_bendingadr[f];
-      if ((mode & 1) && dim == 2 && bendingadr >= 0 && stiffnessadr >= 0) {
+      if ((mode & 1) && (is_cage || dim == 2) && bendingadr >= 0 && stiffnessadr >= 0) {
         // 2D shell thickness is stored in stiffness[6] (stiffness[0:6] holds the 2D stretch metric)
         mjtNum thickness = m->flex_stiffness[stiffnessadr + 6];
         if (thickness > mjMINVAL) {
           mjtNum* bend_plastic = plastic + stretch_pnum;
           const mjtNum* b = m->flex_bending + bendingadr;
-          const mjtNum* rest = m->flexedge_length0 + m->flex_edgeadr[f];
+          const int* bedgebase = is_cage ? cage_edge : (m->flex_edge + 2 * m->flex_edgeadr[f]);
+          const int* bflapbase = is_cage ? cage_flap : (m->flex_edgeflap + 2 * m->flex_edgeadr[f]);
+          const mjtNum* rest = is_cage ? cage_rest : (m->flexedge_length0 + m->flex_edgeadr[f]);
           mjtNum kappa_yield = 2 * yield_bend / thickness;
 
           for (int e = 0; e < edgenum; e++) {
-            const int* edge = m->flex_edge + 2 * (e + m->flex_edgeadr[f]);
-            const int* flap = m->flex_edgeflap + 2 * (e + m->flex_edgeadr[f]);
+            const int* edge = bedgebase + 2 * e;
+            const int* flap = bflapbase + 2 * e;
             int v[4] = {edge[0], edge[1], flap[0], flap[1]};
             if (v[3] == -1) {
               continue;

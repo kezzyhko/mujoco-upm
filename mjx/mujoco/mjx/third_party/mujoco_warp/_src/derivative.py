@@ -338,6 +338,54 @@ def _scatter_flex_block_gen(
     di = dof_parentid[di]
 
 
+@wp.func
+def _is_single_chain(
+  # Model:
+  dof_parentid: wp.array[int],
+  # In:
+  colind: wp.array[int],
+  rowadr: int,
+  rownnz: int,
+) -> bool:
+  """Returns True if sorted DOF indices colind[rowadr:rowadr+rownnz] lie on one ancestor chain."""
+  if rownnz <= 1:
+    return True
+  dof = colind[rowadr + rownnz - 1]
+  for i in range(rownnz - 2, -1, -1):
+    ck = colind[rowadr + i]
+    while dof > ck:
+      dof = dof_parentid[dof]
+    if dof < ck:
+      return False
+  return True
+
+
+@wp.func
+def _is_single_chain_nz(
+  # Model:
+  dof_parentid: wp.array[int],
+  # In:
+  colind: wp.array[int],
+  vals: wp.array[float],
+  rowadr: int,
+  rownnz: int,
+) -> bool:
+  """Returns True if sorted DOF indices with nonzero vals lie on one ancestor chain."""
+  dof = int(-1)
+  for i in range(rownnz - 1, -1, -1):
+    if vals[rowadr + i] == 0.0:
+      continue
+    ck = colind[rowadr + i]
+    if dof < 0:
+      dof = ck
+    else:
+      while dof > ck:
+        dof = dof_parentid[dof]
+      if dof < ck:
+        return False
+  return True
+
+
 @wp.kernel
 def _qderiv_actuator_passive_vel(
   # Model:
@@ -587,6 +635,8 @@ def _qderiv_actuator_passive_actuation_sparse(nM: int, deterministic: bool = Fal
   @wp.kernel(module="unique", module_options=module_options)
   def kernel(
     # Model:
+    dof_parentid: wp.array[int],
+    actuator_trntype: wp.array[int],
     M_elemid: wp.array2d[int],
     # Data in:
     moment_rownnz_in: wp.array2d[int],
@@ -606,6 +656,14 @@ def _qderiv_actuator_passive_actuation_sparse(nM: int, deterministic: bool = Fal
 
     rownnz = moment_rownnz_in[worldid, actid]
     rowadr = moment_rowadr_in[worldid, actid]
+
+    trntype = actuator_trntype[actid]
+    if trntype == TrnType.BODY:
+      if not _is_single_chain_nz(dof_parentid, moment_colind_in[worldid], actuator_moment_in[worldid], rowadr, rownnz):
+        return
+    elif trntype != TrnType.JOINT and trntype != TrnType.JOINTINPARENT:
+      if not _is_single_chain(dof_parentid, moment_colind_in[worldid], rowadr, rownnz):
+        return
 
     for i in range(rownnz):
       rowadri = rowadr + i
@@ -703,6 +761,7 @@ def _qderiv_tendon_damping(nM: int, enable_sleep: bool = False, deterministic: b
     # Model:
     opt_timestep: wp.array[float],
     opt_disableflags: int,
+    dof_parentid: wp.array[int],
     dof_treeid: wp.array[int],
     tendon_type: wp.array[int],
     tendon_actuatorid: wp.array[int],
@@ -731,6 +790,11 @@ def _qderiv_tendon_damping(nM: int, enable_sleep: bool = False, deterministic: b
     qDeriv_out: wp.array2d[float],
   ):
     worldid, tenid = wp.tid()
+
+    rownnz = ten_J_rownnz[tenid]
+    rowadr = ten_J_rowadr[tenid]
+    if not _is_single_chain(dof_parentid, ten_J_colind, rowadr, rownnz):
+      return
 
     damping, dpoly = util_misc.tendon_damping_total(
       tendon_actuatorid,
@@ -791,8 +855,6 @@ def _qderiv_tendon_damping(nM: int, enable_sleep: bool = False, deterministic: b
       return
 
     # scatter h * b * J' * J into lower-triangular M-structure qDeriv
-    rownnz = ten_J_rownnz[tenid]
-    rowadr = ten_J_rowadr[tenid]
     for i in range(rownnz):
       sparseid_i = rowadr + i
       Ji = ten_J_in[worldid, sparseid_i]
@@ -1835,6 +1897,8 @@ def deriv_smooth_vel(m: Model, d: Data, out: wp.array2d[float]):
         _qderiv_actuator_passive_actuation_sparse(m.nM if det_atomics else 0, det_atomics),
         dim=(d.nworld, m.nactuator),
         inputs=[
+          m.dof_parentid,
+          m.actuator_trntype,
           m.M_elemid,
           d.moment_rownnz,
           d.moment_rowadr,
@@ -1884,6 +1948,7 @@ def deriv_smooth_vel(m: Model, d: Data, out: wp.array2d[float]):
       inputs=[
         m.opt.timestep,
         m.opt.disableflags,
+        m.dof_parentid,
         m.dof_treeid,
         m.tendon_type,
         m.tendon_actuatorid,
@@ -3550,6 +3615,338 @@ def _eff_flex_bend_stiff(general_csr: bool, max_records: int, deterministic: boo
 
 
 @cache_kernel
+def _eff_flex_cage_stretch_stiff(general_csr: bool, max_records: int, deterministic: bool = False):
+  module_options = {"enable_backward": False}
+  if deterministic:
+    module_options["deterministic"] = wp.DeterministicMode.RUN_TO_RUN
+    module_options["deterministic_max_records"] = max_records
+
+  @wp.kernel(module="unique", module_options=module_options)
+  def kernel(
+    # Model:
+    opt_timestep: wp.array[float],
+    opt_disableflags: int,
+    body_rootid: wp.array[int],
+    body_weldid: wp.array[int],
+    body_dofnum: wp.array[int],
+    body_dofadr: wp.array[int],
+    dof_parentid: wp.array[int],
+    flex_interp: wp.array[int],
+    flex_nodeadr: wp.array[int],
+    flex_stiffnessadr: wp.array[int],
+    flex_plasticadr: wp.array[int],
+    flex_plasticmode: wp.array[int],
+    flex_nodebodyid: wp.array[int],
+    flex_stiffness: wp.array[float],
+    flex_damping: wp.array[float],
+    flex_edgeequality: wp.array[int],
+    flex_rigid: wp.array[bool],
+    efm_K_rownnz: wp.array[int],
+    efm_K_rowadr: wp.array[int],
+    efm_K_colind: wp.array[int],
+    flex_simple: wp.array[bool],
+    flex_cageelemadr: wp.array[int],
+    flex_cageedgeadr: wp.array[int],
+    flex_cageelem: wp.array[wp.vec3i],
+    flex_cageelemedge: wp.array[wp.vec3i],
+    flex_cageedgelen0: wp.array[float],
+    flex_cageelemflexid: wp.array[int],
+    # Data in:
+    plastic_in: wp.array2d[float],
+    xquat_in: wp.array2d[wp.quat],
+    subtree_com_in: wp.array2d[wp.vec3],
+    cdof_in: wp.array2d[wp.spatial_vector],
+    flexnode_xpos_in: wp.array2d[wp.vec3],
+    # Data out:
+    efm_K_val_out: wp.array2d[float],
+  ):
+    worldid, cageelemid = wp.tid()
+
+    f = flex_cageelemflexid[cageelemid]
+    if f < 0 or flex_interp[f] >= 0 or flex_rigid[f] or flex_edgeequality[f] == 3:
+      return
+    if not wp.static(general_csr) and not flex_simple[f]:
+      return
+
+    stiffness_adr_base = flex_stiffnessadr[f]
+    if stiffness_adr_base < 0:
+      return
+    local_t = cageelemid - flex_cageelemadr[f]
+    stiffness_adr = stiffness_adr_base + 21 * local_t
+    if flex_stiffness[stiffness_adr] == 0.0:
+      return
+
+    timestep = opt_timestep[worldid % opt_timestep.shape[0]]
+    s1 = 0.0 if (opt_disableflags & DisableBit.SPRING) else timestep * timestep
+    s2 = 0.0 if (opt_disableflags & DisableBit.DAMPER) else timestep
+    scale = s1 + s2 * wp.max(0.0, flex_damping[f])
+    if scale == 0.0:
+      return
+
+    elem = flex_cageelem[cageelemid]
+    te = flex_cageelemedge[cageelemid]
+    nbase = flex_nodeadr[f]
+    padr = flex_plasticadr[f] + 3 * local_t if (flex_plasticadr[f] >= 0 and (flex_plasticmode[f] & 2) != 0) else -1
+
+    vert_xpos = mat43()
+    for v in range(3):
+      vert_xpos[v] = flexnode_xpos_in[worldid, nbase + elem[v]]
+
+    edgevec, metric, tension = passive.cage_stretch_stiffness(
+      flex_stiffness,
+      flex_cageedgelen0,
+      plastic_in,
+      vert_xpos,
+      te,
+      worldid,
+      stiffness_adr,
+      flex_cageedgeadr[f],
+      padr,
+    )
+
+    if wp.static(general_csr):
+      bodies = wp.vec3i(0, 0, 0)
+      for p in range(3):
+        raw_bp = flex_nodebodyid[nbase + elem[p]]
+        if raw_bp >= 0:
+          bp = body_weldid[raw_bp]
+          if body_dofnum[bp] > 0:
+            bodies[p] = bp
+      for i in range(3):
+        bi = bodies[i]
+        if bi > 0:
+          pt_i = vert_xpos[i]
+          for j in range(3):
+            bj = bodies[j]
+            if bj > 0:
+              world_blk = passive.stretch_stiffness_block(metric, tension, edgevec, 2, i, j, scale)
+              _scatter_flex_block_gen(
+                body_rootid,
+                body_dofnum,
+                body_dofadr,
+                dof_parentid,
+                efm_K_rownnz,
+                efm_K_rowadr,
+                efm_K_colind,
+                subtree_com_in,
+                cdof_in,
+                worldid,
+                bi,
+                bj,
+                pt_i,
+                vert_xpos[j],
+                world_blk,
+                efm_K_val_out,
+              )
+    else:
+      dofs = wp.vec3i(-1, -1, -1)
+      bodies = wp.vec3i(-1, -1, -1)
+      for p in range(3):
+        raw_bp = flex_nodebodyid[nbase + elem[p]]
+        if raw_bp >= 0:
+          bp = body_weldid[raw_bp]
+          bodies[p] = bp
+          if body_dofnum[bp] == 3:
+            dofs[p] = body_dofadr[bp]
+
+      for i in range(3):
+        dof_i = dofs[i]
+        if dof_i >= 0 and efm_K_rownnz[dof_i] > 0:
+          bi = bodies[i]
+          R_bi_T = wp.transpose(math.quat_to_mat(xquat_in[worldid, bi]))
+          for j in range(3):
+            dof_j = dofs[j]
+            if dof_j >= 0:
+              block = passive.stretch_stiffness_block(metric, tension, edgevec, 2, i, j, scale)
+              blkd = R_bi_T * block * math.quat_to_mat(xquat_in[worldid, bodies[j]])
+              for r in range(3):
+                row = dof_i + r
+                idx = _find_csr_col(efm_K_rowadr[row], efm_K_rownnz[row], dof_j, efm_K_colind)
+                if idx >= 0:
+                  for c in range(3):
+                    wp.atomic_add(efm_K_val_out, worldid, idx + c, blkd[r, c])
+
+  return kernel
+
+
+@cache_kernel
+def _eff_flex_cage_bend_stiff(general_csr: bool, max_records: int, deterministic: bool = False):
+  module_options = {"enable_backward": False}
+  if deterministic:
+    module_options["deterministic"] = wp.DeterministicMode.RUN_TO_RUN
+    module_options["deterministic_max_records"] = max_records
+
+  @wp.kernel(module="unique", module_options=module_options)
+  def kernel(
+    # Model:
+    opt_timestep: wp.array[float],
+    opt_disableflags: int,
+    body_rootid: wp.array[int],
+    body_weldid: wp.array[int],
+    body_dofnum: wp.array[int],
+    body_dofadr: wp.array[int],
+    dof_parentid: wp.array[int],
+    flex_interp: wp.array[int],
+    flex_nodeadr: wp.array[int],
+    flex_bendingadr: wp.array[int],
+    flex_nodebodyid: wp.array[int],
+    flex_bending: wp.array[float],
+    flex_damping: wp.array[float],
+    flex_rigid: wp.array[bool],
+    efm_K_rownnz: wp.array[int],
+    efm_K_rowadr: wp.array[int],
+    efm_K_colind: wp.array[int],
+    flex_simple: wp.array[bool],
+    flex_cageelemadr: wp.array[int],
+    flex_cageedgeadr: wp.array[int],
+    flex_cageedgenum: wp.array[int],
+    flex_cageelem: wp.array[wp.vec3i],
+    flex_cageelemedge: wp.array[wp.vec3i],
+    flex_cageedge: wp.array[wp.vec2i],
+    flex_cageedgeflap: wp.array[wp.vec2i],
+    flex_cageelemflexid: wp.array[int],
+    # Data in:
+    xquat_in: wp.array2d[wp.quat],
+    subtree_com_in: wp.array2d[wp.vec3],
+    cdof_in: wp.array2d[wp.spatial_vector],
+    flexnode_xpos_in: wp.array2d[wp.vec3],
+    # Data out:
+    efm_K_val_out: wp.array2d[float],
+  ):
+    worldid, cageelemid = wp.tid()
+
+    f = flex_cageelemflexid[cageelemid]
+    if f < 0 or flex_interp[f] >= 0 or flex_rigid[f]:
+      return
+    if not wp.static(general_csr) and not flex_simple[f]:
+      return
+
+    bendingadr = flex_bendingadr[f]
+    if bendingadr < 0:
+      return
+
+    timestep = opt_timestep[worldid % opt_timestep.shape[0]]
+    s1 = 0.0 if (opt_disableflags & DisableBit.SPRING) else timestep * timestep
+    s2 = 0.0 if (opt_disableflags & DisableBit.DAMPER) else timestep
+    scale = s1 + s2 * wp.max(0.0, flex_damping[f])
+    if scale == 0.0:
+      return
+
+    local_t = cageelemid - flex_cageelemadr[f]
+    m_off = bendingadr + flex_cageedgenum[f] + SHELL_BEND_SIZE * local_t
+    M0 = flex_bending[m_off + 0]
+    M1 = flex_bending[m_off + 1]
+    M2 = flex_bending[m_off + 2]
+    M3 = flex_bending[m_off + 3]
+    M4 = flex_bending[m_off + 4]
+    M5 = flex_bending[m_off + 5]
+    if M0 == 0.0 and M1 == 0.0 and M2 == 0.0 and M3 == 0.0 and M4 == 0.0 and M5 == 0.0:
+      return
+
+    elem = flex_cageelem[cageelemid]
+    eedge = flex_cageelemedge[cageelemid]
+    edgeadr = flex_cageedgeadr[f]
+    np_, patch = passive.shell_bend_patch(elem, eedge, edgeadr, flex_cageedgeflap)
+
+    nbase = flex_nodeadr[f]
+    vpos = mat63()
+    for p in range(6):
+      if p < np_:
+        vpos[p] = flexnode_xpos_in[worldid, nbase + patch[p]]
+
+    ei0 = edgeadr + eedge[0]
+    ei1 = edgeadr + eedge[1]
+    ei2 = edgeadr + eedge[2]
+    ok0, _th0, G0 = passive.shell_bend_edge_grad(vpos, np_, patch, flex_cageedge[ei0], flex_cageedgeflap[ei0], elem[0])
+    ok1, _th1, G1 = passive.shell_bend_edge_grad(vpos, np_, patch, flex_cageedge[ei1], flex_cageedgeflap[ei1], elem[1])
+    ok2, _th2, G2 = passive.shell_bend_edge_grad(vpos, np_, patch, flex_cageedge[ei2], flex_cageedgeflap[ei2], elem[2])
+    if not ok0 and not ok1 and not ok2:
+      return
+
+    MG0 = mat63()
+    MG1 = mat63()
+    MG2 = mat63()
+    for p in range(6):
+      if p < np_:
+        g0 = G0[p]
+        g1 = G1[p]
+        g2 = G2[p]
+        MG0[p] = M0 * g0 + M1 * g1 + M2 * g2
+        MG1[p] = M1 * g0 + M3 * g1 + M4 * g2
+        MG2[p] = M2 * g0 + M4 * g1 + M5 * g2
+
+    if wp.static(general_csr):
+      bodies = vec6i(0, 0, 0, 0, 0, 0)
+      for p in range(6):
+        if p < np_:
+          raw_bp = flex_nodebodyid[nbase + patch[p]]
+          if raw_bp >= 0:
+            bp = body_weldid[raw_bp]
+            if body_dofnum[bp] > 0:
+              bodies[p] = bp
+      for i in range(6):
+        if i < np_:
+          bi = bodies[i]
+          if bi > 0:
+            pt_i = vpos[i]
+            for j in range(6):
+              if j < np_:
+                bj = bodies[j]
+                if bj > 0:
+                  world_blk = scale * (wp.outer(G0[i], MG0[j]) + wp.outer(G1[i], MG1[j]) + wp.outer(G2[i], MG2[j]))
+                  _scatter_flex_block_gen(
+                    body_rootid,
+                    body_dofnum,
+                    body_dofadr,
+                    dof_parentid,
+                    efm_K_rownnz,
+                    efm_K_rowadr,
+                    efm_K_colind,
+                    subtree_com_in,
+                    cdof_in,
+                    worldid,
+                    bi,
+                    bj,
+                    pt_i,
+                    vpos[j],
+                    world_blk,
+                    efm_K_val_out,
+                  )
+    else:
+      dofs = vec6i(-1, -1, -1, -1, -1, -1)
+      bodies = vec6i(-1, -1, -1, -1, -1, -1)
+      for p in range(6):
+        if p < np_:
+          raw_bp = flex_nodebodyid[nbase + patch[p]]
+          if raw_bp >= 0:
+            bp = body_weldid[raw_bp]
+            bodies[p] = bp
+            if body_dofnum[bp] == 3:
+              dofs[p] = body_dofadr[bp]
+
+      for i in range(6):
+        if i < np_:
+          dof_i = dofs[i]
+          if dof_i >= 0 and efm_K_rownnz[dof_i] > 0:
+            bi = bodies[i]
+            R_bi_T = wp.transpose(math.quat_to_mat(xquat_in[worldid, bi]))
+            for j in range(6):
+              if j < np_:
+                dof_j = dofs[j]
+                if dof_j >= 0:
+                  block = scale * (wp.outer(G0[i], MG0[j]) + wp.outer(G1[i], MG1[j]) + wp.outer(G2[i], MG2[j]))
+                  blkd = R_bi_T * block * math.quat_to_mat(xquat_in[worldid, bodies[j]])
+                  for r in range(3):
+                    row = dof_i + r
+                    idx = _find_csr_col(efm_K_rowadr[row], efm_K_rownnz[row], dof_j, efm_K_colind)
+                    if idx >= 0:
+                      for c in range(3):
+                        wp.atomic_add(efm_K_val_out, worldid, idx + c, blkd[r, c])
+
+  return kernel
+
+
+@cache_kernel
 def _eff_flex_rod_stiff(general_csr: bool, max_records: int, deterministic: bool = False):
   module_options = {"enable_backward": False}
   if deterministic:
@@ -3567,7 +3964,11 @@ def _eff_flex_rod_stiff(general_csr: bool, max_records: int, deterministic: bool
     body_dofadr: wp.array[int],
     dof_parentid: wp.array[int],
     flex_vertadr: wp.array[int],
+    flex_vertnum: wp.array[int],
+    flex_edgenum: wp.array[int],
     flex_bendingadr: wp.array[int],
+    flex_plasticadr: wp.array[int],
+    flex_plasticmode: wp.array[int],
     flex_vertbodyid: wp.array[int],
     flex_bending: wp.array[float],
     flex_damping: wp.array[float],
@@ -3577,8 +3978,10 @@ def _eff_flex_rod_stiff(general_csr: bool, max_records: int, deterministic: bool
     flex_simple: wp.array[bool],
     flex_rodhinge_map: wp.array[wp.vec2i],
     flex_rod_is_chain: wp.array[bool],
+    flex_rod_has_twist: wp.array[bool],
     flex_rod_hingeadr: wp.array[int],
     # Data in:
+    plastic_in: wp.array2d[float],
     xquat_in: wp.array2d[wp.quat],
     subtree_com_in: wp.array2d[wp.vec3],
     cdof_in: wp.array2d[wp.spatial_vector],
@@ -3604,7 +4007,22 @@ def _eff_flex_rod_stiff(general_csr: bool, max_records: int, deterministic: bool
     if s1 == 0.0 and sd == 0.0:
       return
 
-    ok, verts, J0, J1, J2, J3, _, Wk, Wd = rod_stencil(flex_bending, flexvert_xpos_in, worldid, flex_vertadr[f], adr)
+    h_idx = hingeid - flex_rod_hingeadr[f]
+    ok, verts, J0, J1, J2, J3, _, Wk, Wd = rod_stencil(
+      flex_vertnum,
+      flex_edgenum,
+      flex_plasticadr,
+      flex_plasticmode,
+      flex_bending,
+      flex_rod_has_twist,
+      plastic_in,
+      flexvert_xpos_in,
+      worldid,
+      f,
+      h_idx,
+      flex_vertadr[f],
+      adr,
+    )
     if not ok:
       return
     ok_chain = bool(False)
@@ -3733,15 +4151,12 @@ def _eff_flex_interp_stiff(general_csr: bool, max_records: int, deterministic: b
     efm_K_rownnz: wp.array[int],
     efm_K_rowadr: wp.array[int],
     efm_K_colind: wp.array[int],
-    flex_faceadr: wp.array[int],
     flex_cell_map: wp.array[wp.vec4i],
-    flex_face: wp.array2d[int],
     # Data in:
     xquat_in: wp.array2d[wp.quat],
     subtree_com_in: wp.array2d[wp.vec3],
     cdof_in: wp.array2d[wp.spatial_vector],
     flexnode_xpos_in: wp.array2d[wp.vec3],
-    face_quat_in: wp.array2d[wp.quat],
     # Data out:
     efm_K_val_out: wp.array2d[float],
   ):
@@ -3754,10 +4169,8 @@ def _eff_flex_interp_stiff(general_csr: bool, max_records: int, deterministic: b
     ck = mapping[3]
 
     order = flex_interp[f]
-    if order == 0:
+    if order <= 0:
       return
-    shell_mode = order < 0
-    order_abs = -order if shell_mode else order
 
     stiffness_adr_base = flex_stiffnessadr[f]
     if stiffness_adr_base < 0:
@@ -3770,40 +4183,33 @@ def _eff_flex_interp_stiff(general_csr: bool, max_records: int, deterministic: b
     if iscale == 0.0:
       return
 
-    npc = (order_abs + 1) * (order_abs + 1) if shell_mode else (order_abs + 1) * (order_abs + 1) * (order_abs + 1)
+    npc = (order + 1) * (order + 1) * (order + 1)
     ndof_cell = 3 * npc
     cellnum = flex_cellnum[f]
     cy = cellnum[1]
     cz = cellnum[2]
     nstart = flex_nodeadr[f]
-    ny_g = cy * order_abs + 1
-    nz_g = cz * order_abs + 1
+    ny_g = cy * order + 1
+    nz_g = cz * order + 1
 
-    cell_idx = ci if shell_mode else ci * cy * cz + cj * cz + ck
+    cell_idx = ci * cy * cz + cj * cz + ck
     k_base = stiffness_adr_base + cell_idx * ndof_cell * ndof_cell
-    if not shell_mode and flex_stiffness[k_base] == 0.0:
+    if flex_stiffness[k_base] == 0.0:
       return
 
-    face_row = flex_faceadr[f] + ci
-    if shell_mode:
-      cell_quat = face_quat_in[worldid, face_row]
-    else:
-      cell_quat = support.compute_interp_cell_quat(
-        flex_node0, flexnode_xpos_in, order_abs, ci, cj, ck, cy, cz, ny_g, nz_g, nstart, worldid
-      )
+    cell_quat = support.compute_interp_cell_quat(
+      flex_node0, flexnode_xpos_in, order, ci, cj, ck, cy, cz, ny_g, nz_g, nstart, worldid
+    )
     R = wp.quat_to_matrix(cell_quat)
     RT = wp.transpose(R)
 
-    op1 = order_abs + 1
+    op1 = order + 1
     for idx_i in range(npc):
-      if shell_mode:
-        node_i = flex_face[face_row, idx_i]
-      else:
-        li_i = idx_i // (op1 * op1)
-        lj_i = (idx_i // op1) % op1
-        lk_i = idx_i % op1
-        gidx_i = (ci * order_abs + li_i) * ny_g * nz_g + (cj * order_abs + lj_i) * nz_g + (ck * order_abs + lk_i)
-        node_i = nstart + gidx_i
+      li_i = idx_i // (op1 * op1)
+      lj_i = (idx_i // op1) % op1
+      lk_i = idx_i % op1
+      gidx_i = (ci * order + li_i) * ny_g * nz_g + (cj * order + lj_i) * nz_g + (ck * order + lk_i)
+      node_i = nstart + gidx_i
       raw_bi = flex_nodebodyid[node_i]
       if raw_bi < 0:
         continue
@@ -3814,14 +4220,11 @@ def _eff_flex_interp_stiff(general_csr: bool, max_records: int, deterministic: b
           continue
         pt_i = flexnode_xpos_in[worldid, node_i]
         for idx_j in range(npc):
-          if shell_mode:
-            node_j = flex_face[face_row, idx_j]
-          else:
-            li_j = idx_j // (op1 * op1)
-            lj_j = (idx_j // op1) % op1
-            lk_j = idx_j % op1
-            gidx_j = (ci * order_abs + li_j) * ny_g * nz_g + (cj * order_abs + lj_j) * nz_g + (ck * order_abs + lk_j)
-            node_j = nstart + gidx_j
+          li_j = idx_j // (op1 * op1)
+          lj_j = (idx_j // op1) % op1
+          lk_j = idx_j % op1
+          gidx_j = (ci * order + li_j) * ny_g * nz_g + (cj * order + lj_j) * nz_g + (ck * order + lk_j)
+          node_j = nstart + gidx_j
           raw_bj = flex_nodebodyid[node_j]
           if raw_bj < 0:
             continue
@@ -3860,14 +4263,11 @@ def _eff_flex_interp_stiff(general_csr: bool, max_records: int, deterministic: b
         T_i_T = wp.transpose(math.quat_to_mat(xquat_in[worldid, bi])) * R
 
         for idx_j in range(npc):
-          if shell_mode:
-            node_j = flex_face[face_row, idx_j]
-          else:
-            li_j = idx_j // (op1 * op1)
-            lj_j = (idx_j // op1) % op1
-            lk_j = idx_j % op1
-            gidx_j = (ci * order_abs + li_j) * ny_g * nz_g + (cj * order_abs + lj_j) * nz_g + (ck * order_abs + lk_j)
-            node_j = nstart + gidx_j
+          li_j = idx_j // (op1 * op1)
+          lj_j = (idx_j // op1) % op1
+          lk_j = idx_j % op1
+          gidx_j = (ci * order + li_j) * ny_g * nz_g + (cj * order + lj_j) * nz_g + (ck * order + lk_j)
+          node_j = nstart + gidx_j
           raw_bj = flex_nodebodyid[node_j]
           if raw_bj < 0:
             continue
@@ -4248,15 +4648,12 @@ def _eff_flex_interp_mul(check_skip: bool, is_shift: bool, nv: int, deterministi
     flex_node0: wp.array[wp.vec3],
     flex_stiffness: wp.array[float],
     flex_damping: wp.array[float],
-    flex_faceadr: wp.array[int],
     flex_cell_map: wp.array[wp.vec4i],
-    flex_face: wp.array2d[int],
     # Data in:
     xquat_in: wp.array2d[wp.quat],
     subtree_com_in: wp.array2d[wp.vec3],
     cdof_in: wp.array2d[wp.spatial_vector],
     flexnode_xpos_in: wp.array2d[wp.vec3],
-    face_quat_in: wp.array2d[wp.quat],
     # In:
     vec_in: wp.array2d[float],
     skip: wp.array[bool],
@@ -4278,10 +4675,8 @@ def _eff_flex_interp_mul(check_skip: bool, is_shift: bool, nv: int, deterministi
     ck = mapping[3]
 
     order = flex_interp[f]
-    if order == 0:
+    if order <= 0:
       return
-    shell_mode = order < 0
-    order_abs = -order if shell_mode else order
 
     stiffness_adr_base = flex_stiffnessadr[f]
     if stiffness_adr_base < 0:
@@ -4298,38 +4693,32 @@ def _eff_flex_interp_mul(check_skip: bool, is_shift: bool, nv: int, deterministi
       if scale == 0.0:
         return
 
-    npc = (order_abs + 1) * (order_abs + 1) if shell_mode else (order_abs + 1) * (order_abs + 1) * (order_abs + 1)
+    npc = (order + 1) * (order + 1) * (order + 1)
     ndof_cell = 3 * npc
     cellnum = flex_cellnum[f]
     cy = cellnum[1]
     cz = cellnum[2]
     nstart = flex_nodeadr[f]
-    ny_g = cy * order_abs + 1
-    nz_g = cz * order_abs + 1
+    ny_g = cy * order + 1
+    nz_g = cz * order + 1
 
-    cell_idx = ci if shell_mode else ci * cy * cz + cj * cz + ck
+    cell_idx = ci * cy * cz + cj * cz + ck
     k_base = stiffness_adr_base + cell_idx * ndof_cell * ndof_cell
-    if not shell_mode and flex_stiffness[k_base] == 0.0:
+    if flex_stiffness[k_base] == 0.0:
       return
 
-    if shell_mode:
-      cell_quat = face_quat_in[worldid, flex_faceadr[f] + ci]
-    else:
-      cell_quat = support.compute_interp_cell_quat(
-        flex_node0, flexnode_xpos_in, order_abs, ci, cj, ck, cy, cz, ny_g, nz_g, nstart, worldid
-      )
+    cell_quat = support.compute_interp_cell_quat(
+      flex_node0, flexnode_xpos_in, order, ci, cj, ck, cy, cz, ny_g, nz_g, nstart, worldid
+    )
     cell_quat_inv = wp.quat(-cell_quat[0], -cell_quat[1], -cell_quat[2], cell_quat[3])
 
-    op1 = order_abs + 1
+    op1 = order + 1
     for idx_i in range(npc):
-      if shell_mode:
-        node_i = flex_face[flex_faceadr[f] + ci, idx_i]
-      else:
-        li_i = idx_i // (op1 * op1)
-        lj_i = (idx_i // op1) % op1
-        lk_i = idx_i % op1
-        gidx_i = (ci * order_abs + li_i) * ny_g * nz_g + (cj * order_abs + lj_i) * nz_g + (ck * order_abs + lk_i)
-        node_i = nstart + gidx_i
+      li_i = idx_i // (op1 * op1)
+      lj_i = (idx_i // op1) % op1
+      lk_i = idx_i % op1
+      gidx_i = (ci * order + li_i) * ny_g * nz_g + (cj * order + lj_i) * nz_g + (ck * order + lk_i)
+      node_i = nstart + gidx_i
       raw_bi = flex_nodebodyid[node_i]
       if raw_bi < 0:
         continue
@@ -4339,14 +4728,11 @@ def _eff_flex_interp_mul(check_skip: bool, is_shift: bool, nv: int, deterministi
 
       frc_corot = wp.vec3(0.0, 0.0, 0.0)
       for idx_j in range(npc):
-        if shell_mode:
-          node_j = flex_face[flex_faceadr[f] + ci, idx_j]
-        else:
-          li_j = idx_j // (op1 * op1)
-          lj_j = (idx_j // op1) % op1
-          lk_j = idx_j % op1
-          gidx_j = (ci * order_abs + li_j) * ny_g * nz_g + (cj * order_abs + lj_j) * nz_g + (ck * order_abs + lk_j)
-          node_j = nstart + gidx_j
+        li_j = idx_j // (op1 * op1)
+        lj_j = (idx_j // op1) % op1
+        lk_j = idx_j % op1
+        gidx_j = (ci * order + li_j) * ny_g * nz_g + (cj * order + lj_j) * nz_g + (ck * order + lk_j)
+        node_j = nstart + gidx_j
         raw_bj = flex_nodebodyid[node_j]
         if raw_bj < 0:
           continue
@@ -4933,7 +5319,11 @@ def eff_build(m: Model, d: Data):
         m.body_dofadr,
         m.dof_parentid,
         m.flex_vertadr,
+        m.flex_vertnum,
+        m.flex_edgenum,
         m.flex_bendingadr,
+        m.flex_plasticadr,
+        m.flex_plasticmode,
         m.flex_vertbodyid,
         m.flex_bending,
         m.flex_damping,
@@ -4943,7 +5333,9 @@ def eff_build(m: Model, d: Data):
         m.flex_simple,
         m.flex_rodhinge_map,
         m.flex_rod_is_chain,
+        m.flex_rod_has_twist,
         m.flex_rod_hingeadr,
+        d.plastic,
         d.xquat,
         d.subtree_com,
         d.cdof,
@@ -4951,6 +5343,88 @@ def eff_build(m: Model, d: Data):
         d.flex_rod_chain_ok,
         d.flex_rodhinge_Wk,
         d.flex_rodhinge_Wd,
+      ],
+      outputs=[d.efm_K_val],
+    )
+
+    wp.launch(
+      _eff_flex_cage_stretch_stiff(gen_csr, (9 * c2 if gen_csr else 81) if det_atomics else 0, det_atomics),
+      dim=(d.nworld, m.nflexcageelem),
+      inputs=[
+        m.opt.timestep,
+        m.opt.disableflags,
+        m.body_rootid,
+        m.body_weldid,
+        m.body_dofnum,
+        m.body_dofadr,
+        m.dof_parentid,
+        m.flex_interp,
+        m.flex_nodeadr,
+        m.flex_stiffnessadr,
+        m.flex_plasticadr,
+        m.flex_plasticmode,
+        m.flex_nodebodyid,
+        m.flex_stiffness,
+        m.flex_damping,
+        m.flex_edgeequality,
+        m.flex_rigid,
+        m.efm_K_rownnz,
+        m.efm_K_rowadr,
+        m.efm_K_colind,
+        m.flex_simple,
+        m.flex_cageelemadr,
+        m.flex_cageedgeadr,
+        m.flex_cageelem,
+        m.flex_cageelemedge,
+        m.flex_cageedgelen0,
+        m.flex_cageelemflexid,
+        d.plastic,
+        d.xquat,
+        d.subtree_com,
+        d.cdof,
+        d.flexnode_xpos,
+      ],
+      outputs=[d.efm_K_val],
+    )
+
+    wp.launch(
+      _eff_flex_cage_bend_stiff(
+        gen_csr,
+        (36 * c2 if gen_csr else 324) if det_atomics else 0,
+        det_atomics,
+      ),
+      dim=(d.nworld, m.nflexcageelem),
+      inputs=[
+        m.opt.timestep,
+        m.opt.disableflags,
+        m.body_rootid,
+        m.body_weldid,
+        m.body_dofnum,
+        m.body_dofadr,
+        m.dof_parentid,
+        m.flex_interp,
+        m.flex_nodeadr,
+        m.flex_bendingadr,
+        m.flex_nodebodyid,
+        m.flex_bending,
+        m.flex_damping,
+        m.flex_rigid,
+        m.efm_K_rownnz,
+        m.efm_K_rowadr,
+        m.efm_K_colind,
+        m.flex_simple,
+        m.flex_cageelemadr,
+        m.flex_cageedgeadr,
+        m.flex_cageedgenum,
+        m.flex_cageelem,
+        m.flex_cageelemedge,
+        m.flex_cageedge,
+        m.flex_cageedgeflap,
+        m.flex_cageelemflexid,
+        d.xquat,
+        d.subtree_com,
+        d.cdof,
+        d.flexnode_xpos,
       ],
       outputs=[d.efm_K_val],
     )
@@ -4979,14 +5453,11 @@ def eff_build(m: Model, d: Data):
           m.efm_K_rownnz,
           m.efm_K_rowadr,
           m.efm_K_colind,
-          m.flex_faceadr,
           m.flex_cell_map,
-          m.flex_face,
           d.xquat,
           d.subtree_com,
           d.cdof,
           d.flexnode_xpos,
-          d.face_quat,
         ],
         outputs=[d.efm_K_val],
       )
@@ -5138,14 +5609,11 @@ def eff_shift(m: Model, d: Data, efm_con: Optional[tuple] = None):
         m.flex_node0,
         m.flex_stiffness,
         m.flex_damping,
-        m.flex_faceadr,
         m.flex_cell_map,
-        m.flex_face,
         d.xquat,
         d.subtree_com,
         d.cdof,
         d.flexnode_xpos,
-        d.face_quat,
         d.qvel,
         m.body_is_free,
       ],
@@ -5449,9 +5917,7 @@ def eff_actuation(m: Model, d: Data):
     smooth._factor_i_sparse(m, d, qH_eff, d.qHLD[:, m.qLD_block_total :], d.qHDiagInv)
 
 
-def eff_mul_m_scratch(
-  m: Model, d: Data, efm_con: Optional[tuple] = None
-) -> tuple[Optional[tuple], Optional[tuple]]:
+def eff_mul_m_scratch(m: Model, d: Data, efm_con: Optional[tuple] = None) -> tuple[Optional[tuple], Optional[tuple]]:
   """Builds the eff_mul_m efm_con and flex_scratch arguments.
 
   eff_mul_m allocates them on each call if they are not passed, which is not allowed inside
@@ -5685,14 +6151,11 @@ def eff_mul_m(
           m.flex_node0,
           m.flex_stiffness,
           m.flex_damping,
-          m.flex_faceadr,
           m.flex_cell_map,
-          m.flex_face,
           d.xquat,
           d.subtree_com,
           d.cdof,
           d.flexnode_xpos,
-          d.face_quat,
           vec,
           skip_arr,
         ],

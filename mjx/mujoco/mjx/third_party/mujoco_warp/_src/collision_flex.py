@@ -911,6 +911,7 @@ def _collide_mesh_convex(
   mesh_vertnum: wp.array[int],
   mesh_graphadr: wp.array[int],
   mesh_hullvertadr: wp.array[int],
+  mesh_extrema: wp.array2d[int],
   mesh_vert: wp.array[wp.vec3],
   mesh_graph: wp.array[int],
   mesh_hullblk: wp.array[wp.vec2i],
@@ -969,10 +970,12 @@ def _collide_mesh_convex(
   geom1.size = geom_size_val
   geom1.margin = 0.0
   geom1.index = -1
+  geom1.dataid = did
   geom1.vertadr = wp.where(did >= 0, mesh_vertadr[did], -1)
   geom1.vertnum = wp.where(did >= 0, mesh_vertnum[did], -1)
   geom1.graphadr = wp.where(did >= 0, mesh_graphadr[did], -1)
   geom1.hullvertadr = wp.where(did >= 0, mesh_hullvertadr[did], -1)
+  geom1.extrema = mesh_extrema
   geom1.vert = mesh_vert
   geom1.graph = mesh_graph
   geom1.hullblk = mesh_hullblk
@@ -1437,14 +1440,36 @@ def _flex_plane_narrowphase(warn_overflow: int):
 @wp.func
 def _exclude_self_collision(
   # Model:
+  flex_interp: wp.array[int],
+  flex_cagevertadr: wp.array[int],
   flex_vertbodyid: wp.array[int],
+  flex_vertnode: wp.array[wp.vec4i],
   # In:
+  flexid: int,
   v1: wp.vec4i,
   n1: int,
   v2: wp.vec4i,
   n2: int,
   vert_adr: int,
 ) -> bool:
+  if flex_interp[flexid] < 0:
+    # shell cage mode: exclude pairs sharing a vertex or any primary cage triangle node
+    cvadr = flex_cagevertadr[flexid]
+    for i in range(n1):
+      idx1 = v1[i]
+      if idx1 >= 0:
+        vn1 = flex_vertnode[cvadr + idx1]
+        for j in range(n2):
+          idx2 = v2[j]
+          if idx1 == idx2:
+            return True
+          if idx2 >= 0:
+            vn2 = flex_vertnode[cvadr + idx2]
+            for a in range(3):
+              na = vn1[a]
+              if na == vn2[0] or na == vn2[1] or na == vn2[2]:
+                return True
+    return False
   for i in range(n1):
     idx1 = v1[i]
     if idx1 >= 0:
@@ -1589,10 +1614,13 @@ def _flex_bvh_query(is_self: bool, warn_overflow: int, enable_sat: bool, split_d
     flex_gap: wp.array[float],
     flex_selfcollide: wp.array[int],
     flex_dim: wp.array[int],
+    flex_interp: wp.array[int],
+    flex_cagevertadr: wp.array[int],
     flex_vertadr: wp.array[int],
     flex_elemadr: wp.array[int],
     flex_elemdataadr: wp.array[int],
     flex_vertbodyid: wp.array[int],
+    flex_vertnode: wp.array[wp.vec4i],
     flex_elem: wp.array[int],
     flex_radius: wp.array[float],
     flex_bvhadr: wp.array[int],
@@ -1748,7 +1776,18 @@ def _flex_bvh_query(is_self: bool, warn_overflow: int, enable_sat: bool, split_d
         elem2 = elem_adr2 + e2
         v2_indices = _get_element_vertices(flex_elem, dim2, elem_data_adr2 + e2 * (dim2 + 1))
         if wp.static(is_self):
-          if _exclude_self_collision(flex_vertbodyid, v1_indices, dim1 + 1, v2_indices, dim1 + 1, vert_adr1):
+          if _exclude_self_collision(
+            flex_interp,
+            flex_cagevertadr,
+            flex_vertbodyid,
+            flex_vertnode,
+            flexid1,
+            v1_indices,
+            dim1 + 1,
+            v2_indices,
+            dim1 + 1,
+            vert_adr1,
+          ):
             continue
         else:
           shared_body = bool(False)
@@ -2298,6 +2337,7 @@ def _flex_narrowphase_elem_detect(warn_overflow: int, has_cylinder_geom: bool, h
     mesh_vertnum: wp.array[int],
     mesh_graphadr: wp.array[int],
     mesh_hullvertadr: wp.array[int],
+    mesh_extrema: wp.array2d[int],
     mesh_vert: wp.array[wp.vec3],
     mesh_graph: wp.array[int],
     mesh_hullblk: wp.array[wp.vec2i],
@@ -2617,6 +2657,7 @@ def _flex_narrowphase_elem_detect(warn_overflow: int, has_cylinder_geom: bool, h
           mesh_vertnum,
           mesh_graphadr,
           mesh_hullvertadr,
+          mesh_extrema,
           mesh_vert,
           mesh_graph,
           mesh_hullblk,
@@ -4203,6 +4244,7 @@ def _detect_elem_geom_candidates(
       m.mesh_vertnum,
       m.mesh_graphadr,
       m.mesh_hullvertadr,
+      m.mesh_extrema,
       m.mesh_vert,
       m.mesh_graph,
       m.mesh_hullblk,
@@ -4427,10 +4469,13 @@ def _flex_bvh_collision(
       m.flex_gap,
       m.flex_selfcollide,
       m.flex_dim,
+      m.flex_interp,
+      m.flex_cagevertadr,
       m.flex_vertadr,
       m.flex_elemadr,
       m.flex_elemdataadr,
       m.flex_vertbodyid,
+      m.flex_vertnode,
       m.flex_elem,
       m.flex_radius,
       m.flex_bvhadr,

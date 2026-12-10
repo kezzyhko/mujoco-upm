@@ -900,64 +900,9 @@ void mj_flexNodePos(const mjModel* m, const mjData* d, int f, int n, mjtNum pos[
 
 
 //---------------------------- flex interpolation -------------------------------------------------
-// The vertices of an interpolated flex (flex_interp != 0) are a fixed linear combination of its
-// lattice nodes: the Lagrange basis of order |flex_interp| of the vertex's cell, where for shell-mode
-// flexes (flex_interp < 0) the interior lattice nodes are in turn the Coons TFI of the boundary
-// nodes. Vertex positions, gather/scatter and contact weights all evaluate this map through the
-// functions in this section (flexPointBasis and flexTFINode), so they agree exactly. The cell of a
-// point is its active cell (mju_flexActiveCell): its natural cell, or the nearest non-empty cell if
-// that cell is empty; flex_vertcell caches it for the vertices.
-
-// lattice node counts of interpolated flex f, return interpolation order
-static int flexLattice(const mjModel* m, int f, int dims[3]) {
-  int interp = m->flex_interp[f];
-  int order = interp < 0 ? -interp : interp;
-  for (int i=0; i < 3; i++) {
-    dims[i] = m->flex_cellnum[3*f+i]*order + 1;
-  }
-  return order;
-}
-
-
-// Coons transfinite interpolation (TFI) of interior lattice node (i,j,k) of an nx*ny*nz lattice from
-// the boundary nodes on the lines through it: 6 face, 12 edge and 8 corner terms
-//   idx: flat node indices (i*ny*nz + j*nz + k) of the 26 boundary nodes, w: their weights
-//   returns the number of weights (26)
-static int flexTFINode(int nx, int ny, int nz, int i, int j, int k, int idx[26], mjtNum w[26]) {
-  mjtNum s = (mjtNum)i / (nx-1);
-  mjtNum t = (mjtNum)j / (ny-1);
-  mjtNum u = (mjtNum)k / (nz-1);
-  int I[2] = {0, nx-1}, J[2] = {0, ny-1}, K[2] = {0, nz-1};
-  mjtNum ws[2] = {1-s, s}, wt[2] = {1-t, t}, wu[2] = {1-u, u};
-  int n = 0;
-
-  // face terms: +1
-  for (int a=0; a < 2; a++) {
-    idx[n] = I[a]*ny*nz + j*nz + k;  w[n++] = ws[a];
-    idx[n] = i*ny*nz + J[a]*nz + k;  w[n++] = wt[a];
-    idx[n] = i*ny*nz + j*nz + K[a];  w[n++] = wu[a];
-  }
-
-  // edge terms: -1
-  for (int a=0; a < 2; a++) {
-    for (int b=0; b < 2; b++) {
-      idx[n] = i*ny*nz + J[a]*nz + K[b];  w[n++] = -wt[a]*wu[b];
-      idx[n] = I[a]*ny*nz + j*nz + K[b];  w[n++] = -ws[a]*wu[b];
-      idx[n] = I[a]*ny*nz + J[b]*nz + k;  w[n++] = -ws[a]*wt[b];
-    }
-  }
-
-  // corner terms: +1
-  for (int a=0; a < 2; a++) {
-    for (int b=0; b < 2; b++) {
-      for (int c=0; c < 2; c++) {
-        idx[n] = I[a]*ny*nz + J[b]*nz + K[c];  w[n++] = ws[a]*wt[b]*wu[c];
-      }
-    }
-  }
-  return n;
-}
-
+// Vertex interpolation of interpolated flexes (flex_interp != 0):
+//   flex_interp > 0: Lagrange basis of order flex_interp in the vertex's active cell.
+//   flex_interp < 0: 4-node linear barycentric binding onto the shrink-wrapped coarse cage.
 
 // cold error helper so flexPointBasis inlines without allocating mjERROR's stack buffer
 static mjNOINLINE void flexOrderError(int order, int f) {
@@ -965,12 +910,11 @@ static mjNOINLINE void flexOrderError(int order, int f) {
 }
 
 
-// Lagrange basis of a point at [0,1]^3 reference coordinates coord of interpolated flex f in its
-// active cell (or precomputed cell >= 0, e.g. flex_vertcell), return number of nodes
+// Lagrange basis of a point at [0,1]^3 reference coordinates of volumetric interpolated flex f
+// in its active cell (or precomputed cell >= 0, e.g. flex_vertcell), return number of nodes
 static int flexPointBasis(const mjModel* m, int f, const mjtNum coord[3], int cell,
                           int nodeindices[27], mjtNum basis[27]) {
-  int interp = m->flex_interp[f];
-  int order = interp < 0 ? -interp : interp;
+  int order = m->flex_interp[f];
   if (order < 1 || order > 2) {
     flexOrderError(order, f);
   }
@@ -987,29 +931,11 @@ static int flexPointBasis(const mjModel* m, int f, const mjtNum coord[3], int ce
 }
 
 
-// complete a lattice node vector in place: interior nodes of shell-mode flexes follow the boundary
+// complete a lattice node vector in place (no-op: shell cages have no interior nodes)
 void mj_flexInterpNodes(const mjModel* m, int f, mjtNum* nodevec) {
-  if (m->flex_interp[f] >= 0) {
-    return;
-  }
-  int dims[3], idx[26];
-  mjtNum w[26];
-  flexLattice(m, f, dims);
-  int nx = dims[0], ny = dims[1], nz = dims[2];
-  for (int i=1; i < nx-1; i++) {
-    for (int j=1; j < ny-1; j++) {
-      for (int k=1; k < nz-1; k++) {
-        // interior nodes only depend on boundary nodes, so the update can be done in place
-        int n = flexTFINode(nx, ny, nz, i, j, k, idx, w);
-        mjtNum* res = nodevec + 3*(i*ny*nz + j*nz + k);
-        mjtNum r[3] = {0, 0, 0};
-        for (int q=0; q < n; q++) {
-          mji_addToScl3(r, nodevec + 3*idx[q], w[q]);
-        }
-        mji_copy3(res, r);
-      }
-    }
-  }
+  (void)m;
+  (void)f;
+  (void)nodevec;
 }
 
 
@@ -1234,54 +1160,68 @@ static mjALWAYS_INLINE void flexInterpVertTOrder(const mjModel* m, int f, int or
 }
 
 
-// vertex vectors of interpolated flex f from a completed lattice node vector
+// vertex vectors of interpolated flex f from its node vector
 void mj_flexInterpVert(const mjModel* m, int f, const mjtNum* nodevec, mjtNum* vertvec) {
   int interp = m->flex_interp[f];
-  int order = interp < 0 ? -interp : interp;
-  if (order == 1) {
+  if (interp < 0) {
+    int nvert = m->flex_vertnum[f];
+    int cvadr = m->flex_cagevertadr[f];
+    const int* vn = m->flex_vertnode + 4*cvadr;
+    const mjtNum* vw = m->flex_vertweight + 4*cvadr;
+    for (int v=0; v < nvert; v++) {
+      const int* ni = vn + 4*v;
+      const mjtNum* wi = vw + 4*v;
+      const mjtNum* x0 = nodevec + 3*ni[0];
+      const mjtNum* x1 = nodevec + 3*ni[1];
+      const mjtNum* x2 = nodevec + 3*ni[2];
+      const mjtNum* x3 = nodevec + 3*ni[3];
+      mjtNum w0 = wi[0], w1 = wi[1], w2 = wi[2], w3 = wi[3];
+      mjtNum* dst = vertvec + 3*v;
+      dst[0] = w0*x0[0] + w1*x1[0] + w2*x2[0] + w3*x3[0];
+      dst[1] = w0*x0[1] + w1*x1[1] + w2*x2[1] + w3*x3[1];
+      dst[2] = w0*x0[2] + w1*x1[2] + w2*x2[2] + w3*x3[2];
+    }
+    return;
+  }
+  if (interp == 1) {
     flexInterpVertOrder(m, f, 1, nodevec, vertvec);
-  } else if (order == 2) {
+  } else if (interp == 2) {
     flexInterpVertOrder(m, f, 2, nodevec, vertvec);
   } else {
-    flexOrderError(order, f);
+    flexOrderError(interp, f);
   }
 }
 
 
-// transpose of mj_flexInterpNodes followed by mj_flexInterpVert: accumulate vertex vectors onto the
-// lattice nodes, then fold interior nodes of shell-mode flexes onto the boundary
+// transpose of mj_flexInterpVert: accumulate vertex vectors onto the flex nodes
 static void flexInterpVertT(const mjModel* m, int f, const mjtNum* vertvec, mjtNum* nodevec) {
   int interp = m->flex_interp[f];
-  int order = interp < 0 ? -interp : interp;
-  if (order == 1) {
-    flexInterpVertTOrder(m, f, 1, vertvec, nodevec);
-  } else if (order == 2) {
-    flexInterpVertTOrder(m, f, 2, vertvec, nodevec);
-  } else {
-    flexOrderError(order, f);
-  }
-  if (interp >= 0) {
-    return;
-  }
-  int dims[3], idx[26];
-  mjtNum w[26];
-  flexLattice(m, f, dims);
-  int nx = dims[0], ny = dims[1], nz = dims[2];
-  for (int i=1; i < nx-1; i++) {
-    for (int j=1; j < ny-1; j++) {
-      for (int k=1; k < nz-1; k++) {
-        mjtNum* fi = nodevec + 3*(i*ny*nz + j*nz + k);
-        if (!fi[0] && !fi[1] && !fi[2]) {
-          continue;
-        }
-        mjtNum val[3] = {fi[0], fi[1], fi[2]};
-        mju_zero3(fi);
-        int n = flexTFINode(nx, ny, nz, i, j, k, idx, w);
-        for (int q=0; q < n; q++) {
-          mju_addToScl3(nodevec + 3*idx[q], val, w[q]);
+  if (interp < 0) {
+    int nvert = m->flex_vertnum[f];
+    int cvadr = m->flex_cagevertadr[f];
+    const int* vn = m->flex_vertnode + 4*cvadr;
+    const mjtNum* vw = m->flex_vertweight + 4*cvadr;
+    for (int v=0; v < nvert; v++) {
+      const mjtNum* x = vertvec + 3*v;
+      if (!x[0] && !x[1] && !x[2]) {
+        continue;
+      }
+      const int* ni = vn + 4*v;
+      const mjtNum* wi = vw + 4*v;
+      for (int k=0; k < 4; k++) {
+        if (wi[k]) {
+          mji_addToScl3(nodevec + 3*ni[k], x, wi[k]);
         }
       }
     }
+    return;
+  }
+  if (interp == 1) {
+    flexInterpVertTOrder(m, f, 1, vertvec, nodevec);
+  } else if (interp == 2) {
+    flexInterpVertTOrder(m, f, 2, vertvec, nodevec);
+  } else {
+    flexOrderError(interp, f);
   }
 }
 
@@ -1310,61 +1250,60 @@ static inline int flexAddWeightHash(int* key, mjtNum* weight, signed char slot[2
 }
 
 
-// lattice node weights of coord in active cell (or precomputed cell >= 0)
+// lattice node weights of coord in active cell (or precomputed cell >= 0) for volume mode
 static int flexInterpWeightsCell(const mjModel* m, int f, const mjtNum coord[3], int cell,
                                  int* node, mjtNum* weight) {
   int cnode[27];
   mjtNum cweight[27];
   int npc = flexPointBasis(m, f, coord, cell, cnode, cweight);
-
-  // volume mode: the cell nodes are distinct degrees of freedom
-  if (m->flex_interp[f] > 0) {
-    int nn = 0;
-    for (int j=0; j < npc; j++) {
-      if (cweight[j]) {
-        node[nn] = cnode[j];
-        weight[nn] = cweight[j];
-        nn++;
-      }
-    }
-    return nn;
-  }
-
-  // shell mode: replace interior nodes by their TFI weights on the boundary
-  int dims[3];
-  flexLattice(m, f, dims);
-  int nx = dims[0], ny = dims[1], nz = dims[2];
-  signed char slot[256];
-  memset(slot, -1, sizeof(slot));
   int nn = 0;
-  for (int q=0; q < npc; q++) {
-    if (!cweight[q]) {
-      continue;
-    }
-    int n = cnode[q];
-    int k = n % nz, j = (n / nz) % ny, i = n / (ny*nz);
-    if (i > 0 && i < nx-1 && j > 0 && j < ny-1 && k > 0 && k < nz-1) {
-      int tidx[26];
-      mjtNum tw[26];
-      int nt = flexTFINode(nx, ny, nz, i, j, k, tidx, tw);
-      for (int t=0; t < nt; t++) {
-        nn = flexAddWeightHash(node, weight, slot, nn, mjMAXFLEXINTERPW, tidx[t], cweight[q]*tw[t]);
-      }
-    } else {
-      nn = flexAddWeightHash(node, weight, slot, nn, mjMAXFLEXINTERPW, n, cweight[q]);
+  for (int j=0; j < npc; j++) {
+    if (cweight[j]) {
+      node[nn] = cnode[j];
+      weight[nn] = cweight[j];
+      nn++;
     }
   }
   return nn;
 }
 
 
-// lattice node weights of a point at [0,1]^3 reference coordinates coord of interpolated flex f in
-// its active cell, consistent with mj_flexInterpVert; node are local lattice node indices (only
-// boundary nodes for shell-mode flexes)
-//   returns the number of weights, at most mjMAXFLEXINTERPW
+// lattice node weights of a point at [0,1]^3 reference coordinates coord of volumetric flex f
 int mj_flexInterpWeights(const mjModel* m, int f, const mjtNum coord[3],
                          int* node, mjtNum* weight) {
   return flexInterpWeightsCell(m, f, coord, -1, node, weight);
+}
+
+
+// node weights of local vertex v of interpolated flex f (both volume and shell cage modes)
+int mj_flexVertWeights(const mjModel* m, int f, int v, int* node, mjtNum* weight) {
+  if (m->flex_interp[f] < 0) {
+    int cv = m->flex_cagevertadr[f] + v;
+    const int* ni = m->flex_vertnode + 4*cv;
+    const mjtNum* wi = m->flex_vertweight + 4*cv;
+    int nn = 0;
+    for (int k=0; k < 4; k++) {
+      if (!wi[k]) {
+        continue;
+      }
+      int found = 0;
+      for (int j=0; j < nn; j++) {
+        if (node[j] == ni[k]) {
+          weight[j] += wi[k];
+          found = 1;
+          break;
+        }
+      }
+      if (!found) {
+        node[nn] = ni[k];
+        weight[nn] = wi[k];
+        nn++;
+      }
+    }
+    return nn;
+  }
+  int gv = m->flex_vertadr[f] + v;
+  return flexInterpWeightsCell(m, f, m->flex_vert0 + 3*gv, m->flex_vertcell[gv], node, weight);
 }
 
 
@@ -1435,11 +1374,36 @@ int mj_contactBodyWeight(const mjModel* m, const mjData* d, const mjContact* con
     nw = mj_elemVertWeight(m, d, f, con->elem[side], v, con->pos, vid, vweight);
   }
 
-  // interpolated flex: node bodies weighted at the contact point's blended reference coordinates
+  // interpolated flex: node bodies weighted at the contact point
   if (m->flex_interp[f]) {
     if (!m->flex_nodebodyid) {
       return 0;
     }
+    int nstart = m->flex_nodeadr[f];
+    mjtNum wtmp[mjMAXFLEXINTERPW];
+    mjtNum* bw = weight ? weight : wtmp;
+    signed char slot[256];
+    memset(slot, -1, sizeof(slot));
+    int nb = 0;
+
+    if (m->flex_interp[f] < 0) {
+      // shell cage mode: blend each vertex's 4 linear cage weights by vweight
+      int vadr = m->flex_vertadr[f];
+      for (int i=0; i < nw; i++) {
+        int node[4];
+        mjtNum nweight[4];
+        int nn = mj_flexVertWeights(m, f, vid[i] - vadr, node, nweight);
+        for (int q=0; q < nn; q++) {
+          mjtNum wq = vweight[i] * nweight[q];
+          if (wq) {
+            nb = flexAddWeightHash(body, bw, slot, nb, mjMAXFLEXINTERPW,
+                                   m->flex_nodebodyid[nstart + node[q]], wq);
+          }
+        }
+      }
+      return nb;
+    }
+
     mjtNum coord[3];
     int cell = -1;
     if (nw == 1) {
@@ -1463,15 +1427,10 @@ int mj_contactBodyWeight(const mjModel* m, const mjData* d, const mjContact* con
       }
     }
     int node[mjMAXFLEXINTERPW];
-    mjtNum nweight[mjMAXFLEXINTERPW], wtmp[mjMAXFLEXINTERPW];
+    mjtNum nweight[mjMAXFLEXINTERPW];
     int nn = flexInterpWeightsCell(m, f, coord, cell, node, nweight);
 
     // map lattice nodes to their bodies, merging nodes that share a body
-    int nstart = m->flex_nodeadr[f];
-    mjtNum* bw = weight ? weight : wtmp;
-    signed char slot[256];
-    memset(slot, -1, sizeof(slot));
-    int nb = 0;
     for (int q=0; q < nn; q++) {
       if (nweight[q]) {
         nb = flexAddWeightHash(body, bw, slot, nb, mjMAXFLEXINTERPW,
@@ -1966,8 +1925,15 @@ int mj_flexBodySimple(const mjModel* m, int body) {
 
 // Check for standard fixed-frame three-DOF assembly flex and compatibility with cached factor.
 int mj_flexSimple(const mjModel* m, int f) {
-  if (m->flex_interp[f]) {
+  if (m->flex_interp[f] > 0) {
     return 0;
+  }
+  if (m->flex_interp[f] < 0) {
+    for (int n=m->flex_nodeadr[f]; n < m->flex_nodeadr[f]+m->flex_nodenum[f]; n++) {
+      int body = m->body_weldid[m->flex_nodebodyid[n]];
+      if (m->body_dofnum[body] && !mj_flexBodySimple(m, body)) return 0;
+    }
+    return 1;
   }
   for (int v=m->flex_vertadr[f]; v < m->flex_vertadr[f]+m->flex_vertnum[f]; v++) {
     int body = m->body_weldid[m->flex_vertbodyid[v]];
@@ -2077,6 +2043,35 @@ void mj_flexGather(const mjModel* m, mjData* d, int f, mjtNum* res, const mjtNum
 void mj_flexScatter(const mjModel* m, mjData* d, int f, mjtNum* res,
                     const mjtNum* vec, mjtNum scale) {
   flexMap(m, d, f, res, vec, scale, 1);
+}
+
+
+// Gather generalized vector directly in world coordinates of flex_node bodies.
+void mj_flexNodeGather(const mjModel* m, mjData* d, int f, mjtNum* res, const mjtNum* vec) {
+  int nadr = m->flex_nodeadr[f];
+  int nodenum = m->flex_nodenum[f];
+  for (int i=0; i < nodenum; i++) {
+    mjtNum point[3];
+    mj_flexNodePos(m, d, f, nadr + i, point);
+    mji_zero3(res + 3*i);
+    flexPointMap(m, d, m->flex_nodebodyid[nadr + i], point, res + 3*i, vec, 1, 0);
+  }
+}
+
+
+// Scatter world forces on flex_node bodies directly into generalized coordinates.
+void mj_flexNodeScatter(const mjModel* m, mjData* d, int f, mjtNum* res,
+                        const mjtNum* vec, mjtNum scale) {
+  int nadr = m->flex_nodeadr[f];
+  int nodenum = m->flex_nodenum[f];
+  for (int i=0; i < nodenum; i++) {
+    if (!vec[3*i+0] && !vec[3*i+1] && !vec[3*i+2]) {
+      continue;
+    }
+    mjtNum point[3];
+    mj_flexNodePos(m, d, f, nadr + i, point);
+    flexPointMap(m, d, m->flex_nodebodyid[nadr + i], point, res, vec + 3*i, scale, 1);
+  }
 }
 
 
@@ -2486,15 +2481,21 @@ int mj_flexHasStiffness(const mjModel* m, int f) {
   }
   const mjtNum* k = m->flex_stiffness + adr;
 
-  // standard flex: every element has stiffness if any does
+  // standard flex: element 0 has stiffness if any does
   int order = m->flex_interp[f];
   if (order == 0) {
     return k[0] != 0;
   }
 
-  // shell-mode interpolated flex (interp < 0): stiffness is allocated only when nonzero
+  // shrink-wrapped shell cage: any non-degenerate cage triangle counts (stride 21)
   if (order < 0) {
-    return 1;
+    int nelem = mj_flexCageElemNum(m, f);
+    for (int t=0; t < nelem; t++) {
+      if (k[21*t] != 0) {
+        return 1;
+      }
+    }
+    return 0;
   }
 
   // volume-mode interpolated flex: any 3D cell counts
@@ -2547,6 +2548,10 @@ int mj_effFlexStiffPossible(const mjModel* m, int f) {
   int badr = m->flex_bendingadr[f];
   if (badr < 0) {
     return 0;
+  }
+  if (m->flex_interp[f] < 0) {
+    return !mju_isZero(m->flex_bending + badr + mj_flexCageEdgeNum(m, f),
+                       mjSHELL_BEND_SIZE * mj_flexCageElemNum(m, f));
   }
   if (m->flex_dim[f] == 2 && !m->flex_interp[f]) {
     return !mju_isZero(m->flex_bending + badr + m->flex_edgenum[f],
@@ -2632,25 +2637,138 @@ static void snhProject(mjSnhHessian* hessian, const mjtNum k[24], mjtNum edgevec
 static void snhProjectedBlock(mjtNum block[9], const mjSnhHessian* hessian, int i, int j);
 
 
-// accumulate StVK element stretch Hessian blocks into offdiag (dim is compile-time 2 or 3)
-static mjALWAYS_INLINE void stretchElemHessian(mjtNum* restrict offdiag, const int* restrict fedge,
-                                               int ea, const int* restrict eelem_t,
-                                               const int* restrict vert, mjtNum edges[6][3],
-                                               const mjtNum metric[36], const mjtNum tension[6],
-                                               int dim) {
-  // vertex -> incident edge indices (ascending) in mj_stretchEdges[dim-2], with sign +1 when
+// accumulate off += u0*v0^T + u1*v1^T + u2*v2^T - tension*I (transposed when flip != 0)
+static mjALWAYS_INLINE void stretchEdgeBlock3(mjtNum* restrict off, int flip, mjtNum tension,
+                                              mjtNum4 u0, mjtNum4 v0, mjtNum4 u1, mjtNum4 v1,
+                                              mjtNum4 u2, mjtNum4 v2) {
+  mjtNum q0[4], q1[4], q2[4];
+  v4_store(q0, v0);
+  v4_store(q1, v1);
+  v4_store(q2, v2);
+  mjtNum4 c0 = v4_add(v4_add(v4_mul(u0, v4_splat(q0[0])), v4_mul(u1, v4_splat(q1[0]))),
+                      v4_mul(u2, v4_splat(q2[0])));
+  mjtNum4 c1 = v4_add(v4_add(v4_mul(u0, v4_splat(q0[1])), v4_mul(u1, v4_splat(q1[1]))),
+                      v4_mul(u2, v4_splat(q2[1])));
+  mjtNum4 c2 = v4_add(v4_add(v4_mul(u0, v4_splat(q0[2])), v4_mul(u1, v4_splat(q1[2]))),
+                      v4_mul(u2, v4_splat(q2[2])));
+  mjtNum col0[4], col1[4], col2[4];
+  v4_store(col0, c0);
+  v4_store(col1, c1);
+  v4_store(col2, c2);
+  mjtNum geo = -tension;
+  if (!flip) {
+    off[0] += col0[0] + geo; off[1] += col1[0];       off[2] += col2[0];
+    off[3] += col0[1];       off[4] += col1[1] + geo; off[5] += col2[1];
+    off[6] += col0[2];       off[7] += col1[2];       off[8] += col2[2] + geo;
+  } else {
+    off[0] += col0[0] + geo; off[1] += col0[1];       off[2] += col0[2];
+    off[3] += col1[0];       off[4] += col1[1] + geo; off[5] += col1[2];
+    off[6] += col2[0];       off[7] += col2[1];       off[8] += col2[2] + geo;
+  }
+}
+
+
+// accumulate 3D StVK tetrahedron stretch Hessian blocks directly from packed[0..20]:
+// H_ij = sum_{a in inc(i)} (2*s_{i,a}*e_a) * q_{j,a}^T - tension_e*I, where
+// q_{j,a} = sum_{b in inc(j)} s_{j,b}*M_{a,b}*e_b (18 outer products instead of 54,
+// no metric[36] unpack, compile-time edge incidence)
+static mjALWAYS_INLINE void stretchElemHessian3D(mjtNum* restrict offdiag,
+                                                 const int* restrict fedge, int ea,
+                                                 const int* restrict eelem_t,
+                                                 const int* restrict vert,
+                                                 mjtNum edges[6][3],
+                                                 const mjtNum* restrict p,
+                                                 const mjtNum tension[6]) {
+  mjtNum4 e0 = v4_load3(edges[0]), e1 = v4_load3(edges[1]), e2 = v4_load3(edges[2]);
+  mjtNum4 e3 = v4_load3(edges[3]), e4 = v4_load3(edges[4]), e5 = v4_load3(edges[5]);
+  mjtNum4 two = v4_splat(2), neg2 = v4_splat(-2);
+  mjtNum4 p2e0 = v4_mul(two, e0), n2e0 = v4_mul(neg2, e0);
+  mjtNum4 p2e1 = v4_mul(two, e1), n2e1 = v4_mul(neg2, e1);
+  mjtNum4 p2e2 = v4_mul(two, e2), n2e2 = v4_mul(neg2, e2);
+  mjtNum4 p2e3 = v4_mul(two, e3), n2e3 = v4_mul(neg2, e3);
+  mjtNum4 p2e4 = v4_mul(two, e4), n2e4 = v4_mul(neg2, e4);
+  mjtNum4 p2e5 = v4_mul(two, e5), n2e5 = v4_mul(neg2, e5);
+
+  // edge 0: (0, 1), i=0 {+0,-2,+4}, j=1 {-0,+1,+5}
+  mjtNum4 q1_0 = v4_add(v4_sub(v4_mul(v4_splat(p[1]), e1), v4_mul(v4_splat(p[0]), e0)),
+                        v4_mul(v4_splat(p[5]), e5));
+  mjtNum4 q1_2 = v4_add(v4_sub(v4_mul(v4_splat(p[7]), e1), v4_mul(v4_splat(p[2]), e0)),
+                        v4_mul(v4_splat(p[14]), e5));
+  mjtNum4 q1_4 = v4_add(v4_sub(v4_mul(v4_splat(p[9]), e1), v4_mul(v4_splat(p[4]), e0)),
+                        v4_mul(v4_splat(p[19]), e5));
+  int id0 = eelem_t[0];
+  stretchEdgeBlock3(offdiag + 9*id0, fedge[2*(ea+id0)] != vert[0], tension[0],
+                    p2e0, q1_0, n2e2, q1_2, p2e4, q1_4);
+
+  // edge 1: (1, 2), i=1 {-0,+1,+5}, j=2 {-1,+2,+3}
+  mjtNum4 q2_0 = v4_add(v4_sub(v4_mul(v4_splat(p[2]), e2), v4_mul(v4_splat(p[1]), e1)),
+                        v4_mul(v4_splat(p[3]), e3));
+  mjtNum4 q2_1 = v4_add(v4_sub(v4_mul(v4_splat(p[7]), e2), v4_mul(v4_splat(p[6]), e1)),
+                        v4_mul(v4_splat(p[8]), e3));
+  mjtNum4 q2_5 = v4_add(v4_sub(v4_mul(v4_splat(p[14]), e2), v4_mul(v4_splat(p[10]), e1)),
+                        v4_mul(v4_splat(p[17]), e3));
+  int id1 = eelem_t[1];
+  stretchEdgeBlock3(offdiag + 9*id1, fedge[2*(ea+id1)] != vert[1], tension[1],
+                    n2e0, q2_0, p2e1, q2_1, p2e5, q2_5);
+
+  // edge 2: (2, 0), i=2 {-1,+2,+3}, j=0 {+0,-2,+4}
+  mjtNum4 q0_1 = v4_add(v4_sub(v4_mul(v4_splat(p[1]), e0), v4_mul(v4_splat(p[7]), e2)),
+                        v4_mul(v4_splat(p[9]), e4));
+  mjtNum4 q0_2 = v4_add(v4_sub(v4_mul(v4_splat(p[2]), e0), v4_mul(v4_splat(p[11]), e2)),
+                        v4_mul(v4_splat(p[13]), e4));
+  mjtNum4 q0_3 = v4_add(v4_sub(v4_mul(v4_splat(p[3]), e0), v4_mul(v4_splat(p[12]), e2)),
+                        v4_mul(v4_splat(p[16]), e4));
+  int id2 = eelem_t[2];
+  stretchEdgeBlock3(offdiag + 9*id2, fedge[2*(ea+id2)] != vert[2], tension[2],
+                    n2e1, q0_1, p2e2, q0_2, p2e3, q0_3);
+
+  // shared vertex j=3: inc(3) = {-3,-4,-5}; r3_a = -q_{3,a} = M_{a,3}*e3 + M_{a,4}*e4 + M_{a,5}*e5
+  mjtNum4 r3_0 = v4_add(v4_add(v4_mul(v4_splat(p[3]), e3), v4_mul(v4_splat(p[4]), e4)),
+                        v4_mul(v4_splat(p[5]), e5));
+  mjtNum4 r3_1 = v4_add(v4_add(v4_mul(v4_splat(p[8]), e3), v4_mul(v4_splat(p[9]), e4)),
+                        v4_mul(v4_splat(p[10]), e5));
+  mjtNum4 r3_2 = v4_add(v4_add(v4_mul(v4_splat(p[12]), e3), v4_mul(v4_splat(p[13]), e4)),
+                        v4_mul(v4_splat(p[14]), e5));
+  mjtNum4 r3_3 = v4_add(v4_add(v4_mul(v4_splat(p[15]), e3), v4_mul(v4_splat(p[16]), e4)),
+                        v4_mul(v4_splat(p[17]), e5));
+  mjtNum4 r3_4 = v4_add(v4_add(v4_mul(v4_splat(p[16]), e3), v4_mul(v4_splat(p[18]), e4)),
+                        v4_mul(v4_splat(p[19]), e5));
+  mjtNum4 r3_5 = v4_add(v4_add(v4_mul(v4_splat(p[17]), e3), v4_mul(v4_splat(p[19]), e4)),
+                        v4_mul(v4_splat(p[20]), e5));
+
+  // edge 3: (2, 3), i=2 {-1,+2,+3}, q3 = -r3 => signs {+1,-2,-3}
+  int id3 = eelem_t[3];
+  stretchEdgeBlock3(offdiag + 9*id3, fedge[2*(ea+id3)] != vert[2], tension[3],
+                    p2e1, r3_1, n2e2, r3_2, n2e3, r3_3);
+
+  // edge 4: (0, 3), i=0 {+0,-2,+4}, q3 = -r3 => signs {-0,+2,-4}
+  int id4 = eelem_t[4];
+  stretchEdgeBlock3(offdiag + 9*id4, fedge[2*(ea+id4)] != vert[0], tension[4],
+                    n2e0, r3_0, p2e2, r3_2, n2e4, r3_4);
+
+  // edge 5: (1, 3), i=1 {-0,+1,+5}, q3 = -r3 => signs {+0,-1,-5}
+  int id5 = eelem_t[5];
+  stretchEdgeBlock3(offdiag + 9*id5, fedge[2*(ea+id5)] != vert[1], tension[5],
+                    p2e0, r3_0, n2e1, r3_1, n2e5, r3_5);
+}
+
+
+// accumulate 2D StVK element stretch Hessian blocks into offdiag
+static mjALWAYS_INLINE void stretchElemHessian2D(mjtNum* restrict offdiag,
+                                                 const int* restrict fedge, int ea,
+                                                 const int* restrict eelem_t,
+                                                 const int* restrict vert, mjtNum edges[3][3],
+                                                 const mjtNum metric[9], const mjtNum tension[3]) {
+  // vertex -> incident edge indices (ascending) in mj_stretchEdges[0], with sign +1 when
   // the vertex is edge[a][0] and -1 when edge[a][1]
   static const int inc2_e[3][2] = {{1, 2}, {0, 2}, {0, 1}};
   static const mjtNum inc2_s[3][2] = {{-1, 1}, {1, -1}, {-1, 1}};
-  static const int inc3_e[4][3] = {{0, 2, 4}, {0, 1, 5}, {1, 2, 3}, {3, 4, 5}};
-  static const mjtNum inc3_s[4][3] = {{1, -1, 1}, {-1, 1, 1}, {-1, 1, 1}, {-1, -1, -1}};
-  const int nedge = (dim == 2) ? 3 : 6;
-  const int (*edge)[2] = mj_stretchEdges[dim-2];
-  mjtNum4 e4[6];
-  for (int e=0; e < nedge; e++) {
+  const int (*edge)[2] = mj_stretchEdges[0];
+  mjtNum4 e4[3];
+  for (int e=0; e < 3; e++) {
     e4[e] = v4_load3(edges[e]);
   }
-  for (int e=0; e < nedge; e++) {
+  for (int e=0; e < 3; e++) {
     int i = edge[e][0], j = edge[e][1];
     int id = eelem_t[e];
     if (fedge[2*(ea+id)] != vert[i]) {
@@ -2658,17 +2776,17 @@ static mjALWAYS_INLINE void stretchElemHessian(mjtNum* restrict offdiag, const i
       i = j;
       j = swap;
     }
-    const int* ie = (dim == 2) ? inc2_e[i] : inc3_e[i];
-    const mjtNum* is = (dim == 2) ? inc2_s[i] : inc3_s[i];
-    const int* je = (dim == 2) ? inc2_e[j] : inc3_e[j];
-    const mjtNum* js = (dim == 2) ? inc2_s[j] : inc3_s[j];
+    const int* ie = inc2_e[i];
+    const mjtNum* is = inc2_s[i];
+    const int* je = inc2_e[j];
+    const mjtNum* js = inc2_s[j];
     mjtNum4 c0 = v4_splat(0), c1 = v4_splat(0), c2 = v4_splat(0);
-    for (int ia=0; ia < dim; ia++) {
+    for (int ia=0; ia < 2; ia++) {
       int a = ie[ia];
       mjtNum sa2 = 2 * is[ia];
       mjtNum4 ea4 = e4[a];
-      const mjtNum* ma = metric + nedge*a;
-      for (int ib=0; ib < dim; ib++) {
+      const mjtNum* ma = metric + 3*a;
+      for (int ib=0; ib < 2; ib++) {
         int b = je[ib];
         mjtNum w = (sa2 * js[ib]) * ma[b];
         mjtNum4 wea = v4_mul(v4_splat(w), ea4);
@@ -2720,22 +2838,36 @@ void mj_flexHessian(const mjModel* m, mjData* d, int f) {
                           d->plastic + m->flex_plasticadr[f] : NULL;
 
   int nelem = m->flex_elemnum[f];
+  int nedgenum = m->flex_edgenum[f];
+
+  // precompute L^2 - L0^2 once per unique edge (shared by ~5 elements in 3D tet meshes)
+  mj_markStack(d);
+  mjtNum* edge_dsq = nedgenum > 0 ? mjSTACKALLOC(d, nedgenum, mjtNum) : NULL;
+  for (int e=0; e < nedgenum; e++) {
+    edge_dsq[e] = length[e]*length[e] - rest[e]*rest[e];
+  }
+
   if (snh) {
     for (int t=0; t < nelem; t++) {
       const int* vert = elem + 4*t;
       const mjtNum* packed = k + 24*t;
       const mjtNum* eplastic = plastic ? plastic + 6*t : NULL;
+      const int* te = eelem + 6*t;
       mjtNum edges[6][3], elongation[6];
       mjSnhHessian projected;
       mj_stretchEdgeVectors(edges, xpos, vert, 3);
-      mj_stretchElongation(elongation, eelem + 6*t, length, rest, eplastic, 6);
+      if (eplastic) {
+        for (int e=0; e < 6; e++) elongation[e] = edge_dsq[te[e]] - eplastic[e];
+      } else {
+        for (int e=0; e < 6; e++) elongation[e] = edge_dsq[te[e]];
+      }
       snhProject(&projected, packed, edges, elongation, m->flex_vert0 + 3*va, vert,
                  m->flex_size + 3*f);
       // assemble one block per edge, oriented from its first endpoint to its second
       // the opposite block is its transpose by Hessian symmetry
       for (int e=0; e < 6; e++) {
         int i = edge[e][0], j = edge[e][1];
-        int id = eelem[6*t+e];
+        int id = te[e];
         const int* endpoints = m->flex_edge + 2*(ea+id);
         if (endpoints[0] != vert[i]) {
           int swap = i;
@@ -2750,22 +2882,45 @@ void mj_flexHessian(const mjModel* m, mjData* d, int f) {
   } else if (dim == 3) {
     for (int t=0; t < nelem; t++) {
       const int* vert = elem + 4*t;
+      const mjtNum* packed = k + 24*t;
       const mjtNum* eplastic = plastic ? plastic + 6*t : NULL;
-      mjtNum edges[6][3], metric[36], tension[6];
+      const int* te = eelem + 6*t;
+      mjtNum edges[6][3], elongation[6], tension[6];
       mj_stretchEdgeVectors(edges, xpos, vert, 3);
-      mj_stretchStiffness(metric, tension, k + 24*t, eelem + 6*t, length, rest, eplastic, 6);
-      stretchElemHessian(offdiag, m->flex_edge, ea, eelem + 6*t, vert, edges, metric, tension, 3);
+      if (eplastic) {
+        for (int e=0; e < 6; e++) elongation[e] = edge_dsq[te[e]] - eplastic[e];
+      } else {
+        for (int e=0; e < 6; e++) elongation[e] = edge_dsq[te[e]];
+      }
+      mj_stretchTension6(tension, packed, elongation);
+      for (int e=0; e < 6; e++) {
+        tension[e] = mju_max(tension[e], 0);
+      }
+      stretchElemHessian3D(offdiag, m->flex_edge, ea, te, vert, edges, packed, tension);
     }
   } else {
     for (int t=0; t < nelem; t++) {
       const int* vert = elem + 3*t;
+      const mjtNum* packed = k + 21*t;
       const mjtNum* eplastic = plastic ? plastic + 3*t : NULL;
-      mjtNum edges[6][3], metric[36], tension[6];
+      const int* te = eelem + 3*t;
+      mjtNum edges[6][3], elongation[3], metric[36], tension[6];
       mj_stretchEdgeVectors(edges, xpos, vert, 2);
-      mj_stretchStiffness(metric, tension, k + 21*t, eelem + 3*t, length, rest, eplastic, 3);
-      stretchElemHessian(offdiag, m->flex_edge, ea, eelem + 3*t, vert, edges, metric, tension, 2);
+      if (eplastic) {
+        for (int e=0; e < 3; e++) elongation[e] = edge_dsq[te[e]] - eplastic[e];
+      } else {
+        for (int e=0; e < 3; e++) elongation[e] = edge_dsq[te[e]];
+      }
+      mj_stretchMetric(metric, packed, 3);
+      mj_stretchTension3(tension, packed, elongation);
+      for (int e=0; e < 3; e++) {
+        tension[e] = mju_max(tension[e], 0);
+      }
+      stretchElemHessian2D(offdiag, m->flex_edge, ea, te, vert, edges, metric, tension);
     }
   }
+
+  mj_freeStack(d);
 
   // translation invariance gives H_ii = -sum_{j != i} H_ij
   // pack each symmetric diagonal block as (00, 01, 02, 11, 12, 22)
@@ -2800,6 +2955,305 @@ void mj_flexHessianMul(const mjModel* m, const mjData* d, int f, mjtNum* res,
   }
   for (int e=0; e < m->flex_edgenum[f]; e++) {
     const int* v = m->flex_edge + 2*(ea+e);
+    const mjtNum* a = offdiag + 9*e;
+    const mjtNum* x = vec + 3*v[0];
+    const mjtNum* y = vec + 3*v[1];
+    for (int r=0; r < 3; r++) {
+      res[3*v[0]+r] += scale*(a[3*r]*y[0] + a[3*r+1]*y[1] + a[3*r+2]*y[2]);
+      res[3*v[1]+r] += scale*(a[r]*x[0] + a[3+r]*x[1] + a[6+r]*x[2]);
+    }
+  }
+}
+
+
+// number of coarse surface quads on a shell cage flex (flex_interp < 0)
+int mj_flexCageQuadNum(const mjModel* m, int f) {
+  if (m->flex_interp[f] >= 0) {
+    return 0;
+  }
+  int cx = m->flex_cellnum[3*f+0];
+  int cy = m->flex_cellnum[3*f+1];
+  int cz = m->flex_cellnum[3*f+2];
+  return 2 * (cx*cy + cy*cz + cx*cz);
+}
+
+
+// number of coarse triangles on a shell cage flex (2*Q)
+int mj_flexCageElemNum(const mjModel* m, int f) {
+  return 2 * mj_flexCageQuadNum(m, f);
+}
+
+
+// number of coarse edges on a shell cage flex (3*Q)
+int mj_flexCageEdgeNum(const mjModel* m, int f) {
+  return 3 * mj_flexCageQuadNum(m, f);
+}
+
+
+// canonical boundary node index on an (nx, ny, nz) box surface (matches BuildBoxSurfaceQuads)
+static int boxSurfaceNodeId(int nx, int ny, int nz, int gi, int gj, int gk) {
+  int slice0 = ny * nz;
+  if (gi == 0) {
+    return gj * nz + gk;
+  }
+  int mid_slice = 2 * (ny + nz - 2);
+  if (gi == nx - 1) {
+    return slice0 + (nx - 2) * mid_slice + gj * nz + gk;
+  }
+  int base = slice0 + (gi - 1) * mid_slice;
+  if (gj == 0) {
+    return base + gk;
+  }
+  if (gj == ny - 1) {
+    return base + nz + 2 * (ny - 2) + gk;
+  }
+  return base + nz + 2 * (gj - 1) + (gk == nz - 1 ? 1 : 0);
+}
+
+
+// add one cage triangle (v0, v1, v2) to output arrays and edge adjacency table
+static void cageEmitTri(int t, int v0, int v1, int v2,
+                        int* elem, int* elemedge, int* edge, int* edgeflap,
+                        int* adj_cnt, int* adj_to, int* adj_id, int* nedge) {
+  static const int local_edge[3][2] = {{1, 2}, {2, 0}, {0, 1}};
+  int v[3] = {v0, v1, v2};
+  if (elem) {
+    elem[3*t+0] = v0;
+    elem[3*t+1] = v1;
+    elem[3*t+2] = v2;
+  }
+  if (!elemedge && !edge && !edgeflap) {
+    return;
+  }
+  for (int e=0; e < 3; e++) {
+    int a = v[local_edge[e][0]];
+    int b = v[local_edge[e][1]];
+    int u = a < b ? a : b;
+    int w = a < b ? b : a;
+    int opp = v[e];
+    int cnt = adj_cnt[u];
+    int eid = -1;
+    for (int k=0; k < cnt; k++) {
+      if (adj_to[8*u+k] == w) {
+        eid = adj_id[8*u+k];
+        break;
+      }
+    }
+    if (eid < 0) {
+      eid = (*nedge)++;
+      adj_to[8*u+cnt] = w;
+      adj_id[8*u+cnt] = eid;
+      adj_cnt[u] = cnt + 1;
+      if (edge) {
+        edge[2*eid+0] = u;
+        edge[2*eid+1] = w;
+      }
+      if (edgeflap) {
+        edgeflap[2*eid+0] = opp;
+        edgeflap[2*eid+1] = -1;
+      }
+    } else if (edgeflap) {
+      edgeflap[2*eid+1] = opp;
+    }
+    if (elemedge) {
+      elemedge[3*t+e] = eid;
+    }
+  }
+}
+
+
+// emit 2 triangles for quad qi = (q0, q1, q2, q3) using per-quad diagonal split flag
+static void cageEmitQuad(int qi, int q0, int q1, int q2, int q3, const mjtBool* diag,
+                         int* elem, int* elemedge, int* edge, int* edgeflap,
+                         int* adj_cnt, int* adj_to, int* adj_id, int* nedge) {
+  if (!diag || !diag[qi]) {
+    cageEmitTri(2*qi+0, q0, q1, q2, elem, elemedge, edge, edgeflap, adj_cnt, adj_to, adj_id, nedge);
+    cageEmitTri(2*qi+1, q0, q2, q3, elem, elemedge, edge, edgeflap, adj_cnt, adj_to, adj_id, nedge);
+  } else {
+    cageEmitTri(2*qi+0, q0, q1, q3, elem, elemedge, edge, edgeflap, adj_cnt, adj_to, adj_id, nedge);
+    cageEmitTri(2*qi+1, q1, q2, q3, elem, elemedge, edge, edgeflap, adj_cnt, adj_to, adj_id, nedge);
+  }
+}
+
+
+// reconstruct coarse shell cage topology from cellnum (cx, cy, cz) and per-quad diagonal flags
+void mj_flexCageTopo(const int cellnum[3], const mjtBool* diag,
+                     int* elem, int* elemedge, int* edge, int* edgeflap,
+                     int* scratch) {
+  int cx = cellnum[0], cy = cellnum[1], cz = cellnum[2];
+  if (cx < 1 || cy < 1 || cz < 1) {
+    return;
+  }
+  int nx = cx + 1, ny = cy + 1, nz = cz + 1;
+  int nq = 2 * (cx*cy + cy*cz + cx*cz);
+  int nn = nq + 2;
+  int* adj_cnt = NULL;
+  int* adj_to = NULL;
+  int* adj_id = NULL;
+  if (elemedge || edge || edgeflap) {
+    adj_cnt = scratch;
+    adj_to = scratch + nn;
+    adj_id = scratch + 9*nn;
+    memset(adj_cnt, 0, nn*sizeof(int));
+  }
+  int qi = 0, nedge = 0;
+  // x = 0 (-x outward) and x = nx - 1 (+x outward)
+  for (int j=0; j < cy; j++) {
+    for (int k=0; k < cz; k++) {
+      cageEmitQuad(qi++,
+                   boxSurfaceNodeId(nx, ny, nz, 0, j, k),
+                   boxSurfaceNodeId(nx, ny, nz, 0, j, k+1),
+                   boxSurfaceNodeId(nx, ny, nz, 0, j+1, k+1),
+                   boxSurfaceNodeId(nx, ny, nz, 0, j+1, k),
+                   diag, elem, elemedge, edge, edgeflap, adj_cnt, adj_to, adj_id, &nedge);
+      cageEmitQuad(qi++,
+                   boxSurfaceNodeId(nx, ny, nz, nx-1, j, k),
+                   boxSurfaceNodeId(nx, ny, nz, nx-1, j+1, k),
+                   boxSurfaceNodeId(nx, ny, nz, nx-1, j+1, k+1),
+                   boxSurfaceNodeId(nx, ny, nz, nx-1, j, k+1),
+                   diag, elem, elemedge, edge, edgeflap, adj_cnt, adj_to, adj_id, &nedge);
+    }
+  }
+  // y = 0 (-y outward) and y = ny - 1 (+y outward)
+  for (int i=0; i < cx; i++) {
+    for (int k=0; k < cz; k++) {
+      cageEmitQuad(qi++,
+                   boxSurfaceNodeId(nx, ny, nz, i, 0, k),
+                   boxSurfaceNodeId(nx, ny, nz, i+1, 0, k),
+                   boxSurfaceNodeId(nx, ny, nz, i+1, 0, k+1),
+                   boxSurfaceNodeId(nx, ny, nz, i, 0, k+1),
+                   diag, elem, elemedge, edge, edgeflap, adj_cnt, adj_to, adj_id, &nedge);
+      cageEmitQuad(qi++,
+                   boxSurfaceNodeId(nx, ny, nz, i, ny-1, k),
+                   boxSurfaceNodeId(nx, ny, nz, i, ny-1, k+1),
+                   boxSurfaceNodeId(nx, ny, nz, i+1, ny-1, k+1),
+                   boxSurfaceNodeId(nx, ny, nz, i+1, ny-1, k),
+                   diag, elem, elemedge, edge, edgeflap, adj_cnt, adj_to, adj_id, &nedge);
+    }
+  }
+  // z = 0 (-z outward) and z = nz - 1 (+z outward)
+  for (int i=0; i < cx; i++) {
+    for (int j=0; j < cy; j++) {
+      cageEmitQuad(qi++,
+                   boxSurfaceNodeId(nx, ny, nz, i, j, 0),
+                   boxSurfaceNodeId(nx, ny, nz, i, j+1, 0),
+                   boxSurfaceNodeId(nx, ny, nz, i+1, j+1, 0),
+                   boxSurfaceNodeId(nx, ny, nz, i+1, j, 0),
+                   diag, elem, elemedge, edge, edgeflap, adj_cnt, adj_to, adj_id, &nedge);
+      cageEmitQuad(qi++,
+                   boxSurfaceNodeId(nx, ny, nz, i, j, nz-1),
+                   boxSurfaceNodeId(nx, ny, nz, i+1, j, nz-1),
+                   boxSurfaceNodeId(nx, ny, nz, i+1, j+1, nz-1),
+                   boxSurfaceNodeId(nx, ny, nz, i, j+1, nz-1),
+                   diag, elem, elemedge, edge, edgeflap, adj_cnt, adj_to, adj_id, &nedge);
+    }
+  }
+}
+
+
+// stack-allocate and reconstruct requested shell cage topology arrays for flex f on d's stack
+void mj_flexCageTopoStack(const mjModel* m, mjData* d, int f,
+                          int** elem, int** elemedge, int** edge, int** edgeflap) {
+  int nce = mj_flexCageElemNum(m, f);
+  int ncg = mj_flexCageEdgeNum(m, f);
+  int nn = m->flex_nodenum[f];
+  int* el = elem ? mjSTACKALLOC(d, 3*nce, int) : NULL;
+  int* ee = elemedge ? mjSTACKALLOC(d, 3*nce, int) : NULL;
+  int* eg = edge ? mjSTACKALLOC(d, 2*ncg, int) : NULL;
+  int* ef = edgeflap ? mjSTACKALLOC(d, 2*ncg, int) : NULL;
+  if (elem) *elem = el;
+  if (elemedge) *elemedge = ee;
+  if (edge) *edge = eg;
+  if (edgeflap) *edgeflap = ef;
+  const mjtBool* diag = m->flex_cagediag + m->flex_celladr[f];
+  if (ee || eg || ef) {
+    mj_markStack(d);
+    int* scratch = mjSTACKALLOC(d, 17*nn, int);
+    mj_flexCageTopo(m->flex_cellnum + 3*f, diag, el, ee, eg, ef, scratch);
+    mj_freeStack(d);
+  } else {
+    mj_flexCageTopo(m->flex_cellnum + 3*f, diag, el, NULL, NULL, NULL, NULL);
+  }
+}
+
+
+// compute rest edge lengths of a shell cage flex from m->flex_node0 (length: nedge)
+void mj_flexCageEdgeLen0(const mjModel* m, int f, const int* edge, int nedge, mjtNum* len0) {
+  const mjtNum* node0 = m->flex_node0 + 3*m->flex_nodeadr[f];
+  for (int e=0; e < nedge; e++) {
+    len0[e] = mju_dist3(node0 + 3*edge[2*e+0], node0 + 3*edge[2*e+1]);
+  }
+}
+
+
+// assemble the unscaled Cartesian stretch Hessian of a shrink-wrapped shell cage (flex_interp < 0);
+// d may be NULL to ignore plastic strain (e.g. rest-state evaluation)
+void mj_flexCageHessian(const mjModel* m, const mjData* d, int f, const mjtNum* xpos,
+                        const int* elem, const int* elemedge, const int* edge,
+                        const mjtNum* rest, mjtNum* diagonal, mjtNum* offdiag) {
+  int nnode = m->flex_nodenum[f];
+  int nce = mj_flexCageElemNum(m, f);
+  int ncg = mj_flexCageEdgeNum(m, f);
+
+  mju_zero(diagonal, 6*nnode);
+  mju_zero(offdiag, 9*ncg);
+
+  const mjtNum* k = m->flex_stiffness + m->flex_stiffnessadr[f];
+  const mjtNum* plastic = d && m->flex_plasticadr[f] >= 0 && (m->flex_plasticmode[f] & 2) ?
+                          d->plastic + m->flex_plasticadr[f] : NULL;
+
+  // compute current edge lengths on the fly per triangle (no mjData array needed)
+  for (int t=0; t < nce; t++) {
+    const int* vert = elem + 3*t;
+    const int* te = elemedge + 3*t;
+    const mjtNum* packed = k + 21*t;
+    const mjtNum* eplastic = plastic ? plastic + 3*t : NULL;
+    mjtNum edges[6][3], elongation[3], metric[36], tension[6];
+    mj_stretchEdgeVectors(edges, xpos, vert, 2);
+    for (int e=0; e < 3; e++) {
+      mjtNum l0 = rest[te[e]];
+      elongation[e] = mju_dot3(edges[e], edges[e]) - l0*l0;
+      if (eplastic) {
+        elongation[e] -= eplastic[e];
+      }
+    }
+    mj_stretchMetric(metric, packed, 3);
+    mj_stretchTension3(tension, packed, elongation);
+    for (int e=0; e < 3; e++) {
+      tension[e] = mju_max(tension[e], 0);
+    }
+    stretchElemHessian2D(offdiag, edge, 0, te, vert, edges, metric, tension);
+  }
+
+  for (int e=0; e < ncg; e++) {
+    const int* vert = edge + 2*e;
+    const mjtNum* block = offdiag + 9*e;
+    int id = 0;
+    for (int r=0; r < 3; r++) {
+      for (int c=r; c < 3; c++) {
+        diagonal[6*vert[0]+id] -= block[3*r+c];
+        diagonal[6*vert[1]+id] -= block[3*c+r];
+        id++;
+      }
+    }
+  }
+}
+
+
+// add scale * cage Hessian * vec to res (flex-local Cartesian node order)
+void mj_flexCageHessianMul(const mjModel* m, int f, const int* edge, int nedge,
+                           const mjtNum* diagonal, const mjtNum* offdiag,
+                           mjtNum* res, const mjtNum* vec, mjtNum scale) {
+  int nnode = m->flex_nodenum[f];
+  for (int v=0; v < nnode; v++) {
+    const mjtNum* a = diagonal + 6*v;
+    const mjtNum* x = vec + 3*v;
+    res[3*v]   += scale*(a[0]*x[0] + a[1]*x[1] + a[2]*x[2]);
+    res[3*v+1] += scale*(a[1]*x[0] + a[3]*x[1] + a[4]*x[2]);
+    res[3*v+2] += scale*(a[2]*x[0] + a[4]*x[1] + a[5]*x[2]);
+  }
+  for (int e=0; e < nedge; e++) {
+    const int* v = edge + 2*e;
     const mjtNum* a = offdiag + 9*e;
     const mjtNum* x = vec + 3*v[0];
     const mjtNum* y = vec + 3*v[1];
@@ -3295,6 +3749,70 @@ static void rodAnyNormal(const mjtNum t[3], mjtNum u[3], mjtNum v[3]) {
 }
 
 
+// propagate qpos0 reference Bishop frame along a 1D DER rod chain: computes edge-0 local frame
+// (frame_loc, u_loc, v_loc), optional per-edge qpos0 frames (t_ref, u_ref, 3*nedge each), and
+// optional reference curvatures om0 (2*nhinge); returns 0 if any reference edge is degenerate
+static int rodChainRefFrame(const mjModel* m, int f, const mjtNum* b, const int* v_chain,
+                            int nhinge, int propagate, int compute_om0, mjtNum* xpos0,
+                            mjtNum frame_loc[9], mjtNum u_loc[3], mjtNum v_loc[3],
+                            mjtNum* t_ref, mjtNum* u_ref, mjtNum* om0) {
+  int va = m->flex_vertadr[f];
+  int b0 = m->flex_vertbodyid[va + v_chain[0]];
+  int nvert_ref = propagate ? (nhinge + 2) : 2;
+  mjtNum p0_b0[3], q0_b0[4], R0_0[9];
+  rodBodyPose0(m, b0, p0_b0, q0_b0);
+  mji_quat2Mat(R0_0, q0_b0);
+  for (int k = 0; k < nvert_ref; k++) {
+    mjtNum qk[4];
+    rodVertPos0(m, va + v_chain[k], xpos0 + 3*k, qk);
+  }
+
+  mjtNum e0_ref[3];
+  mju_zero(frame_loc, 9);
+  mju_sub3(e0_ref, xpos0 + 3, xpos0);
+  mji_mulMatTVec3(frame_loc, R0_0, e0_ref);
+  if (mju_normalize3(frame_loc) < mjMINVAL) {
+    return 0;
+  }
+  mju_makeFrame(frame_loc);
+  mjtNum psi0 = (b[1 + 9] < 0) ? 0.5*mjPI : 0;
+  mjtNum c0 = mju_cos(psi0), s0 = mju_sin(psi0);
+  for (int c = 0; c < 3; c++) {
+    u_loc[c] = c0*frame_loc[3 + c] + s0*frame_loc[6 + c];
+    v_loc[c] = -s0*frame_loc[3 + c] + c0*frame_loc[6 + c];
+  }
+
+  mjtNum t_cur[3], u_cur[3], v_cur[3];
+  mji_mulMatVec3(t_cur, R0_0, frame_loc);
+  mji_mulMatVec3(u_cur, R0_0, u_loc);
+  mji_mulMatVec3(v_cur, R0_0, v_loc);
+  if (t_ref) mji_copy3(t_ref, t_cur);
+  if (u_ref) mji_copy3(u_ref, u_cur);
+  if (om0) mju_zero(om0, 2*nhinge);
+
+  for (int h = 0; propagate && h < nhinge; h++) {
+    if (compute_om0 && om0 && b[1 + mjROD_HINGE_SIZE*h + 6] > 0) {
+      mjtNum kb_ref[3];
+      if (mj_rodHinge(xpos0 + 3*h, xpos0 + 3*(h+1), xpos0 + 3*(h+2), kb_ref, NULL)) {
+        om0[2*h + 0] = mju_dot3(kb_ref, u_cur);
+        om0[2*h + 1] = mju_dot3(kb_ref, v_cur);
+      }
+    }
+    mjtNum t_nxt[3], u_nxt[3];
+    mju_sub3(t_nxt, xpos0 + 3*(h+2), xpos0 + 3*(h+1));
+    if (mju_normalize3(t_nxt) < mjMINVAL ||
+        !rodParallelTransport(t_cur, t_nxt, u_cur, u_nxt, v_cur)) {
+      return 0;
+    }
+    mji_copy3(t_cur, t_nxt);
+    mji_copy3(u_cur, u_nxt);
+    if (t_ref) mji_copy3(t_ref + 3*(h+1), t_cur);
+    if (u_ref) mji_copy3(u_ref + 3*(h+1), u_cur);
+  }
+  return 1;
+}
+
+
 // evaluate a 1D DER rod chain of single hinges with time-parallel reference directors and per-edge
 // twist hinge DOFs; returns 1 if handled
 static int rodChain(const mjModel* m, const mjData* d, mjData* d_stack, int f, mjtNum* energy_out,
@@ -3341,6 +3859,10 @@ static int rodChain(const mjModel* m, const mjData* d, mjData* d_stack, int f, m
   if ((int)last_hinge[1] == (int)b[1 + 0] || (int)last_hinge[2] == (int)b[1 + 0]) {
     return 0;
   }
+  int has_twist = mj_rodHasTwist(m, f);
+  if (!has_twist && !elem_mat_out) {
+    return 0;
+  }
   if (!any_aniso && !any_twist_jnt && !elem_mat_out) {
     return 0;
   }
@@ -3385,62 +3907,20 @@ static int rodChain(const mjModel* m, const mjData* d, mjData* d_stack, int f, m
   v_chain[nhinge]     = (int)b[1 + mjROD_HINGE_SIZE*(nhinge - 1) + 1];
   v_chain[nhinge + 1] = (int)b[1 + mjROD_HINGE_SIZE*(nhinge - 1) + 2];
 
-  // reference vertex positions in qpos0 world coordinates (vertices past the first edge only when a
-  // curved reference or a clamped tail needs the reference Bishop frame along the chain)
+  // reference Bishop frame and curvatures om0 along reference edges in qpos0 coordinates
   mjtNum* xpos0 = ptr; ptr += 3*nvert_ref;
-  mjtNum p0_b0[3], q0_b0[4], R0_0[9];
-  rodBodyPose0(m, b0, p0_b0, q0_b0);
-  mji_quat2Mat(R0_0, q0_b0);
-  for (int k = 0; k < nvert_ref; k++) {
-    mjtNum qk[4];
-    rodVertPos0(m, va + v_chain[k], xpos0 + 3*k, qk);
-  }
-
-  // initial reference frame (t0_ref, u0_ref, v0_ref) on edge 0
-  mjtNum e0_ref[3], frame_loc[9] = {0}, t0_ref[3], u0_ref[3], v0_ref[3];
-  mju_sub3(e0_ref, xpos0 + 3, xpos0);
-  mji_mulMatTVec3(frame_loc, R0_0, e0_ref);
-  if (mju_normalize3(frame_loc) < mjMINVAL) {
+  mjtNum* om0 = ptr; ptr += 2*nhinge;
+  mjtNum* t_ref = ptr; ptr += 3*nedge;
+  mjtNum* u_ref = ptr; ptr += 3*nedge;
+  mjtNum frame_loc[9], u_loc[3], v_loc[3], t0_ref[3], u0_ref[3], v0_ref[3];
+  if (!rodChainRefFrame(m, f, b, v_chain, nhinge, need_ref_chain, need_eval,
+                        xpos0, frame_loc, u_loc, v_loc, t_ref, u_ref, om0)) {
     mjROD_FREE();
     return 0;
-  }
-  mju_makeFrame(frame_loc);
-  mjtNum psi0 = (b[1 + 9] < 0) ? 0.5*mjPI : 0;
-  mjtNum c0 = mju_cos(psi0), s0 = mju_sin(psi0);
-  mjtNum u_loc[3], v_loc[3];
-  for (int c = 0; c < 3; c++) {
-    u_loc[c] = c0*frame_loc[3 + c] + s0*frame_loc[6 + c];
-    v_loc[c] = -s0*frame_loc[3 + c] + c0*frame_loc[6 + c];
   }
   mji_mulMatVec3(t0_ref, d->xmat + 9*b0, frame_loc);
   mji_mulMatVec3(u0_ref, d->xmat + 9*b0, u_loc);
   mji_mulMatVec3(v0_ref, d->xmat + 9*b0, v_loc);
-
-  // propagate reference Bishop frame along reference edges to get om0 and (t_ref, u_ref) per edge
-  mjtNum* om0 = ptr; ptr += 2*nhinge;
-  mju_zero(om0, 2*nhinge);
-  mjtNum* t_ref = ptr; ptr += 3*nedge;
-  mjtNum* u_ref = ptr; ptr += 3*nedge;
-  mjtNum v_prev_ref[3];
-  mji_mulMatVec3(t_ref, R0_0, frame_loc);
-  mji_mulMatVec3(u_ref, R0_0, u_loc);
-  mji_mulMatVec3(v_prev_ref, R0_0, v_loc);
-  for (int h = 0; need_ref_chain && h < nhinge; h++) {
-    if (need_eval && b[1 + mjROD_HINGE_SIZE*h + 6] > 0) {
-      mjtNum kb_ref[3];
-      if (mj_rodHinge(xpos0 + 3*h, xpos0 + 3*(h+1), xpos0 + 3*(h+2), kb_ref, NULL)) {
-        om0[2*h + 0] = mju_dot3(kb_ref, u_ref + 3*h);
-        om0[2*h + 1] = mju_dot3(kb_ref, v_prev_ref);
-      }
-    }
-    mjtNum* t_next_ref = t_ref + 3*(h+1);
-    mju_sub3(t_next_ref, xpos0 + 3*(h+2), xpos0 + 3*(h+1));
-    if (mju_normalize3(t_next_ref) < mjMINVAL ||
-        !rodParallelTransport(t_ref + 3*h, t_next_ref, u_ref + 3*h, u_ref + 3*(h+1), v_prev_ref)) {
-      mjROD_FREE();
-      return 0;
-    }
-  }
 
   // clamped tail: the reference frame of the last edge rotates with its body, like the root's
   mjtNum tT_ref[3] = {0, 0, 0}, uT_ref[3] = {0, 0, 0};
@@ -3470,7 +3950,7 @@ static int rodChain(const mjModel* m, const mjData* d, mjData* d_stack, int f, m
     }
   }
 
-  const mjtNum* state = (m->flex_plasticadr[f] >= 0 && d->plastic)
+  const mjtNum* state = (has_twist && m->flex_plasticadr[f] >= 0 && d->plastic)
                         ? (d->plastic + m->flex_plasticadr[f]) : NULL;
   // reference director of each edge: the time-parallel transport of its state (t_old, u_old) to
   // the current tangent, the clamped first and last edges following their bodies. An edge without
@@ -3572,11 +4052,14 @@ static int rodChain(const mjModel* m, const mjData* d, mjData* d_stack, int f, m
     }
 
     // evaluate energy, kb-space weights/forces, and local reference director derivatives
+    const mjtNum* bend_plastic = (state && (m->flex_plasticmode[f] & 1))
+                                 ? (state + 6*nedge + nhinge) : NULL;
     for (int h = 0; h < nhinge; h++) {
       const mjtNum* hinge = b + 1 + mjROD_HINGE_SIZE*h;
       mjtNum k1 = hinge[4], k2 = k1 + hinge[5], kt = hinge[8];
       mjtNum kd1 = Wd_out ? mju_sqrt(k1 * k2) : 0;
-      mjtNum w1_0 = om0[2*h + 0], w2_0 = om0[2*h + 1];
+      mjtNum w1_0 = om0[2*h + 0] + (bend_plastic ? bend_plastic[3*h + 0] : 0);
+      mjtNum w2_0 = om0[2*h + 1] + (bend_plastic ? bend_plastic[3*h + 1] : 0);
 
       mjtNum g_kb[3] = {0, 0, 0};
       mjtNum Wk_h[9] = {0};
@@ -3625,14 +4108,15 @@ static int rodChain(const mjModel* m, const mjData* d, mjData* d_stack, int f, m
         // reference but, unlike it, vanishes for circular sections with a straight reference,
         // whose energy does not depend on theta: a Gauss-Newton k |w|^2 there would be a twist
         // stiffness absent from the force, i.e. artificial damping of rolling under discrete
-        if (ktheta_out && (any_aniso || any_kb0)) {
+        if (ktheta_out && (any_aniso || any_kb0 || bend_plastic)) {
           mjtNum kth = k1*(w2*w2 - dw1*w1) + k2*(w1*w1 - dw2*w2);
           ktheta_out[e] += mju_max(0, kth);
         }
       }
 
       if (need_dpsi) {
-        mjtNum dtheta = theta[h+1] - theta[h] + dpsi[h];
+        mjtNum dtheta_p = bend_plastic ? bend_plastic[3*h + 2] : 0;
+        mjtNum dtheta = theta[h+1] - theta[h] + dpsi[h] - dtheta_p;
         energy += kt * dtheta * dtheta;
         mjtNum tau_h = 2 * kt * dtheta;
         grad_theta[h]     -= tau_h;
@@ -3837,6 +4321,299 @@ static mjtNum rodPairEnergy(const mjtNum om[4], mjtNum w0, mjtNum w1, const mjtN
 }
 
 
+// effective rest curvature kb0 of a non-DER single rod hinge (including plastic offset if active)
+mjtNum mj_rodSingleKb0(const mjModel* m, const mjData* d, int f, const mjtNum* hinge,
+                       int has_twist) {
+  mjtNum kb0 = hinge[6];
+  if (m->flex_plasticadr[f] >= 0 && (m->flex_plasticmode[f] & 1) && d->plastic && !has_twist) {
+    int v1 = (int)hinge[1];
+    kb0 = mju_max(0, kb0 + d->plastic[m->flex_plasticadr[f] + v1]);
+  }
+  return kb0;
+}
+
+
+// effective rest parameters prm[4] of a non-DER rod hinge pair (including plastic offsets)
+void mj_rodPairPrm(const mjModel* m, const mjData* d, int f, int h, const mjtNum* hinge,
+                   int has_twist, mjtNum prm[4]) {
+  prm[0] = hinge[6];
+  prm[1] = hinge[7];
+  prm[2] = hinge[8];
+  prm[3] = hinge[9];
+  if (m->flex_plasticadr[f] >= 0 && (m->flex_plasticmode[f] & 1) && d->plastic && !has_twist) {
+    const mjtNum* bp = d->plastic + m->flex_plasticadr[f];
+    int v1 = (int)hinge[1];
+    int v2 = (int)hinge[2];
+    prm[0] = mju_max(0, prm[0] + bp[v1]);
+    prm[1] = mju_max(0, prm[1] + bp[v2]);
+    if (h < m->flex_edgenum[f]) {
+      mjtNum dphi_p = bp[m->flex_vertnum[f] + h];
+      if (dphi_p != 0) {
+        mjtNum cp = mju_cos(dphi_p), sp = mju_sin(dphi_p);
+        mjtNum tc = prm[2], ts = prm[3];
+        prm[2] = tc*cp - ts*sp;
+        prm[3] = ts*cp + tc*sp;
+      }
+    }
+  }
+}
+
+
+// advance plastic bending and twist state of a 1D flex rod via return mapping
+void mj_rodPlasticReturn(const mjModel* m, mjData* d, int f, const mjtNum* qvel) {
+  int bendingadr = m->flex_bendingadr[f];
+  if (m->flex_dim[f] != 1 || m->flex_plasticadr[f] < 0 || !(m->flex_plasticmode[f] & 1) ||
+      bendingadr < 0 || !d->plastic) {
+    return;
+  }
+  const mjtNum* b = m->flex_bending + bendingadr;
+  int nhinge = (int)b[0];
+  if (nhinge <= 0) {
+    return;
+  }
+
+  mjtNum yield_bend = mju_max(0, m->flex_yield[2*f + 1]);
+  int vertnum = m->flex_vertnum[f];
+  int va = m->flex_vertadr[f];
+
+  mj_markStack(d);
+  mjtNum* xpos = mjSTACKALLOC(d, 3*vertnum, mjtNum);
+  mj_flexGather(m, d, f, xpos, qvel);
+  mju_addScl(xpos, d->flexvert_xpos + 3*va, xpos, m->opt.timestep, 3*vertnum);
+
+  // open DER rod chain: combined bending + torsion von Mises radial return mapping
+  if (mj_rodHasTwist(m, f)) {
+    mjtNum box_size[2];
+    mjtNum c1, c2, ct;
+    if (mj_rodBoxSize(m, f, box_size)) {
+      mjtNum a = box_size[0], bh = box_size[1];
+      if (bh <= mjMINVAL) {
+        mj_freeStack(d);
+        return;
+      }
+      c1 = bh;
+      c2 = a;
+      mjtNum arg = 0.5 * mjPI * a / bh;
+      mjtNum ex = mju_exp(-arg);
+      mjtNum sech = 2 * ex / (1 + ex*ex);
+      ct = 2 * bh * (1 - (8 / (mjPI * mjPI)) * sech);
+    } else {
+      c1 = c2 = ct = m->flex_radius[f];
+    }
+    if (c1 <= mjMINVAL) {
+      mj_freeStack(d);
+      return;
+    }
+
+    int nedge = nhinge + 1;
+    int nvert_chain = nhinge + 2;
+    int* v_chain = mjSTACKALLOC(d, nvert_chain, int);
+    for (int h = 0; h < nhinge; h++) {
+      v_chain[h] = (int)b[1 + mjROD_HINGE_SIZE*h + 0];
+    }
+    v_chain[nhinge]     = (int)b[1 + mjROD_HINGE_SIZE*(nhinge - 1) + 1];
+    v_chain[nhinge + 1] = (int)b[1 + mjROD_HINGE_SIZE*(nhinge - 1) + 2];
+
+    mjtNum* t_next = mjSTACKALLOC(d, 3*nedge, mjtNum);
+    mjtNum* u_next = mjSTACKALLOC(d, 3*nedge, mjtNum);
+    mjtNum* v_next = mjSTACKALLOC(d, 3*nedge, mjtNum);
+    mjtNum* l_next = mjSTACKALLOC(d, nedge, mjtNum);
+    mjtNum* theta_next = mjSTACKALLOC(d, nedge, mjtNum);
+
+    int root_clamped = rodRootClamped(m, f, b);
+    int tail_clamped = rodTailClamped(m, f, b);
+    int b0 = m->flex_vertbodyid[va + v_chain[0]];
+    int bT = m->flex_vertbodyid[va + v_chain[nhinge + 1]];
+
+    int ok = 1;
+    for (int e = 0; e < nedge; e++) {
+      mju_sub3(t_next + 3*e, xpos + 3*v_chain[e+1], xpos + 3*v_chain[e]);
+      l_next[e] = mju_normalize3(t_next + 3*e);
+      if (l_next[e] < mjMINVAL) {
+        ok = 0;
+        break;
+      }
+      const mjtNum* state_e = rodEdgeState(m, d, f, e);
+      if (!state_e || !rodParallelTransport(state_e, t_next + 3*e, state_e + 3,
+                                            u_next + 3*e, v_next + 3*e)) {
+        ok = 0;
+        break;
+      }
+      int jnt = rodEdgeTwistJnt(b, nhinge, root_clamped, e);
+      if (jnt >= 0) {
+        theta_next[e] = d->qpos[m->jnt_qposadr[jnt]] - m->qpos0[m->jnt_qposadr[jnt]];
+      } else if ((e == 0 && root_clamped) || (e == nhinge && tail_clamped)) {
+        int bw = m->body_weldid[e ? bT : b0];
+        mjtNum omega[3] = {0, 0, 0};
+        for (int i = m->body_dofadr[bw] + m->body_dofnum[bw] - 1;
+             i >= 0; i = m->dof_parentid[i]) {
+          mji_addToScl3(omega, d->cdof + 6*i, qvel[i]);
+        }
+        theta_next[e] = m->opt.timestep * mju_dot3(omega, state_e);
+      } else {
+        theta_next[e] = 0;
+      }
+    }
+    if (!ok) {
+      mj_freeStack(d);
+      return;
+    }
+
+    // reference curvatures om0 when any hinge has curved qpos0 reference
+    mjtNum* om0 = mjSTACKALLOC(d, 2*nhinge, mjtNum);
+    mju_zero(om0, 2*nhinge);
+    int any_kb0 = 0;
+    for (int h = 0; h < nhinge; h++) {
+      if (b[1 + mjROD_HINGE_SIZE*h + 6] > 0) {
+        any_kb0 = 1;
+        break;
+      }
+    }
+    if (any_kb0) {
+      mjtNum* xpos0 = mjSTACKALLOC(d, 3*nvert_chain, mjtNum);
+      mjtNum frame_loc[9], u_loc[3], v_loc[3];
+      if (!rodChainRefFrame(m, f, b, v_chain, nhinge, 1, 1, xpos0,
+                            frame_loc, u_loc, v_loc, NULL, NULL, om0)) {
+        mj_freeStack(d);
+        return;
+      }
+    }
+
+    const mjtNum* psi_state = d->plastic + m->flex_plasticadr[f] + 6*nedge;
+    mjtNum* bend_plastic = d->plastic + m->flex_plasticadr[f] + 6*nedge + nhinge;
+    mjtNum inv_sqrt3 = 1 / mju_sqrt(3);
+
+    for (int h = 0; h < nhinge; h++) {
+      mjtNum kb_h[3];
+      if (!mj_rodHinge(xpos + 3*v_chain[h], xpos + 3*v_chain[h+1], xpos + 3*v_chain[h+2],
+                       kb_h, NULL)) {
+        continue;
+      }
+      mjtNum u_trans[3], v_trans[3];
+      if (!rodParallelTransport(t_next + 3*h, t_next + 3*(h+1), u_next + 3*h, u_trans, v_trans)) {
+        continue;
+      }
+      mjtNum dpsi_h = mju_atan2(mju_dot3(u_next + 3*(h+1), v_trans),
+                                mju_dot3(u_next + 3*(h+1), u_trans));
+      dpsi_h -= 2*mjPI * mju_round((dpsi_h - psi_state[h]) / (2*mjPI));
+
+      mjtNum w1_sum = 0, w2_sum = 0;
+      for (int side = 0; side < 2; side++) {
+        int e = h + side;
+        mjtNum om_e0 = mju_dot3(kb_h, u_next + 3*e);
+        mjtNum om_e1 = mju_dot3(kb_h, v_next + 3*e);
+        mjtNum ce = mju_cos(theta_next[e]), se = mju_sin(theta_next[e]);
+        w1_sum += ce*om_e0 + se*om_e1;
+        w2_sum += -se*om_e0 + ce*om_e1;
+      }
+      mjtNum* bp = bend_plastic + 3*h;
+      mjtNum dw1 = 0.5*w1_sum - (om0[2*h + 0] + bp[0]);
+      mjtNum dw2 = 0.5*w2_sum - (om0[2*h + 1] + bp[1]);
+      mjtNum kt = b[1 + mjROD_HINGE_SIZE*h + 8];
+      mjtNum dtheta = (kt > 0) ? ((theta_next[h+1] - theta_next[h] + dpsi_h) - bp[2]) : 0;
+
+      mjtNum lbar = 0.5 * (l_next[h] + l_next[h+1]);
+      mjtNum e1 = c1 * dw1 / lbar;
+      mjtNum e2 = c2 * dw2 / lbar;
+      mjtNum et = (kt > 0) ? (ct * dtheta / lbar) * inv_sqrt3 : 0;
+      mjtNum eps_eq = mju_sqrt(e1*e1 + e2*e2 + et*et);
+      if (eps_eq > yield_bend) {
+        mjtNum scale = 1 - yield_bend / eps_eq;
+        bp[0] += scale * dw1;
+        bp[1] += scale * dw2;
+        if (kt > 0) {
+          bp[2] += scale * dtheta;
+        }
+      }
+    }
+    mj_freeStack(d);
+    return;
+  }
+
+  // non-DER 1D rod: single-hinge curvature magnitude and hinge-pair curvature/dihedral torsion
+  mjtNum r = m->flex_radius[f];
+  if (r <= mjMINVAL) {
+    mj_freeStack(d);
+    return;
+  }
+  mjtNum* bp = d->plastic + m->flex_plasticadr[f];
+  int edgenum = m->flex_edgenum[f];
+  mjtNum sqrt3 = mju_sqrt(3);
+
+  for (int h = 0; h < nhinge; h++) {
+    const mjtNum* hinge = b + 1 + mjROD_HINGE_SIZE*h;
+    int v[4] = {(int)hinge[0], (int)hinge[1], (int)hinge[2], (int)hinge[3]};
+    if (mj_rodHingeVert(hinge) == 3) {
+      mjtNum kb[3];
+      if (!mj_rodHinge(xpos + 3*v[0], xpos + 3*v[1], xpos + 3*v[2], kb, NULL)) {
+        continue;
+      }
+      mjtNum lbar = 0.5 * (mju_dist3(xpos + 3*v[1], xpos + 3*v[0]) +
+                           mju_dist3(xpos + 3*v[2], xpos + 3*v[1]));
+      if (lbar <= mjMINVAL) {
+        continue;
+      }
+      mjtNum kb_mag = mju_norm3(kb);
+      mjtNum kb0_eff = mju_max(0, hinge[6] + bp[v[1]]);
+      mjtNum dkb = kb_mag - kb0_eff;
+      mjtNum dkb_y = yield_bend * lbar / r;
+      if (dkb > dkb_y) {
+        bp[v[1]] = (kb_mag - dkb_y) - hinge[6];
+      } else if (dkb < -dkb_y) {
+        bp[v[1]] = mju_max(0, kb_mag + dkb_y) - hinge[6];
+      }
+    } else {
+      mjtNum om[4];
+      if (!mj_rodPair(xpos + 3*v[0], xpos + 3*v[1], xpos + 3*v[2], xpos + 3*v[3], om, NULL)) {
+        continue;
+      }
+      mjtNum l0 = mju_dist3(xpos + 3*v[1], xpos + 3*v[0]);
+      mjtNum l1 = mju_dist3(xpos + 3*v[2], xpos + 3*v[1]);
+      mjtNum l2 = mju_dist3(xpos + 3*v[3], xpos + 3*v[2]);
+      mjtNum ra = mju_sqrt(om[0]*om[0] + om[1]*om[1]);
+      mjtNum rb = mju_sqrt(om[2]*om[2] + om[3]*om[3]);
+
+      mjtNum lbar_a = 0.5 * (l0 + l1);
+      if (lbar_a > mjMINVAL) {
+        mjtNum r0a_eff = mju_max(0, hinge[6] + bp[v[1]]);
+        mjtNum dkb_a = ra - r0a_eff;
+        mjtNum dkb_ya = yield_bend * lbar_a / r;
+        if (dkb_a > dkb_ya) {
+          bp[v[1]] = (ra - dkb_ya) - hinge[6];
+        } else if (dkb_a < -dkb_ya) {
+          bp[v[1]] = mju_max(0, ra + dkb_ya) - hinge[6];
+        }
+      }
+      mjtNum lbar_b = 0.5 * (l1 + l2);
+      if (lbar_b > mjMINVAL) {
+        mjtNum r0b_eff = mju_max(0, hinge[7] + bp[v[2]]);
+        mjtNum dkb_b = rb - r0b_eff;
+        mjtNum dkb_yb = yield_bend * lbar_b / r;
+        if (dkb_b > dkb_yb) {
+          bp[v[2]] = (rb - dkb_yb) - hinge[7];
+        } else if (dkb_b < -dkb_yb) {
+          bp[v[2]] = mju_max(0, rb + dkb_yb) - hinge[7];
+        }
+      }
+      mjtNum tc = hinge[8], ts = hinge[9];
+      mjtNum kt = mju_sqrt(tc*tc + ts*ts);
+      if (kt > mjMINVAL && l1 > mjMINVAL && ra > mjMINVAL && rb > mjMINVAL && h < edgenum) {
+        mjtNum dphi = mju_atan2(om[0]*om[3] - om[1]*om[2], om[0]*om[2] + om[1]*om[3]);
+        mjtNum dphi0_eff = mju_atan2(ts, tc) + bp[vertnum + h];
+        mjtNum ddphi = mj_wrapAngle(dphi - dphi0_eff);
+        mjtNum ddphi_y = yield_bend * l1 * sqrt3 / r;
+        if (ddphi > ddphi_y) {
+          bp[vertnum + h] = mj_wrapAngle(bp[vertnum + h] + ddphi - ddphi_y);
+        } else if (ddphi < -ddphi_y) {
+          bp[vertnum + h] = mj_wrapAngle(bp[vertnum + h] + ddphi + ddphi_y);
+        }
+      }
+    }
+  }
+  mj_freeStack(d);
+}
+
+
 // potential energy (bending and twist) of a 1D flex rod
 mjtNum mj_rodEnergy(const mjModel* m, mjData* d, int f) {
   int bendingadr = m->flex_bendingadr[f];
@@ -3851,6 +4628,7 @@ mjtNum mj_rodEnergy(const mjModel* m, mjData* d, int f) {
 
   const mjtNum* b = m->flex_bending + bendingadr;
   int nhinge = (int)b[0];
+  int has_twist = mj_rodHasTwist(m, f);
   const mjtNum* xpos = d->flexvert_xpos + 3*m->flex_vertadr[f];
   for (int h=0; h < nhinge; h++) {
     const mjtNum* hinge = b + 1 + mjROD_HINGE_SIZE*h;
@@ -3860,13 +4638,14 @@ mjtNum mj_rodEnergy(const mjModel* m, mjData* d, int f) {
       if (!mj_rodHinge(xpos + 3*v[0], xpos + 3*v[1], xpos + 3*v[2], kb, NULL)) {
         continue;
       }
-      energy += rodHingeEnergy(kb, hinge[4], hinge[6]);
+      energy += rodHingeEnergy(kb, hinge[4], mj_rodSingleKb0(m, d, f, hinge, has_twist));
     } else {
-      mjtNum om[4];
+      mjtNum om[4], prm[4];
       if (!mj_rodPair(xpos + 3*v[0], xpos + 3*v[1], xpos + 3*v[2], xpos + 3*v[3], om, NULL)) {
         continue;
       }
-      energy += rodPairEnergy(om, hinge[4], hinge[5], hinge + 6);
+      mj_rodPairPrm(m, d, f, h, hinge, has_twist, prm);
+      energy += rodPairEnergy(om, hinge[4], hinge[5], prm);
     }
   }
   return energy;
@@ -3886,8 +4665,19 @@ int mj_rodHasTwist(const mjModel* m, int f) {
   }
   const mjtNum* hinge0 = b + 1;
   const mjtNum* last_hinge = b + 1 + mjROD_HINGE_SIZE*(nhinge - 1);
-  if (hinge0[3] >= 0 ||
-      (int)last_hinge[1] == (int)hinge0[0] || (int)last_hinge[2] == (int)hinge0[0]) {
+  for (int h = 0; h < nhinge; h++) {
+    const mjtNum* hinge = b + 1 + mjROD_HINGE_SIZE*h;
+    if (hinge[3] >= 0) {
+      return 0;
+    }
+    if (h > 0) {
+      const mjtNum* prev = b + 1 + mjROD_HINGE_SIZE*(h - 1);
+      if ((int)hinge[0] != (int)prev[1] || (int)hinge[1] != (int)prev[2]) {
+        return 0;
+      }
+    }
+  }
+  if ((int)last_hinge[1] == (int)hinge0[0] || (int)last_hinge[2] == (int)hinge0[0]) {
     return 0;
   }
   return (hinge0[7] >= 0 || last_hinge[7] >= 0 || hinge0[9] != 0) ? 1 : 0;
@@ -4421,14 +5211,25 @@ void mj_rodContactJac(const mjModel* m, const mjData* d, const mjContact* con, i
 }
 
 
-// size of the time-parallel state of a 1D DER rod in d->plastic: 6*nedge director frames followed
-// by nhinge unwrapped reference twists, or 0 if none
+// size of the state of a 1D rod in d->plastic: for DER chains, 6*nedge director frames followed
+// by nhinge unwrapped reference twists (plus 3*nhinge plastic offsets if plastic); for non-DER
+// rods, vertnum + edgenum if plastic; or 0 if none
 int mj_rodStateSize(const mjModel* m, int f) {
   if (m->flex_dim[f] != 1 || m->flex_plasticadr[f] < 0 || m->flex_bendingadr[f] < 0) {
     return 0;
   }
-  int nhinge = (int)m->flex_bending[m->flex_bendingadr[f]];
-  return 6 * (nhinge + 1) + nhinge;
+  if (mj_rodHasTwist(m, f)) {
+    int nhinge = (int)m->flex_bending[m->flex_bendingadr[f]];
+    int size = 6 * (nhinge + 1) + nhinge;
+    if (m->flex_plasticmode[f] & 1) {
+      size += 3 * nhinge;
+    }
+    return size;
+  }
+  if (m->flex_plasticmode[f] & 1) {
+    return m->flex_vertnum[f] + m->flex_edgenum[f];
+  }
+  return 0;
 }
 
 
