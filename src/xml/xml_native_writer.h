@@ -30,17 +30,17 @@ class mjXWriter : public mjXBase {
  public:
   mjXWriter();                     // constructor
   virtual ~mjXWriter() = default;  // destructor
-  void SetModel(mjSpec* _spec, const mjModel* m = nullptr);
+  void SetModel(mjSpec* s, const mjModel* m = nullptr) override;
 
   // write XML document to string
-  std::string Write(char* error, std::size_t error_sz);
+  std::string Write(char* error, std::size_t error_sz) override;
 
  private:
   // insert end child with given name, return child
   tinyxml2::XMLElement* InsertEnd(tinyxml2::XMLElement* parent, const char* name);
 
   // compiled model
-  mjCModel* model = 0;
+  mjCModel* model = nullptr;
 
   // XML section writers
   void Compiler(tinyxml2::XMLElement* root);              // compiler section
@@ -168,6 +168,11 @@ class mjXWriter : public mjXBase {
   void WriteSpecUser(tinyxml2::XMLElement*      elem,
                      const std::vector<double>& user,
                      const std::vector<double>& defuser);
+
+  // write element userdata according to authored_ and writingdefaults mode
+  void WriteUser(tinyxml2::XMLElement*      elem,
+                 const std::vector<double>& user,
+                 const std::vector<double>& defuser);
 
   // write the inertial which the spec gives a body, or the one calculated for it
   void WriteSpecInertial(tinyxml2::XMLElement* elem, const mjCBody* body);

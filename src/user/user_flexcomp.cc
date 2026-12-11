@@ -12,6 +12,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+#include "user/user_flexcomp.h"
+
 #include <algorithm>
 #include <array>
 #include <climits>
@@ -19,11 +21,10 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
-#include <cstring>
 #include <functional>
+#include <initializer_list>
 #include <limits>
 #include <memory>
-#include <sstream>
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
@@ -41,7 +42,6 @@
 #include "engine/engine_util_misc.h"
 #include "user/user_api.h"
 #include "user/user_cache.h"
-#include "user/user_flexcomp.h"
 #include "user/user_model.h"
 #include "user/user_objects.h"
 #include "user/user_resource.h"
@@ -50,11 +50,7 @@
 namespace {
 namespace mju = ::mujoco::util;
 using mujoco::user::PairHash;
-using std::max;
-using std::min;
 using std::pow;
-using std::stringstream;
-using std::vector;
 }  // namespace
 
 // strncpy with 0, return false
@@ -64,8 +60,80 @@ static bool comperr(char* error, const char* msg, int error_sz) {
 }
 
 
+// return true if doftype uses interpolated lattice or cage nodes
+static bool IsInterpolated(mjtDof doftype) {
+  return doftype == mjFCOMPDOF_TRILINEAR || doftype == mjFCOMPDOF_QUADRATIC;
+}
+
+
+// attach ndof orthogonal slide joints (along x, y, z) to body
+static void AddSlideJoints(mjsBody* body, int ndof) {
+  for (int j = 0; j < ndof; j++) {
+    mjsJoint* jnt = mjs_addJoint(body, nullptr);
+    jnt->type     = mjJNT_SLIDE;
+    mjuu_setvec(jnt->pos, 0, 0, 0);
+    mjuu_setvec(jnt->axis, 0, 0, 0);
+    jnt->axis[j] = 1;
+  }
+}
+
+
+// copy active flexcomp plugin binding onto body
+static void AttachPlugin(mjsBody* body, const mjsPlugin& plugin, const std::string& instance_name) {
+  mjsPlugin* pplugin = &body->plugin;
+  pplugin->active    = true;
+  pplugin->element   = static_cast<mjsElement*>(plugin.element);
+  mjs_setString(pplugin->plugin_name, mjs_getString(plugin.plugin_name));
+  mjs_setString(pplugin->name, instance_name.c_str());
+}
+
+
+// create a free 3-slider body for an unpinned interpolated flex node and append its name
+static mjsBody* AddNodeBody(mjsBody*           parent,
+                            mjsFlex*           pf,
+                            const std::string& flex_name,
+                            int                gi,
+                            int                gj,
+                            int                gk,
+                            const double       pos[3],
+                            double             node_mass,
+                            double             inertiabox) {
+  mjsBody* pb = mjs_addBody(parent, nullptr);
+  mjuu_copyvec(pb->pos, pos, 3);
+  mjuu_zerovec(pb->ipos, 3);
+  pb->mass             = node_mass;
+  pb->inertia[0]       = pb->mass * (2.0 * inertiabox * inertiabox) / 3.0;
+  pb->inertia[1]       = pb->mass * (2.0 * inertiabox * inertiabox) / 3.0;
+  pb->inertia[2]       = pb->mass * (2.0 * inertiabox * inertiabox) / 3.0;
+  pb->explicitinertial = true;
+  AddSlideJoints(pb, 3);
+
+  char txt[100];
+  mju::sprintf_arr(txt, "%s_%d_%d_%d", flex_name.c_str(), gi, gj, gk);
+  mjs_setName(pb->element, txt);
+  mjs_appendString(pf->nodebody, mjs_getName(pb->element)->c_str());
+  return pb;
+}
+
+
+// rescale node body masses and inertias so total mass matches target_mass
+static void NormalizeBodyMasses(const std::vector<mjsBody*>& bodies, double target_mass) {
+  double total_mass = 0;
+  for (mjsBody* pb : bodies) { total_mass += pb->mass; }
+  if (total_mass > 0) {
+    double scale = target_mass / total_mass;
+    for (mjsBody* pb : bodies) {
+      pb->mass       *= scale;
+      pb->inertia[0] *= scale;
+      pb->inertia[1] *= scale;
+      pb->inertia[2] *= scale;
+    }
+  }
+}
+
+
 // constructor: set defaults outside mjCDef
-mjCFlexcomp::mjCFlexcomp(void) {
+mjCFlexcomp::mjCFlexcomp() {
   type     = mjFCOMPTYPE_GRID;
   count[0] = count[1] = count[2] = 10;
   cellcount[0] = cellcount[1] = cellcount[2] = -1;
@@ -741,9 +809,7 @@ bool mjCFlexcomp::Make(mjsBody* body, char* error, int error_sz, const mjVFS* vf
                    "finer cellcount",
                    error_sz);
   }
-  if (equality == 3 &&
-      (doftype == mjFCOMPDOF_TRILINEAR || doftype == mjFCOMPDOF_QUADRATIC) &&
-      dflex->elastic2d) {
+  if (equality == 3 && IsInterpolated(doftype) && dflex->elastic2d) {
     return comperr(error,
                    "equality='strain' is not supported for interpolated shells (elastic2d != "
                    "'none'); use elastic2d='both' instead",
@@ -865,8 +931,7 @@ bool mjCFlexcomp::Make(mjsBody* body, char* error, int error_sz, const mjVFS* vf
   }
   if (type != mjFCOMPTYPE_GRID &&
       !(pingrid.empty() && pingridrange.empty()) &&
-      doftype != mjFCOMPDOF_TRILINEAR &&
-      doftype != mjFCOMPDOF_QUADRATIC) {
+      !IsInterpolated(doftype)) {
     return comperr(error, "Pin grid(range) can only be used with grid or interpolated", error_sz);
   }
   if (dflex->dim == 1 && !(pingrid.empty() && pingridrange.empty())) {
@@ -938,7 +1003,7 @@ bool mjCFlexcomp::Make(mjsBody* body, char* error, int error_sz, const mjVFS* vf
   // construct pinned array
   int nnode          = 0;
   int count_check[3] = {count[0], count[1], count[2]};
-  if (doftype == mjFCOMPDOF_TRILINEAR || doftype == mjFCOMPDOF_QUADRATIC) {
+  if (IsInterpolated(doftype)) {
     int order = doftype == mjFCOMPDOF_TRILINEAR ? 1 : 2;
     // cellcount applies to all types (see the nodal mesh below), else single cell
     int cx = 1, cy = 1, cz = 1;
@@ -965,7 +1030,7 @@ bool mjCFlexcomp::Make(mjsBody* body, char* error, int error_sz, const mjVFS* vf
     }
   }
   int npin = nnode ? nnode : npnt;
-  pinned   = vector<bool>(std::max(npnt, nnode), rigid);
+  pinned   = std::vector<bool>(std::max(npnt, nnode), rigid);
 
   // handle pins if user did not specify rigid
   if (!rigid) {
@@ -1123,7 +1188,7 @@ bool mjCFlexcomp::Make(mjsBody* body, char* error, int error_sz, const mjVFS* vf
 
   // a single yield strain is also the bending yield strain of non-interpolated 1D rods and 2D
   // shells (including interpolated shells)
-  bool interp = doftype == mjFCOMPDOF_TRILINEAR || doftype == mjFCOMPDOF_QUADRATIC;
+  bool interp = IsInterpolated(doftype);
   if (yield_single && !pf->elastic2d && (interp || (pf->dim != 1 && pf->dim != 2))) {
     pf->stressyield[1] = 0;
   }
@@ -1158,23 +1223,17 @@ bool mjCFlexcomp::Make(mjsBody* body, char* error, int error_sz, const mjVFS* vf
     if (!used[i]) { continue; }
 
     // pinned or trilinear or quadratic: parent body
-    if (doftype == mjFCOMPDOF_TRILINEAR || doftype == mjFCOMPDOF_QUADRATIC || pinned[i]) {
+    if (IsInterpolated(doftype) || pinned[i]) {
       mjs_appendString(pf->vertbody, mjs_getName(body->element)->c_str());
 
       // add plugin
-      if (plugin.active) {
-        mjsPlugin* pplugin = &body->plugin;
-        pplugin->active    = true;
-        pplugin->element   = static_cast<mjsElement*>(plugin.element);
-        mjs_setString(pplugin->plugin_name, mjs_getString(plugin.plugin_name));
-        mjs_setString(pplugin->name, plugin_instance_name.c_str());
-      }
+      if (plugin.active) { AttachPlugin(body, plugin, plugin_instance_name); }
     }
 
-    // not pinned and not trilinear: new body
+    // not pinned and not interpolated: new body
     else {
       // add new body at vertex coordinates
-      mjsBody* pb = mjs_addBody(body, 0);
+      mjsBody* pb = mjs_addBody(body, nullptr);
 
       // set frame and inertial
       pb->pos[0] = point[3 * i];
@@ -1189,7 +1248,7 @@ bool mjCFlexcomp::Make(mjsBody* body, char* error, int error_sz, const mjVFS* vf
 
       // add radial slider
       if (doftype == mjFCOMPDOF_RADIAL) {
-        mjsJoint* jnt = mjs_addJoint(pb, 0);
+        mjsJoint* jnt = mjs_addJoint(pb, nullptr);
 
         // set properties
         jnt->type = mjJNT_SLIDE;
@@ -1200,27 +1259,12 @@ bool mjCFlexcomp::Make(mjsBody* body, char* error, int error_sz, const mjVFS* vf
 
       // add three orthogonal sliders
       else if (doftype == mjFCOMPDOF_FULL) {
-        for (int j = 0; j < 3; j++) {
-          // add joint to body
-          mjsJoint* jnt = mjs_addJoint(pb, 0);
-
-          // set properties
-          jnt->type = mjJNT_SLIDE;
-          mjuu_setvec(jnt->pos, 0, 0, 0);
-          mjuu_setvec(jnt->axis, 0, 0, 0);
-          jnt->axis[j] = 1;
-        }
+        AddSlideJoints(pb, 3);
       }
 
       // add two orthogonal sliders (x and y only)
       else if (doftype == mjFCOMPDOF_2D) {
-        for (int j = 0; j < 2; j++) {
-          mjsJoint* jnt = mjs_addJoint(pb, 0);
-          jnt->type     = mjJNT_SLIDE;
-          mjuu_setvec(jnt->pos, 0, 0, 0);
-          mjuu_setvec(jnt->axis, 0, 0, 0);
-          jnt->axis[j] = 1;
-        }
+        AddSlideJoints(pb, 2);
       }
 
       // construct body name, add to vertbody
@@ -1237,13 +1281,7 @@ bool mjCFlexcomp::Make(mjsBody* body, char* error, int error_sz, const mjVFS* vf
       }
 
       // add plugin
-      if (plugin.active) {
-        mjsPlugin* pplugin = &pb->plugin;
-        pplugin->active    = true;
-        pplugin->element   = static_cast<mjsElement*>(plugin.element);
-        mjs_setString(pplugin->plugin_name, mjs_getString(plugin.plugin_name));
-        mjs_setString(pplugin->name, plugin_instance_name.c_str());
-      }
+      if (plugin.active) { AttachPlugin(pb, plugin, plugin_instance_name); }
     }
   }
 
@@ -1305,7 +1343,7 @@ bool mjCFlexcomp::Make(mjsBody* body, char* error, int error_sz, const mjVFS* vf
   }
 
   // create nodal mesh for trilinear/quadratic interpolation
-  if (doftype == mjFCOMPDOF_TRILINEAR || doftype == mjFCOMPDOF_QUADRATIC) {
+  if (IsInterpolated(doftype)) {
     flex->spec.order = doftype == mjFCOMPDOF_TRILINEAR ? 1 : 2;
 
     if (cellcount[0] >= 0) {
@@ -1376,54 +1414,25 @@ bool mjCFlexcomp::Make(mjsBody* body, char* error, int error_sz, const mjVFS* vf
               continue;
             }
 
-            mjsBody* pb = mjs_addBody(body, 0);
-            pb->pos[0]  = px;
-            pb->pos[1]  = py;
-            pb->pos[2]  = pz;
-            mjuu_zerovec(pb->ipos, 3);
-            pb->mass = node_area[c] > mjMINVAL ? node_area[c] : 1.0;
-            node_bodies.push_back(pb);
-
-            pb->inertia[0]       = pb->mass * (2.0 * inertiabox * inertiabox) / 3.0;
-            pb->inertia[1]       = pb->mass * (2.0 * inertiabox * inertiabox) / 3.0;
-            pb->inertia[2]       = pb->mass * (2.0 * inertiabox * inertiabox) / 3.0;
-            pb->explicitinertial = true;
-
-            for (int d = 0; d < 3; d++) {
-              mjsJoint* jnt = mjs_addJoint(pb, 0);
-              jnt->type     = mjJNT_SLIDE;
-              mjuu_setvec(jnt->pos, 0, 0, 0);
-              mjuu_setvec(jnt->axis, 0, 0, 0);
-              jnt->axis[d] = 1;
-            }
-
-            char txt[100];
-            mju::sprintf_arr(txt, "%s_%d_%d_%d", name.c_str(), gi, gj, gk);
-            mjs_setName(pb->element, txt);
-            mjs_appendString(pf->nodebody, mjs_getName(pb->element)->c_str());
+            double npos[3]   = {px, py, pz};
+            double node_mass = node_area[c] > mjMINVAL ? node_area[c] : 1.0;
+            node_bodies.push_back(
+                AddNodeBody(body, pf, name, gi, gj, gk, npos, node_mass, inertiabox));
           }
         }
       }
 
-      double total_mass = 0;
-      for (mjsBody* pb : node_bodies) { total_mass += pb->mass; }
-      if (total_mass > 0) {
-        double scale = mass / total_mass;
-        for (mjsBody* pb : node_bodies) {
-          pb->mass       *= scale;
-          pb->inertia[0] *= scale;
-          pb->inertia[1] *= scale;
-          pb->inertia[2] *= scale;
-        }
-      }
+      NormalizeBodyMasses(node_bodies, mass);
       if (!centered) { mjs_setDouble(pf->node, node.data(), node.size()); }
     } else {
       // volume mode: 3D lattice with empty-cell pruning
-      int nnode = nx * ny * nz;
-      MarkEmptyCells(flex, point.data(), minmax, nx, ny, nz);
+      int ngrid = nx * ny * nz;
+      try {
+        MarkEmptyCells(flex, point.data(), minmax, nx, ny, nz);
+      } catch (mjCError err) { return comperr(error, err.message, error_sz); }
 
       if (centered) {
-        for (int i = 0; i < nnode; i++) {
+        for (int i = 0; i < ngrid; i++) {
           if (pinned[i]) {
             centered = false;
             break;
@@ -1431,7 +1440,7 @@ bool mjCFlexcomp::Make(mjsBody* body, char* error, int error_sz, const mjVFS* vf
         }
       }
 
-      std::vector<double>   node(3 * nnode, 0);
+      std::vector<double>   node(3 * ngrid, 0);
       int                   idx = 0;
       std::vector<mjsBody*> node_bodies;
 
@@ -1454,56 +1463,26 @@ bool mjCFlexcomp::Make(mjsBody* body, char* error, int error_sz, const mjVFS* vf
               continue;
             }
 
-            mjsBody* pb = mjs_addBody(body, 0);
-            pb->pos[0]  = px;
-            pb->pos[1]  = py;
-            pb->pos[2]  = pz;
-            mjuu_zerovec(pb->ipos, 3);
-            pb->mass = flex->NodeMassWeight(gi, gj, gk);
-            node_bodies.push_back(pb);
-
-            pb->inertia[0]       = pb->mass * (2.0 * inertiabox * inertiabox) / 3.0;
-            pb->inertia[1]       = pb->mass * (2.0 * inertiabox * inertiabox) / 3.0;
-            pb->inertia[2]       = pb->mass * (2.0 * inertiabox * inertiabox) / 3.0;
-            pb->explicitinertial = true;
-
-            for (int d = 0; d < 3; d++) {
-              mjsJoint* jnt = mjs_addJoint(pb, 0);
-              jnt->type     = mjJNT_SLIDE;
-              mjuu_setvec(jnt->pos, 0, 0, 0);
-              mjuu_setvec(jnt->axis, 0, 0, 0);
-              jnt->axis[d] = 1;
-            }
-
-            char txt[100];
-            mju::sprintf_arr(txt, "%s_%d_%d_%d", name.c_str(), gi, gj, gk);
-            mjs_setName(pb->element, txt);
-            mjs_appendString(pf->nodebody, mjs_getName(pb->element)->c_str());
+            double npos[3] = {px, py, pz};
+            double node_mass;
+            try {
+              node_mass = flex->NodeMassWeight(gi, gj, gk);
+            } catch (mjCError err) { return comperr(error, err.message, error_sz); }
+            node_bodies.push_back(
+                AddNodeBody(body, pf, name, gi, gj, gk, npos, node_mass, inertiabox));
 
             idx++;
           }
         }
       }
 
-      double total_mass = 0;
-      for (mjsBody* pb : node_bodies) { total_mass += pb->mass; }
-      if (total_mass > 0) {
-        double scale = mass / total_mass;
-        for (mjsBody* pb : node_bodies) {
-          pb->mass       *= scale;
-          pb->inertia[0] *= scale;
-          pb->inertia[1] *= scale;
-          pb->inertia[2] *= scale;
-        }
-      }
+      NormalizeBodyMasses(node_bodies, mass);
 
       if (!centered) { mjs_setDouble(pf->node, node.data(), node.size()); }
     }
   }
 
-  if (!centered || doftype == mjFCOMPDOF_TRILINEAR || doftype == mjFCOMPDOF_QUADRATIC) {
-    mjs_setDouble(pf->vert, point.data(), point.size());
-  }
+  if (!centered || IsInterpolated(doftype)) { mjs_setDouble(pf->vert, point.data(), point.size()); }
 
   // create equality constraints
   if (equality) {
@@ -1547,7 +1526,7 @@ bool mjCFlexcomp::Make(mjsBody* body, char* error, int error_sz, const mjVFS* vf
 
 // get point id from grid coordinates
 int mjCFlexcomp::GridID(int ix, int iy) {
-  if (doftype == mjFCOMPDOF_TRILINEAR || doftype == mjFCOMPDOF_QUADRATIC) {
+  if (IsInterpolated(doftype)) {
     int order = doftype == mjFCOMPDOF_TRILINEAR ? 1 : 2;
     int cy    = cellcount[0] >= 0 ? cellcount[1] : 1;
     return ix * (cy * order + 1) + iy;
@@ -1555,7 +1534,7 @@ int mjCFlexcomp::GridID(int ix, int iy) {
   return ix * count[1] + iy;
 }
 int mjCFlexcomp::GridID(int ix, int iy, int iz) {
-  if (doftype == mjFCOMPDOF_TRILINEAR || doftype == mjFCOMPDOF_QUADRATIC) {
+  if (IsInterpolated(doftype)) {
     int order = doftype == mjFCOMPDOF_TRILINEAR ? 1 : 2;
     int cy    = cellcount[0] >= 0 ? cellcount[1] : 1;
     int cz    = cellcount[0] >= 0 ? cellcount[2] : 1;
@@ -1594,7 +1573,7 @@ static void AppendMeshSpec(const mjsMesh&       mesh,
 // whether a grid or disc needs texture coordinates: to render a material, or as the material
 // axes of a 2D membrane whose shear modulus is given (gen_texcoord: it may be given later)
 static bool NeedTexcoord(const mjsFlex* flex, int dim, mjtDof doftype, bool gen_texcoord) {
-  bool interp = doftype == mjFCOMPDOF_TRILINEAR || doftype == mjFCOMPDOF_QUADRATIC;
+  bool interp = IsInterpolated(doftype);
   bool axes   = dim == 2 && !interp && (gen_texcoord || (flex->shear > 0 && flex->elastic2d >= 2));
   return !flex->material->empty() || axes;
 }
@@ -1642,7 +1621,7 @@ bool mjCFlexcomp::MakeSquare(char* error, int error_sz) {
 }
 
 
-// make 3d box, ellipsoid or cylinder
+// make 2d or 3d box, ellipsoid or cylinder
 bool mjCFlexcomp::MakeBox(char* error, int error_sz, int dim, bool open) {
   bool needtex = texcoord.empty() && !def.spec.flex->material->empty();
 
@@ -1663,21 +1642,6 @@ bool mjCFlexcomp::MakeBox(char* error, int error_sz, int dim, bool open) {
   if (element.empty()) { return comperr(error, "No elements were created in box", error_sz); }
 
   return true;
-}
-
-
-// copied from user_mesh.cc
-template <typename T>
-static T* VecToArray(std::vector<T>& vector, bool clear = true) {
-  if (vector.empty())
-    return nullptr;
-  else {
-    int n    = (int)vector.size();
-    T*  cvec = (T*)mju_malloc(n * sizeof(T));
-    memcpy(cvec, vector.data(), n * sizeof(T));
-    if (clear) { vector.clear(); }
-    return cvec;
-  }
 }
 
 
@@ -1853,10 +1817,10 @@ bool mjCFlexcomp::MakeMesh(
       // only add tetrahedra with positive volume
       int    tet[3] = {face[i + 0] + 1, face[i + 1] + 1, face[i + 2] + 1};
       double edge1[3], edge2[3], edge3[3];
-      for (int i = 0; i < 3; i++) {
-        edge1[i] = point[3 * tet[0] + i] - origin[i];
-        edge2[i] = point[3 * tet[1] + i] - origin[i];
-        edge3[i] = point[3 * tet[2] + i] - origin[i];
+      for (int j = 0; j < 3; j++) {
+        edge1[j] = point[3 * tet[0] + j] - origin[j];
+        edge2[j] = point[3 * tet[1] + j] - origin[j];
+        edge3[j] = point[3 * tet[2] + j] - origin[j];
       }
       double normal[3];
       mjuu_crossvec(normal, edge1, edge2);
@@ -1878,7 +1842,7 @@ bool mjCFlexcomp::MakeMesh(
 }
 
 
-// load points and elements from GMSH file
+// load points and elements from GMSH file or mesh asset
 bool mjCFlexcomp::MakeGMSH(
     mjCModel* model, mjsCompiler* compiler, char* error, int error_sz, const mjVFS* vfs) {
   type = mjFCOMPTYPE_GMSH;
@@ -1894,6 +1858,8 @@ constexpr int eledge[3][6][2] = {
     {{1, 2}, {2, 0},   {0, 1},   {-1, -1}, {-1, -1}, {-1, -1}},
     {{0, 1}, {1, 2},   {2, 0},   {2, 3},   {0, 3},   {1, 3}  }
 };
+
+namespace {
 
 struct Stencil2D {
   static constexpr int kNumEdges          = 3;
@@ -1922,14 +1888,6 @@ struct Stencil3D {
   static constexpr int kNumEdges          = 6;
   static constexpr int kNumVerts          = 4;
   static constexpr int kNumFaces          = 3;
-  static constexpr int edge[kNumEdges][2] = {
-      {0, 1},
-      {1, 2},
-      {2, 0},
-      {2, 3},
-      {0, 3},
-      {1, 3}
-  };
   static constexpr int face[kNumVerts][3] = {
       {2, 1, 0},
       {0, 1, 3},
@@ -2020,7 +1978,9 @@ void inline MetricTensor(double*      metric,
     }
   }
 
-  if (id != T::kNumEdges * (T::kNumEdges + 1) / 2) { mju_error("incorrect stiffness matrix size"); }
+  if (id != T::kNumEdges * (T::kNumEdges + 1) / 2) {
+    throw mjCError(nullptr, "incorrect stiffness matrix size");
+  }
 }
 
 // compute local basis
@@ -2114,12 +2074,12 @@ void inline ComputeBasis<Stencil3D>(double        basis[9],
 // in-plane material frame (d1, d2) of a triangle, from its texture coordinates: d1 is the unit
 // tangent along which u increases at constant v, and d2 completes the right-handed frame with the
 // normal; returns false if the triangle or its texture coordinates are degenerate
-static bool MaterialFrame2D(double        d1[3],
-                            double        d2[3],
-                            const double* x,
-                            const int     v[3],
-                            const float*  texcoord,
-                            const int     elemtexcoord[3]) {
+bool MaterialFrame2D(double        d1[3],
+                     double        d2[3],
+                     const double* x,
+                     const int     v[3],
+                     const float*  texcoord,
+                     const int     elemtexcoord[3]) {
   // texture coordinates are floats: edges which are parallel within their precision are degenerate
   static constexpr double kMinSin = 1e-6;
 
@@ -2226,7 +2186,7 @@ void inline ComputeStiffness(std::vector<double>&       stiffness,
 // leading 3x3 block of its stiffness, in squared edge lengths), which decreases as angle^4 for a
 // sliver; returns 1 if the metric is not finite, which is the case for a degenerate triangle;
 // the metric is positive definite: a smallest eigenvalue below roundoff is clamped to 0
-static double MetricEigenvalueRatio(const double* k) {
+double MetricEigenvalueRatio(const double* k) {
   double mat[9] = {k[0], k[1], k[2], k[1], k[3], k[4], k[2], k[4], k[5]};
   for (double value : mat) {
     if (!std::isfinite(value)) { return 1; }
@@ -2238,12 +2198,12 @@ static double MetricEigenvalueRatio(const double* k) {
 }
 
 // stable Neo-Hookean quadratic metric and three signed-volume/cubic coefficients
-static void ComputeSNH(std::vector<double>&       stiffness,
-                       const std::vector<double>& body_pos,
-                       const int*                 v,
-                       int                        t,
-                       double                     young,
-                       double                     poisson) {
+void ComputeSNH(std::vector<double>&       stiffness,
+                const std::vector<double>& body_pos,
+                const int*                 v,
+                int                        t,
+                double                     young,
+                double                     poisson) {
   double  volume  = ComputeVolume<Stencil3D>(body_pos.data(), v);
   double  mu      = young / (2 * (1 + poisson));
   double  lambda  = young * poisson / ((1 + poisson) * (1 - 2 * poisson));
@@ -2269,25 +2229,23 @@ static void ComputeSNH(std::vector<double>&       stiffness,
   k[23] = 1 / (6 * volume);
 }
 
-// local tetrahedron numbering
-constexpr int kNumEdges          = Stencil2D::kNumEdges;
-constexpr int kNumVerts          = Stencil2D::kNumVerts;
-constexpr int edge[kNumEdges][2] = {
-    {1, 2},
-    {2, 0},
-    {0, 1}
-};
+}  // namespace
 
 // create map from triangles to vertices and edges and from edges to vertices
 static void CreateFlapStencil(std::vector<StencilFlap>& flaps,
                               const std::vector<int>&   simplex,
-                              const std::vector<int>&   edgeidx) {
+                              const std::vector<int>&   edgeidx,
+                              const mjCBase*            flex) {
+  constexpr int kTriEdges = Stencil2D::kNumEdges;
+  constexpr int kTriVerts = Stencil2D::kNumVerts;
+  const auto&   tri_edge  = Stencil2D::edge;
+
   // populate stencil
   int                    ne = 0;
-  int                    nt = simplex.size() / kNumVerts;
+  int                    nt = simplex.size() / kTriVerts;
   std::vector<Stencil2D> elements(nt);
   for (int t = 0; t < nt; t++) {
-    for (int v = 0; v < kNumVerts; v++) { elements[t].vertices[v] = simplex[kNumVerts * t + v]; }
+    for (int v = 0; v < kTriVerts; v++) { elements[t].vertices[v] = simplex[kTriVerts * t + v]; }
   }
 
   // map from edge vertices to their index in `edges` vector
@@ -2298,9 +2256,9 @@ static void CreateFlapStencil(std::vector<StencilFlap>& flaps,
     int* v = elements[t].vertices;
 
     // compute edges to vertices map for fast computations
-    for (int e = 0; e < kNumEdges; e++) {
-      auto pair =
-          std::pair(std::min(v[edge[e][0]], v[edge[e][1]]), std::max(v[edge[e][0]], v[edge[e][1]]));
+    for (int e = 0; e < kTriEdges; e++) {
+      auto pair = std::pair(std::min(v[tri_edge[e][0]], v[tri_edge[e][1]]),
+                            std::max(v[tri_edge[e][0]], v[tri_edge[e][1]]));
 
       // if edge is already present in the vector only store its index
       auto [it, inserted] = edge_indices.insert({pair, ne});
@@ -2312,19 +2270,19 @@ static void CreateFlapStencil(std::vector<StencilFlap>& flaps,
         // this order, to the vertices listed in flex_edge
         flap.vertices[0] = pair.first;
         flap.vertices[1] = pair.second;
-        flap.vertices[2] = v[(edge[e][1] + 1) % 3];
+        flap.vertices[2] = v[(tri_edge[e][1] + 1) % 3];
         flap.vertices[3] = -1;
         flaps.push_back(flap);
         elements[t].edges[e] = ne++;
       } else {
         elements[t].edges[e]          = it->second;
-        flaps[it->second].vertices[3] = v[(edge[e][1] + 1) % 3];
+        flaps[it->second].vertices[3] = v[(tri_edge[e][1] + 1) % 3];
       }
 
       // double check that the edge indices are consistent
       if (!edgeidx.empty()) {
-        if (elements[t].edges[e] != edgeidx[kNumEdges * t + e]) {
-          mju_error("edge indices do not match in CreateFlapStencil");
+        if (elements[t].edges[e] != edgeidx[kTriEdges * t + e]) {
+          throw mjCError(flex, "edge indices do not match in CreateFlapStencil");
         }
       }
     }
@@ -2924,6 +2882,8 @@ static int ComputeRodBending(std::vector<double>&                    bending,
 
 //----------------------------- linear elasticity --------------------------------------------------
 
+namespace {
+
 // Gauss Legendre quadrature points in 1 dimension on the interval [a, b]
 void quadratureGaussLegendre(
     double* points, double* weights, const int order, const double a, const double b) {
@@ -2997,7 +2957,10 @@ void quadratureGaussLegendre(
       weights[2 * i + 1] = kW[i] * dpdx;
     }
   } else {
-    mju_error("Integration order > 3 not yet supported.");
+    throw mjCError(nullptr,
+                   "Unsupported integration order %d (expected 1, 2, 3, 4, 5, or 8).",
+                   nullptr,
+                   order);
   }
 }
 
@@ -3014,12 +2977,10 @@ double phi(const double s, const int i, const int order) {
       case 2:
         return 2 * s * s - s;
       default:
-        mjERROR("invalid index %d", i);
-        return 0;
+        throw mjCError(nullptr, "invalid index %d", nullptr, i);
     }
   } else {
-    mju_error("Order must be 1 or 2.");
-    return 0;
+    throw mjCError(nullptr, "Order must be 1 or 2.");
   }
 }
 
@@ -3036,12 +2997,10 @@ double dphi(const double s, const int i, const int order) {
       case 2:
         return 4 * s - 1;
       default:
-        mjERROR("invalid index %d, must be 0, 1, or 2", i);
-        return 0;
+        throw mjCError(nullptr, "invalid index %d, must be 0, 1, or 2", nullptr, i);
     }
   } else {
-    mju_error("Order must be 1 or 2.");
-    return 0;
+    throw mjCError(nullptr, "Order must be 1 or 2.");
   }
 }
 
@@ -3265,6 +3224,8 @@ void inline ComputeLinearStiffness(std::vector<double>&       K,
     }
   }
 }
+
+}  // namespace
 
 
 // Eigendecompose cell stiffness matrix and store scaled eigenvectors.
@@ -3587,11 +3548,11 @@ void mjCFlex::PointToLocal() {
 
 void mjCFlex::NameSpace(const mjCModel* m) {
   mjCBase::NameSpace(m);
-  for (auto& name : spec_vertbody_) {
-    if (!name.empty() && name != "world") { name = m->prefix + name + m->suffix; }
+  for (auto& bodyname : spec_vertbody_) {
+    if (!bodyname.empty() && bodyname != "world") { bodyname = m->prefix + bodyname + m->suffix; }
   }
-  for (auto& name : spec_nodebody_) {
-    if (!name.empty() && name != "world") { name = m->prefix + name + m->suffix; }
+  for (auto& bodyname : spec_nodebody_) {
+    if (!bodyname.empty() && bodyname != "world") { bodyname = m->prefix + bodyname + m->suffix; }
   }
   if (model != m) {
     for (auto& mat : spec_material_) {
@@ -3666,8 +3627,8 @@ void mjCFlex::ResolveReferences(const mjCModel* m) {
 mjCGauge mjCFlex::BodyGauge() const {
   std::vector<const mjCBase*> bodies;
   for (const std::vector<std::string>* names : {&spec_vertbody_, &spec_nodebody_}) {
-    for (const std::string& name : *names) {
-      if (const mjCBase* body = model->FindObject(mjOBJ_BODY, name)) { bodies.push_back(body); }
+    for (const std::string& bodyname : *names) {
+      if (const mjCBase* body = model->FindObject(mjOBJ_BODY, bodyname)) { bodies.push_back(body); }
     }
   }
   return LowestContainerGauge(bodies);
@@ -3696,6 +3657,7 @@ void mjCFlex::ApplyGauge() {
   sectionsize[1]  *= fl;
   margin          *= fl;
   gap             *= fl;
+  adhesion        *= g.Force(-1, 1);
   solimp[2]       *= fl;
   friction[1]     *= fl;
   friction[2]     *= fl;
@@ -3729,188 +3691,340 @@ bool mjCFlex::IsSimple() const {
 }
 
 
-std::string mjCFlex::ComputeStiffnessCacheKey(const std::vector<double>& nodexpos_local) const {
-  std::size_t hash = 0;
-  auto combine     = [&hash](std::size_t v) { hash ^= v + 0x9e3779b9 + (hash << 6) + (hash >> 2); };
+namespace {
 
-  combine(std::hash<double>{}(young));
-  combine(std::hash<double>{}(poisson));
-  combine(std::hash<double>{}((elastic2d >= 2 && !has_strain_eq) ? shear : 0.0));
-  combine(std::hash<int>{}(dim));
-  combine(std::hash<int>{}(spec.order));
-  combine(std::hash<int>{}(spec.cellcount[0]));
-  combine(std::hash<int>{}(spec.cellcount[1]));
-  combine(std::hash<int>{}(spec.cellcount[2]));
+struct CacheDigest128 {
+  std::uint64_t h1 = 14695981039346656037ULL;
+  std::uint64_t h2 = 0x517cc1b727220a95ULL;
 
-  // element type and stored representation (raw stiffness or strain eigenmodes)
-  combine(std::hash<int>{}(elastic2d != 0));
-  combine(std::hash<double>{}(thickness));
-  combine(std::hash<bool>{}(has_strain_eq));
-
-  // compute bounding box from vertex positions
-  if (!vert_.empty()) {
-    double minx = vert_[0], maxx = vert_[0];
-    double miny = vert_[1], maxy = vert_[1];
-    double minz = vert_[2], maxz = vert_[2];
-    for (std::size_t i = 3; i < vert_.size(); i += 3) {
-      minx = std::min(minx, vert_[i]);
-      maxx = std::max(maxx, vert_[i]);
-      miny = std::min(miny, vert_[i + 1]);
-      maxy = std::max(maxy, vert_[i + 1]);
-      minz = std::min(minz, vert_[i + 2]);
-      maxz = std::max(maxz, vert_[i + 2]);
+  void MixBytes(const void* data, std::size_t n) {
+    const auto* p = static_cast<const std::uint8_t*>(data);
+    for (std::size_t i = 0; i < n; ++i) {
+      h1 = (h1 ^ p[i]) * 1099511628211ULL;
+      h2 = (h2 ^ static_cast<std::uint64_t>(p[i] + 0x9eU)) * 0xd6e8feb86659fd93ULL;
     }
-    combine(std::hash<double>{}(maxx - minx));
-    combine(std::hash<double>{}(maxy - miny));
-    combine(std::hash<double>{}(maxz - minz));
+    h1 ^= h1 >> 31;
+    h2 ^= h2 >> 29;
   }
 
-  for (double x : nodexpos_local) { combine(std::hash<double>{}(x)); }
-
-  for (double v : vert_) { combine(std::hash<double>{}(v)); }
-
-  for (int e : elem_) { combine(std::hash<int>{}(e)); }
-
-  for (bool empty : cell_empty) { combine(std::hash<bool>{}(empty)); }
-
-  for (double vol : cell_vol) { combine(std::hash<double>{}(vol)); }
-
-  for (const auto& alphas : cell_alphas) {
-    for (double a : alphas) { combine(std::hash<double>{}(a)); }
+  template <typename T>
+  void AddVal(const T& v) {
+    MixBytes(&v, sizeof(v));
   }
 
-  for (int s : shell) { combine(std::hash<int>{}(s)); }
+  void AddDouble(double x) {
+    double c = (x == 0.0) ? 0.0 : x;
+    MixBytes(&c, sizeof(c));
+  }
 
-  return "flex_stiffness:" + std::to_string(hash);
+  void AddDoubleVec(const std::vector<double>& v) {
+    AddVal(v.size());
+    for (double x : v) { AddDouble(x); }
+  }
+
+  void AddBoolVec(const std::vector<bool>& v) {
+    AddVal(v.size());
+    for (bool b : v) {
+      std::uint8_t c = b ? 1 : 0;
+      AddVal(c);
+    }
+  }
+
+  template <typename T>
+  void AddPodVec(const std::vector<T>& v) {
+    AddVal(v.size());
+    if (!v.empty()) { MixBytes(v.data(), v.size() * sizeof(T)); }
+  }
+
+  std::string Format(const char* prefix) const {
+    char suffix[40];
+    std::snprintf(suffix,
+                  sizeof(suffix),
+                  "#%016llx%016llx",
+                  static_cast<unsigned long long>(h1),
+                  static_cast<unsigned long long>(h2));
+    return std::string(prefix) + suffix;
+  }
+};
+
+struct QuantizedPositive {
+  int          exp = 0;
+  std::int64_t sig = 0;
+
+  bool operator==(const QuantizedPositive& o) const { return exp == o.exp && sig == o.sig; }
+};
+
+// quantize a positive double to ~1e-9 relative precision, folding power-of-2
+// boundaries so 1.0 - 1e-15 and 1.0 map to the same representation
+QuantizedPositive QuantizePositive(double x) {
+  int          exp = 0;
+  double       m   = std::frexp(x, &exp);  // m in [0.5, 1.0)
+  std::int64_t sig = static_cast<std::int64_t>(std::llround(m * 1e9));
+  if (sig >= 1000000000LL) {
+    sig  = 500000000LL;
+    exp += 1;
+  }
+  return {exp, sig};
 }
 
-
-bool mjCFlex::LoadCachedStiffness(const std::vector<double>& nodexpos_local) {
-  mjCCache* cache = reinterpret_cast<mjCCache*>(mj_getCache()->impl_);
-  if (!cache) return false;
-
-  std::string key = ComputeStiffnessCacheKey(nodexpos_local);
-
-  auto load_fn = [this](const void* data) {
-    const auto* cached = static_cast<const std::vector<double>*>(data);
-    stiffness          = *cached;
-    return true;
-  };
-
-  mjpResourceProvider dummy_provider{};
-  dummy_provider.modified = [](const mjResource*, const char*) { return 0; };
-  mjResource dummy_resource{};
-  dummy_resource.name         = const_cast<char*>(key.c_str());
-  dummy_resource.timestamp[0] = '\0';
-  dummy_resource.provider     = &dummy_provider;
-
-  return cache->PopulateData(key, &dummy_resource, load_fn);
+// synthetic resource for content-addressed flex cache entries (never stale)
+mjResource MakeFlexCacheResource(const std::string& key) {
+  static constexpr mjpResourceProvider kProvider = []() {
+    mjpResourceProvider provider{};
+    provider.modified = [](const mjResource*, const char*) { return 0; };
+    return provider;
+  }();
+  mjResource resource{};
+  resource.name         = const_cast<char*>(key.c_str());
+  resource.timestamp[0] = '\0';
+  resource.provider     = &kProvider;
+  return resource;
 }
 
+struct StiffnessCacheSig {
+  double                           young         = 0.0;
+  double                           poisson       = 0.0;
+  int                              order         = 0;
+  std::array<int, 3>               cellcount     = {0, 0, 0};
+  bool                             has_strain_eq = false;
+  std::vector<double>              nodexpos_local;
+  std::vector<bool>                cell_empty;
+  std::vector<std::vector<double>> cell_alphas;
 
-void mjCFlex::CacheStiffness(const std::vector<double>& nodexpos_local) {
-  mjCCache* cache = reinterpret_cast<mjCCache*>(mj_getCache()->impl_);
-  if (!cache || stiffness.empty()) return;
+  std::size_t ExtraBytes() const {
+    std::size_t bytes = sizeof(double) * nodexpos_local.size() +
+                        cell_empty.size() / 8 +
+                        sizeof(std::vector<double>) * cell_alphas.size();
+    for (const auto& alphas : cell_alphas) { bytes += sizeof(double) * alphas.size(); }
+    return bytes;
+  }
+};
 
-  std::string key = ComputeStiffnessCacheKey(nodexpos_local);
+struct StiffnessCacheView {
+  double                                  young;
+  double                                  poisson;
+  int                                     order;
+  std::array<int, 3>                      cellcount;
+  bool                                    has_strain_eq;
+  const std::vector<double>&              nodexpos_local;
+  const std::vector<bool>&                cell_empty;
+  const std::vector<std::vector<double>>& cell_alphas;
 
-  auto* cached = new std::vector<double>(stiffness);
+  bool Matches(const StiffnessCacheSig& o) const {
+    return young == o.young &&
+           poisson == o.poisson &&
+           order == o.order &&
+           cellcount == o.cellcount &&
+           has_strain_eq == o.has_strain_eq &&
+           nodexpos_local == o.nodexpos_local &&
+           cell_empty == o.cell_empty &&
+           cell_alphas == o.cell_alphas;
+  }
 
-  std::size_t size = sizeof(*cached) + sizeof(double) * stiffness.size();
+  std::string DigestKey() const {
+    CacheDigest128 d;
+    d.AddDouble(young);
+    d.AddDouble(poisson);
+    d.AddVal(order);
+    d.AddVal(cellcount[0]);
+    d.AddVal(cellcount[1]);
+    d.AddVal(cellcount[2]);
+    d.AddVal(static_cast<std::uint8_t>(has_strain_eq));
+    d.AddDoubleVec(nodexpos_local);
+    d.AddBoolVec(cell_empty);
+    d.AddVal(cell_alphas.size());
+    for (const auto& alphas : cell_alphas) { d.AddDoubleVec(alphas); }
+    return d.Format("mjCFlex:stiffness:");
+  }
 
-  std::shared_ptr<const void> cached_data(cached, [](const void* data) {
-    delete static_cast<const std::vector<double>*>(data);
-  });
+  StiffnessCacheSig ToOwned() const {
+    return {
+        young,
+        poisson,
+        order,
+        cellcount,
+        has_strain_eq,
+        nodexpos_local,
+        cell_empty,
+        cell_alphas,
+    };
+  }
+};
 
-  mjResource dummy_resource{};
-  dummy_resource.name         = const_cast<char*>(key.c_str());
-  dummy_resource.timestamp[0] = '\0';
+struct CachedStiffness {
+  StiffnessCacheSig   sig;
+  std::vector<double> stiffness;
+};
 
-  cache->Insert("", key, &dummy_resource, cached_data, size);
-}
+struct FcmCacheSig {
+  int                              fdim            = 0;
+  int                              order           = 0;
+  std::array<int, 3>               cellcount       = {0, 0, 0};
+  int                              ne              = 0;
+  std::array<QuantizedPositive, 3> aspect          = {};
+  QuantizedPositive                submicron_scale = {};
+  std::vector<int>                 elems;
+  std::vector<std::int64_t>        coords;
 
+  bool operator==(const FcmCacheSig& o) const {
+    return fdim == o.fdim &&
+           order == o.order &&
+           cellcount == o.cellcount &&
+           ne == o.ne &&
+           aspect == o.aspect &&
+           submicron_scale == o.submicron_scale &&
+           elems == o.elems &&
+           coords == o.coords;
+  }
+
+  std::string DigestKey() const {
+    CacheDigest128 d;
+    d.AddVal(fdim);
+    d.AddVal(order);
+    d.AddVal(cellcount[0]);
+    d.AddVal(cellcount[1]);
+    d.AddVal(cellcount[2]);
+    d.AddVal(ne);
+    for (const auto& q : aspect) {
+      d.AddVal(q.exp);
+      d.AddVal(q.sig);
+    }
+    d.AddVal(submicron_scale.exp);
+    d.AddVal(submicron_scale.sig);
+    d.AddPodVec(elems);
+    d.AddPodVec(coords);
+    return d.Format("mjCFlex:fcm:");
+  }
+
+  std::size_t ExtraBytes() const {
+    return sizeof(int) * elems.size() + sizeof(std::int64_t) * coords.size();
+  }
+};
 
 struct CachedFcmGeometry {
+  FcmCacheSig                      sig;
   std::vector<bool>                cell_empty;
   std::vector<bool>                cell_full;
   std::vector<double>              cell_vol;
   std::vector<std::vector<double>> cell_alphas;
 };
 
-
-std::string mjCFlex::ComputeFcmCacheKey(
-    const double* vpos, const int* elems, int ne, int fdim, const double minmax[6]) const {
-  std::size_t hash = 0;
-  auto combine     = [&hash](std::size_t v) { hash ^= v + 0x9e3779b9 + (hash << 6) + (hash >> 2); };
-
-  combine(std::hash<int>{}(fdim));
-  combine(std::hash<int>{}(spec.order));
-  combine(std::hash<int>{}(spec.cellcount[0]));
-  combine(std::hash<int>{}(spec.cellcount[1]));
-  combine(std::hash<int>{}(spec.cellcount[2]));
-  combine(std::hash<int>{}(ne));
-
-  double inv_d[3] = {
-      (minmax[3] - minmax[0] > mjMINVAL) ? 1.0 / (minmax[3] - minmax[0]) : 0.0,
-      (minmax[4] - minmax[1] > mjMINVAL) ? 1.0 / (minmax[4] - minmax[1]) : 0.0,
-      (minmax[5] - minmax[2] > mjMINVAL) ? 1.0 / (minmax[5] - minmax[2]) : 0.0,
-  };
-  auto qcoord = [](double u) { return static_cast<std::int64_t>(std::llround(u * 1e9)); };
-
-  int nvpe = fdim + 1;
-  for (int e = 0; e < ne; e++) {
-    int vids[4];
-    for (int v = 0; v < nvpe; v++) { vids[v] = elems[e * nvpe + v]; }
-    if (fdim == 3) { std::sort(vids, vids + 4); }
-    for (int v = 0; v < nvpe; v++) {
-      int vid = vids[v];
-      combine(std::hash<int>{}(vid));
-      for (int d = 0; d < 3; d++) {
-        double u = (vpos[3 * vid + d] - minmax[d]) * inv_d[d];
-        combine(std::hash<std::int64_t>{}(qcoord(u)));
-      }
-    }
+// build canonical FCM signature preserving aspect ratio and triangle winding;
+// returns false if inputs are out of quantizable range so caching is skipped
+bool BuildFcmCacheSig(const double* vpos,
+                      const int*    elems,
+                      int           ne,
+                      int           fdim,
+                      int           order,
+                      const int     cellcount[3],
+                      const double  minmax[6],
+                      FcmCacheSig*  out) {
+  if (fdim < 1 || fdim > 3) { return false; }
+  double dx = minmax[3] - minmax[0];
+  double dy = minmax[4] - minmax[1];
+  double dz = minmax[5] - minmax[2];
+  if (!std::isfinite(dx) ||
+      !std::isfinite(dy) ||
+      !std::isfinite(dz) ||
+      dx <= mjMINVAL ||
+      dy <= mjMINVAL ||
+      dz <= mjMINVAL) {
+    return false;
+  }
+  double max_ext = std::max({dx, dy, dz});
+  int    nvpe    = fdim + 1;
+  int    max_vid = -1;
+  for (int i = 0; i < ne * nvpe; ++i) {
+    if (elems[i] < 0) { return false; }
+    if (elems[i] > max_vid) { max_vid = elems[i]; }
   }
 
-  return "flex_fcm:" + std::to_string(hash);
+  out->fdim      = fdim;
+  out->order     = std::max(1, order);
+  out->cellcount = {cellcount[0], cellcount[1], cellcount[2]};
+  out->ne        = ne;
+  out->aspect    = {
+      QuantizePositive(dx / max_ext),
+      QuantizePositive(dy / max_ext),
+      QuantizePositive(dz / max_ext),
+  };
+  // IsClosedSurfaceMesh (fdim == 2) and integrate_tet_collection (fdim >= 2)
+  // clamp their weld scale floor to 1e-6; distinguish tiny sub-micron meshes
+  // from uniformly scaled >= 1e-6 copies
+  out->submicron_scale =
+      (fdim >= 2 && max_ext < 1e-6) ? QuantizePositive(max_ext) : QuantizedPositive{};
+
+  double inv_d[3] = {1.0 / dx, 1.0 / dy, 1.0 / dz};
+  out->elems.clear();
+  out->elems.reserve(static_cast<std::size_t>(ne) * nvpe);
+  out->coords.clear();
+  std::vector<int> remap(static_cast<std::size_t>(max_vid) + 1, -1);
+  int              next_id = 0;
+
+  for (int e = 0; e < ne; ++e) {
+    int vids[4];
+    for (int v = 0; v < nvpe; ++v) { vids[v] = elems[e * nvpe + v]; }
+    if (fdim == 3) { std::sort(vids, vids + 4); }
+    for (int v = 0; v < nvpe; ++v) {
+      int vid = vids[v];
+      int rid = remap[vid];
+      if (rid < 0) {
+        std::int64_t qc[3];
+        for (int d = 0; d < 3; ++d) {
+          double u = (vpos[3 * vid + d] - minmax[d]) * inv_d[d];
+          if (!std::isfinite(u) || std::abs(u) > 1e8) { return false; }
+          qc[d] = static_cast<std::int64_t>(std::llround(u * 1e9));
+        }
+        rid        = next_id++;
+        remap[vid] = rid;
+        out->coords.push_back(qc[0]);
+        out->coords.push_back(qc[1]);
+        out->coords.push_back(qc[2]);
+      }
+      out->elems.push_back(rid);
+    }
+  }
+  return true;
 }
 
-
-bool mjCFlex::LoadCachedFcmGeometry(const std::string& key) {
-  mjCCache* cache = reinterpret_cast<mjCCache*>(mj_getCache()->impl_);
-  if (!cache) return false;
-
-  auto load_fn = [this](const void* data) {
+bool LoadFcmFromCache(mjCCache*                         cache,
+                      const std::string&                key,
+                      const FcmCacheSig&                sig,
+                      std::vector<bool>&                cell_empty,
+                      std::vector<bool>&                cell_full,
+                      std::vector<double>&              cell_vol,
+                      std::vector<std::vector<double>>& cell_alphas) {
+  auto load_fn = [&](const void* data) {
     const auto* cached = static_cast<const CachedFcmGeometry*>(data);
-    cell_empty         = cached->cell_empty;
-    cell_full          = cached->cell_full;
-    cell_vol           = cached->cell_vol;
-    cell_alphas        = cached->cell_alphas;
+    if (!(cached->sig == sig)) { return false; }
+    cell_empty  = cached->cell_empty;
+    cell_full   = cached->cell_full;
+    cell_vol    = cached->cell_vol;
+    cell_alphas = cached->cell_alphas;
     return true;
   };
-
-  mjpResourceProvider dummy_provider{};
-  dummy_provider.modified = [](const mjResource*, const char*) { return 0; };
-  mjResource dummy_resource{};
-  dummy_resource.name         = const_cast<char*>(key.c_str());
-  dummy_resource.timestamp[0] = '\0';
-  dummy_resource.provider     = &dummy_provider;
-
-  return cache->PopulateData(key, &dummy_resource, load_fn);
+  mjResource dummy_resource = MakeFlexCacheResource(key);
+  return cache->PopulateData(key, &dummy_resource, load_fn, &mjCCacheTag::kFlexFcm);
 }
 
-
-void mjCFlex::CacheFcmGeometry(const std::string& key) {
-  mjCCache* cache = reinterpret_cast<mjCCache*>(mj_getCache()->impl_);
-  if (!cache || cell_empty.empty()) return;
+void StoreFcmInCache(mjCCache*                               cache,
+                     const std::string&                      key,
+                     FcmCacheSig&&                           sig,
+                     const std::vector<bool>&                cell_empty,
+                     const std::vector<bool>&                cell_full,
+                     const std::vector<double>&              cell_vol,
+                     const std::vector<std::vector<double>>& cell_alphas) {
+  if (!cache || cache->Capacity() == 0 || cell_empty.empty()) return;
 
   auto* cached        = new CachedFcmGeometry();
+  cached->sig         = std::move(sig);
   cached->cell_empty  = cell_empty;
   cached->cell_full   = cell_full;
   cached->cell_vol    = cell_vol;
   cached->cell_alphas = cell_alphas;
 
   std::size_t size = sizeof(*cached) +
+                     cached->sig.ExtraBytes() +
                      cell_empty.size() / 8 +
                      cell_full.size() / 8 +
                      sizeof(double) * cell_vol.size() +
@@ -3921,11 +4035,82 @@ void mjCFlex::CacheFcmGeometry(const std::string& key) {
     delete static_cast<const CachedFcmGeometry*>(data);
   });
 
-  mjResource dummy_resource{};
-  dummy_resource.name         = const_cast<char*>(key.c_str());
-  dummy_resource.timestamp[0] = '\0';
+  mjResource dummy_resource = MakeFlexCacheResource(key);
+  cache->Insert("", key, &dummy_resource, cached_data, size, &mjCCacheTag::kFlexFcm);
+}
 
-  cache->Insert("", key, &dummy_resource, cached_data, size);
+StiffnessCacheView MakeStiffnessView(double                                  young,
+                                     double                                  poisson,
+                                     int                                     order,
+                                     const int                               cellcount[3],
+                                     bool                                    has_strain_eq,
+                                     const std::vector<double>&              nodexpos_local,
+                                     const std::vector<bool>&                cell_empty,
+                                     const std::vector<std::vector<double>>& cell_alphas) {
+  return {
+      has_strain_eq ? 1e1 : young,
+      has_strain_eq ? 0.3 : poisson,
+      order,
+      {cellcount[0], cellcount[1], cellcount[2]},
+      has_strain_eq,
+      nodexpos_local,
+      cell_empty,
+      cell_alphas,
+  };
+}
+
+}  // namespace
+
+
+bool mjCFlex::LoadCachedStiffness(const std::vector<double>& nodexpos_local) {
+  mjCCache* cache = reinterpret_cast<mjCCache*>(mj_getCache()->impl_);
+  if (!cache || cache->Capacity() == 0) return false;
+
+  StiffnessCacheView view = MakeStiffnessView(young,
+                                              poisson,
+                                              spec.order,
+                                              spec.cellcount,
+                                              has_strain_eq,
+                                              nodexpos_local,
+                                              cell_empty,
+                                              cell_alphas);
+
+  std::string key     = view.DigestKey();
+  auto        load_fn = [this, &view](const void* data) {
+    const auto* cached = static_cast<const CachedStiffness*>(data);
+    if (!view.Matches(cached->sig)) { return false; }
+    stiffness = cached->stiffness;
+    return true;
+  };
+
+  mjResource dummy_resource = MakeFlexCacheResource(key);
+  return cache->PopulateData(key, &dummy_resource, load_fn, &mjCCacheTag::kFlexStiffness);
+}
+
+
+void mjCFlex::CacheStiffness(const std::vector<double>& nodexpos_local) {
+  mjCCache* cache = reinterpret_cast<mjCCache*>(mj_getCache()->impl_);
+  if (!cache || cache->Capacity() == 0 || stiffness.empty()) return;
+
+  StiffnessCacheView view = MakeStiffnessView(young,
+                                              poisson,
+                                              spec.order,
+                                              spec.cellcount,
+                                              has_strain_eq,
+                                              nodexpos_local,
+                                              cell_empty,
+                                              cell_alphas);
+
+  auto*       cached = new CachedStiffness{view.ToOwned(), stiffness};
+  std::string key    = view.DigestKey();
+  std::size_t size = sizeof(*cached) + cached->sig.ExtraBytes() + sizeof(double) * stiffness.size();
+
+  std::shared_ptr<const void> cached_data(cached, [](const void* data) {
+    delete static_cast<const CachedStiffness*>(data);
+  });
+
+  mjResource dummy_resource = MakeFlexCacheResource(key);
+  cache->Insert("", key, &dummy_resource, cached_data, size, &mjCCacheTag::kFlexStiffness);
 }
 
 
@@ -3938,6 +4123,15 @@ void mjCFlex::Compile(const mjVFS* vfs) {
   if (dim < 1 || dim > 3) { throw mjCError(this, "dim must be 1, 2 or 3"); }
   if (condim != 1 && condim != 3 && condim != 4 && condim != 6) {
     throw mjCError(this, "invalid condim in flex");
+  }
+  if (!std::isfinite(adhesion) || adhesion < 0 || !std::isfinite(static_cast<mjtNum>(adhesion))) {
+    throw mjCError(this, "flex adhesion must be finite and non-negative");
+  }
+  if (!std::isfinite(gap) || gap < 0 || !std::isfinite(static_cast<mjtNum>(gap))) {
+    throw mjCError(this, "flex gap must be finite and non-negative");
+  }
+  if (adhesionside < 0 || adhesionside > 2) {
+    throw mjCError(this, "flex adhesionside must be 0 (both), 1 (pos), or 2 (neg)");
   }
   if (elem_.empty()) { throw mjCError(this, "elem is empty"); }
   if (elem_.size() % (dim + 1)) { throw mjCError(this, "elem size must be multiple of (dim+1)"); }
@@ -4050,11 +4244,8 @@ void mjCFlex::Compile(const mjVFS* vfs) {
     }
   }
 
-  // no elemtexcoord: copy from faces
-  if (elemtexcoord_.empty() && !texcoord_.empty()) {
-    elemtexcoord_.assign((dim + 1) * nelem, 0);
-    memcpy(elemtexcoord_.data(), elem_.data(), (dim + 1) * nelem * sizeof(int));
-  }
+  // no elemtexcoord: copy from elements
+  if (elemtexcoord_.empty() && !texcoord_.empty()) { elemtexcoord_ = elem_; }
 
   // resolve material name(s)
   if (!material_.empty() && material_.size() != 1 && (int)material_.size() != nelem) {
@@ -4113,25 +4304,27 @@ void mjCFlex::Compile(const mjVFS* vfs) {
   }
 
   // determine centered if not already set
-  if (!centered && !interpolated) {
-    centered = true;
-    for (const auto& vert : vert_) {
-      if (vert != 0) {
+  if (!centered) {
+    const std::vector<double>& coords = interpolated ? node_ : vert_;
+    centered                          = true;
+    for (double coord : coords) {
+      if (coord != 0) {
         centered = false;
         break;
       }
     }
   }
 
-  if (!centered && interpolated) {
-    centered = true;
-    for (const auto& node : node_) {
-      if (node != 0) {
-        centered = false;
-        break;
-      }
+  // true if body has no geoms or child bodies and only slide joints (exact count if > 0)
+  auto is_free_slide_only = [](const mjCBody* body, int required_joints = 0) {
+    bool count_ok = required_joints > 0 ? static_cast<int>(body->joints.size()) == required_joints
+                                        : !body->joints.empty();
+    if (!count_ok || !body->geoms.empty() || !body->bodies.empty()) { return false; }
+    for (const mjCJoint* jnt : body->joints) {
+      if (jnt->spec.type != mjJNT_SLIDE) { return false; }
     }
-  }
+    return true;
+  };
 
   // disallow joint damping on free flex vertex/node bodies
   if (!rigid) {
@@ -4141,15 +4334,7 @@ void mjCFlex::Compile(const mjVFS* vfs) {
     for (int bid : bodyids) {
       if (body_count[bid] != 1) continue;
       mjCBody* pbody = model->Bodies()[bid];
-      if (pbody->joints.empty() || !pbody->geoms.empty() || !pbody->bodies.empty()) { continue; }
-      bool all_slide = true;
-      for (const mjCJoint* jnt : pbody->joints) {
-        if (jnt->spec.type != mjJNT_SLIDE) {
-          all_slide = false;
-          break;
-        }
-      }
-      if (!all_slide) continue;
+      if (!is_free_slide_only(pbody)) { continue; }
       for (const mjCJoint* jnt : pbody->joints) {
         bool has_damping = (jnt->spec.springdamper[0] > 0 && jnt->spec.springdamper[1] > 0);
         for (int p = 0; p <= mjNPOLY; p++) {
@@ -4168,20 +4353,24 @@ void mjCFlex::Compile(const mjVFS* vfs) {
     }
   }
 
-  // compute global vertex positions
-  vertxpos = std::vector<double>(3 * nvert);
-  for (int i = 0; i < nvert; i++) {
-    // get body id, set vertxpos = body.xpos0
-    int b = vertbodyid.size() == 1 ? vertbodyid[0] : vertbodyid[i];
-    mjuu_copyvec(vertxpos.data() + 3 * i, model->Bodies()[b]->xpos0, 3);
-
-    // add vertex offset within body if not centered
-    if (!centered || interpolated) {
-      double offset[3];
-      mjuu_rotVecQuat(offset, vert_.data() + 3 * i, model->Bodies()[b]->xquat0);
-      mjuu_addtovec(vertxpos.data() + 3 * i, offset, 3);
+  // compute global vertex and node positions
+  auto global_positions = [this](int                        count,
+                                 const std::vector<int>&    bodyid,
+                                 const std::vector<double>& local_pos,
+                                 bool                       add_offset) {
+    std::vector<double> xpos(3 * count);
+    for (int i = 0; i < count; i++) {
+      int b = bodyid.size() == 1 ? bodyid[0] : bodyid[i];
+      mjuu_copyvec(xpos.data() + 3 * i, model->Bodies()[b]->xpos0, 3);
+      if (add_offset) {
+        double offset[3];
+        mjuu_rotVecQuat(offset, local_pos.data() + 3 * i, model->Bodies()[b]->xquat0);
+        mjuu_addtovec(xpos.data() + 3 * i, offset, 3);
+      }
     }
-  }
+    return xpos;
+  };
+  vertxpos = global_positions(nvert, vertbodyid, vert_, !centered || interpolated);
 
   if (interpolated) {
     // this should happen in ResolveReferences but we need a body id in this loop to compute
@@ -4189,20 +4378,7 @@ void mjCFlex::Compile(const mjVFS* vfs) {
     vertbodyid.assign(nvert, -1);
   }
 
-  // compute global node positions
-  std::vector<double> nodexpos = std::vector<double>(3 * nnode);
-  for (int i = 0; i < nnode; i++) {
-    // get body id, set nodexpos = body.xpos0
-    int b = nodebodyid[i];
-    mjuu_copyvec(nodexpos.data() + 3 * i, model->Bodies()[b]->xpos0, 3);
-
-    // add node offset within body if not centered
-    if (!centered) {
-      double offset[3];
-      mjuu_rotVecQuat(offset, node_.data() + 3 * i, model->Bodies()[b]->xquat0);
-      mjuu_addtovec(nodexpos.data() + 3 * i, offset, 3);
-    }
-  }
+  std::vector<double> nodexpos = global_positions(nnode, nodebodyid, node_, !centered);
 
   // compute unrotated node positions for stiffness computation
   double              R0[9]          = {1, 0, 0, 0, 1, 0, 0, 0, 1};  // identity by default
@@ -4226,13 +4402,9 @@ void mjCFlex::Compile(const mjVFS* vfs) {
       mjuu_crossvec(nrm, v01, v02);
       if (mjuu_dot3(nrm, v03) > 0) {
         // flip orientation
-        int tmp                  = elem_[e * (dim + 1) + 1];
-        elem_[e * (dim + 1) + 1] = elem_[e * (dim + 1) + 2];
-        elem_[e * (dim + 1) + 2] = tmp;
+        std::swap(elem_[e * (dim + 1) + 1], elem_[e * (dim + 1) + 2]);
         if (!elemtexcoord_.empty()) {
-          int ttmp                         = elemtexcoord_[e * (dim + 1) + 1];
-          elemtexcoord_[e * (dim + 1) + 1] = elemtexcoord_[e * (dim + 1) + 2];
-          elemtexcoord_[e * (dim + 1) + 2] = ttmp;
+          std::swap(elemtexcoord_[e * (dim + 1) + 1], elemtexcoord_[e * (dim + 1) + 2]);
         }
       }
     }
@@ -4248,8 +4420,8 @@ void mjCFlex::Compile(const mjVFS* vfs) {
   for (unsigned f = 0; f < elem_.size() / (dim + 1); f++) {
     int* v = elem_.data() + f * (dim + 1);
     for (int e = 0; e < kNumEdges[dim - 1]; e++) {
-      auto pair = std::pair(min(v[eledge[dim - 1][e][0]], v[eledge[dim - 1][e][1]]),
-                            max(v[eledge[dim - 1][e][0]], v[eledge[dim - 1][e][1]]));
+      auto pair = std::pair(std::min(v[eledge[dim - 1][e][0]], v[eledge[dim - 1][e][1]]),
+                            std::max(v[eledge[dim - 1][e][0]], v[eledge[dim - 1][e][1]]));
 
       // if edge is already present in the vector only store its index
       auto [it, inserted] = edge_indices.insert({pair, nedge});
@@ -4267,7 +4439,7 @@ void mjCFlex::Compile(const mjVFS* vfs) {
   nedge = (int)edge.size();
 
   // create flap stencil
-  if (dim == 2) { CreateFlapStencil(flaps, elem_, edgeidx_); }
+  if (dim == 2) { CreateFlapStencil(flaps, elem_, edgeidx_, this); }
 
   // compute elasticity
   if (shear < 0) { throw mjCError(this, "shear modulus must be non-negative"); }
@@ -4306,7 +4478,7 @@ void mjCFlex::Compile(const mjVFS* vfs) {
       }
     }
 
-    // linear elasticity
+    // allocate per-element stretching stiffness
     if (!interpolated && dim > 1) { stiffness.assign((dim == 3 ? 24 : 21) * nelem, 0); }
 
     // geometrically nonlinear elasticity
@@ -4557,16 +4729,6 @@ void mjCFlex::Compile(const mjVFS* vfs) {
     }
   }
 
-  // placeholder for setting plugins parameters, currently not used
-  for (const auto& vbodyid : vertbodyid) {
-    if (vbodyid < 0) { continue; }
-    if (model->Bodies()[vbodyid]->plugin.element) {
-      mjCPlugin* plugin_instance =
-          static_cast<mjCPlugin*>(model->Bodies()[vbodyid]->plugin.element);
-      if (!plugin_instance) { throw mjCError(this, "plugin instance not found"); }
-    }
-  }
-
   // create shell fragments
   CreateShell();
 
@@ -4632,14 +4794,7 @@ void mjCFlex::Compile(const mjVFS* vfs) {
 
     auto has_free_node_body = [&](int bid) {
       if (bid <= 0 || supported_bodies.count(bid)) { return false; }
-      const mjCBody* pbody = model->Bodies()[bid];
-      if (pbody->joints.empty() || !pbody->geoms.empty() || !pbody->bodies.empty()) {
-        return false;
-      }
-      for (const mjCJoint* jnt : pbody->joints) {
-        if (jnt->spec.type != mjJNT_SLIDE) { return false; }
-      }
-      return true;
+      return is_free_slide_only(model->Bodies()[bid]);
     };
 
     for (mjCFlex* f : model->Flexes()) {
@@ -4667,41 +4822,25 @@ void mjCFlex::Compile(const mjVFS* vfs) {
 
   // disallow joints on the parent/ancestor body of an unpinned 3-slider flex
   if (!rigid) {
-    auto free_slider_parent = [&](int bid) -> const mjCBody* {
-      if (bid <= 0) { return nullptr; }
-      const mjCBody* pbody = model->Bodies()[bid];
-      if (pbody->joints.size() != 3 || !pbody->geoms.empty() || !pbody->bodies.empty()) {
-        return nullptr;
-      }
-      for (const mjCJoint* jnt : pbody->joints) {
-        if (jnt->spec.type != mjJNT_SLIDE) { return nullptr; }
-      }
-      return pbody->parent;
-    };
-
     const mjCBody* common_parent    = nullptr;
     bool           all_free_sliders = true;
     int            num_active       = 0;
-
-    if (!interpolated) {
-      for (int bid : vertbodyid) {
-        const mjCBody* parent = free_slider_parent(bid);
-        if (!parent || (common_parent && parent != common_parent)) {
-          all_free_sliders = false;
-          break;
-        }
-        common_parent = parent;
-        num_active++;
+    auto           check_body       = [&](int bid) {
+      const mjCBody* pbody  = bid > 0 ? model->Bodies()[bid] : nullptr;
+      const mjCBody* parent = (pbody && is_free_slide_only(pbody, 3)) ? pbody->parent : nullptr;
+      if (!parent || (common_parent && parent != common_parent)) {
+        all_free_sliders = false;
+        return false;
       }
-    } else if (elastic2d) {
-      for (int bid : nodebodyid) {
-        const mjCBody* parent = free_slider_parent(bid);
-        if (!parent || (common_parent && parent != common_parent)) {
-          all_free_sliders = false;
-          break;
-        }
-        common_parent = parent;
-        num_active++;
+      common_parent = parent;
+      num_active++;
+      return true;
+    };
+
+    if (!interpolated || elastic2d) {
+      const std::vector<int>& bodyids = interpolated ? nodebodyid : vertbodyid;
+      for (int bid : bodyids) {
+        if (!check_body(bid)) { break; }
       }
     } else {
       int cx = spec.cellcount[0], cy = spec.cellcount[1], cz = spec.cellcount[2];
@@ -4712,14 +4851,7 @@ void mjCFlex::Compile(const mjVFS* vfs) {
         for (int gj = 0; gj < ny && all_free_sliders; gj++) {
           for (int gk = 0; gk < nz && all_free_sliders; gk++) {
             if (NodeInEmptyCells(gi, gj, gk)) { continue; }
-            int            idx    = gi * ny * nz + gj * nz + gk;
-            const mjCBody* parent = free_slider_parent(nodebodyid[idx]);
-            if (!parent || (common_parent && parent != common_parent)) {
-              all_free_sliders = false;
-              break;
-            }
-            common_parent = parent;
-            num_active++;
+            check_body(nodebodyid[gi * ny * nz + gj * nz + gk]);
           }
         }
       }
@@ -5028,10 +5160,7 @@ void mjCFlex::Compile(const mjVFS* vfs) {
 
   // store node positions in unrotated (body-local) frame
   // this ensures the runtime displacement refpos - R^{-1}*x is zero at rest
-  node0_.assign(3 * nnode, 0);
-  for (int i = 0; i < nnode; i++) {
-    mjuu_copyvec(node0_.data() + 3 * i, nodexpos_local.data() + 3 * i, 3);
-  }
+  node0_ = std::move(nodexpos_local);
 }
 
 
@@ -5093,12 +5222,9 @@ std::vector<double> mjCFlex::ComputeUnrotatedNodePositions(const std::vector<dou
     }
 
     // normalize to get rotation matrix columns (valid for regular grids)
-    double li = mjuu_normvec(R0 + 0, 3);
-    double lj = mjuu_normvec(R0 + 3, 3);
-    double lk = mjuu_normvec(R0 + 6, 3);
-    (void)li;
-    (void)lj;
-    (void)lk;
+    mjuu_normvec(R0 + 0, 3);
+    mjuu_normvec(R0 + 3, 3);
+    mjuu_normvec(R0 + 6, 3);
 
     // assert R0 is orthonormal (rows are the normalized edge vectors)
     for (int a = 0; a < 3; a++) {
@@ -5203,6 +5329,8 @@ static bool SegmentIntersectsBox(const double v0[3],
   return TriangleIntersectsBox(v0, v1, v1, bmin, bmax);
 }
 
+namespace {
+
 struct TetCellData {
   double v[4][3];
   double v0[3];
@@ -5211,6 +5339,8 @@ struct TetCellData {
   double hi[3];
   int    boundary_mask = 0xF;
 };
+
+}  // namespace
 
 static bool PointInTet(const double x[3], const TetCellData& tet) {
   for (int d = 0; d < 3; d++) {
@@ -5649,9 +5779,6 @@ void mjCFlex::ComputeCellEmpty(
   int nvpe = fdim + 1;
   if (nvpe <= 0 || ne <= 0) { return; }
 
-  std::string fcm_cache_key = ComputeFcmCacheKey(vpos, elems, ne, fdim, minmax);
-  if (LoadCachedFcmGeometry(fcm_cache_key)) { return; }
-
   auto cellIdxLo = [](double coord, double lo, double d, int nc) {
     if (d <= 0) return 0;
     double eps = 1e-9 * d;
@@ -5698,6 +5825,26 @@ void mjCFlex::ComputeCellEmpty(
       }
     }
     return;
+  }
+
+  mjCCache*   cache     = reinterpret_cast<mjCCache*>(mj_getCache()->impl_);
+  bool        use_cache = false;
+  FcmCacheSig fcm_sig;
+  std::string fcm_cache_key;
+  if (cache != nullptr &&
+      cache->Capacity() > 0 &&
+      BuildFcmCacheSig(vpos, elems, ne, fdim, spec.order, spec.cellcount, minmax, &fcm_sig)) {
+    fcm_cache_key = fcm_sig.DigestKey();
+    if (LoadFcmFromCache(cache,
+                         fcm_cache_key,
+                         fcm_sig,
+                         cell_empty,
+                         cell_full,
+                         cell_vol,
+                         cell_alphas)) {
+      return;
+    }
+    use_cache = true;
   }
 
   double hx = dx / cx;
@@ -6122,7 +6269,15 @@ void mjCFlex::ComputeCellEmpty(
             v2 = vpos + 3 * elems[3 * e + 1];
             v3 = vpos + 3 * elems[3 * e + 2];
           });
-      CacheFcmGeometry(fcm_cache_key);
+      if (use_cache) {
+        StoreFcmInCache(cache,
+                        fcm_cache_key,
+                        std::move(fcm_sig),
+                        cell_empty,
+                        cell_full,
+                        cell_vol,
+                        cell_alphas);
+      }
       return;
     }
 
@@ -6475,7 +6630,15 @@ void mjCFlex::ComputeCellEmpty(
       cell_vol[c]   = empty ? 0.0 : 1.0;
     }
   }
-  CacheFcmGeometry(fcm_cache_key);
+  if (use_cache) {
+    StoreFcmInCache(cache,
+                    fcm_cache_key,
+                    std::move(fcm_sig),
+                    cell_empty,
+                    cell_full,
+                    cell_vol,
+                    cell_alphas);
+  }
 }
 
 
@@ -6631,7 +6794,7 @@ void mjCFlex::CreateBVH() {
 
 
 // create shells
-void mjCFlex::CreateShell(void) {
+void mjCFlex::CreateShell() {
   std::vector<std::vector<int>> fragspec(
       nelem * (dim + 1));  // [sorted frag vertices, elem, original frag vertices]
   std::vector<std::vector<int>> connectspec;  // [elem1, elem2, common sorted frag vertices]
@@ -6647,71 +6810,32 @@ void mjCFlex::CreateShell(void) {
     std::vector<int> el;
     el.assign(elem_.begin() + n, elem_.begin() + n + dim + 1);
 
+    auto add_frag = [&](int slot, std::initializer_list<int> verts) {
+      auto& dst = fragspec[n + slot];
+      dst.insert(dst.end(), verts);
+      dst.push_back(e);
+      dst.insert(dst.end(), verts);
+    };
+
     // line: 2 vertex fragments
     if (dim == 1) {
-      fragspec[n].push_back(el[0]);
-      fragspec[n].push_back(e);
-      fragspec[n].push_back(el[0]);
-
-      fragspec[n + 1].push_back(el[1]);
-      fragspec[n + 1].push_back(e);
-      fragspec[n + 1].push_back(el[1]);
+      add_frag(0, {el[0]});
+      add_frag(1, {el[1]});
     }
 
     // triangle: 3 edge fragments
     else if (dim == 2) {
-      fragspec[n].push_back(el[0]);
-      fragspec[n].push_back(el[1]);
-      fragspec[n].push_back(e);
-      fragspec[n].push_back(el[0]);
-      fragspec[n].push_back(el[1]);
-
-      fragspec[n + 2].push_back(el[1]);
-      fragspec[n + 2].push_back(el[2]);
-      fragspec[n + 2].push_back(e);
-      fragspec[n + 2].push_back(el[1]);
-      fragspec[n + 2].push_back(el[2]);
-
-      fragspec[n + 1].push_back(el[2]);
-      fragspec[n + 1].push_back(el[0]);
-      fragspec[n + 1].push_back(e);
-      fragspec[n + 1].push_back(el[2]);
-      fragspec[n + 1].push_back(el[0]);
+      add_frag(0, {el[0], el[1]});
+      add_frag(2, {el[1], el[2]});
+      add_frag(1, {el[2], el[0]});
     }
 
-    // tetrahedron: 4 face fragments
+    // tetrahedron: 4 face fragments (outward for negatively-oriented tets; slot order 0, 2, 1, 3)
     else {
-      fragspec[n].push_back(el[0]);
-      fragspec[n].push_back(el[1]);
-      fragspec[n].push_back(el[2]);
-      fragspec[n].push_back(e);
-      fragspec[n].push_back(el[0]);
-      fragspec[n].push_back(el[1]);
-      fragspec[n].push_back(el[2]);
-
-      fragspec[n + 2].push_back(el[0]);
-      fragspec[n + 2].push_back(el[2]);
-      fragspec[n + 2].push_back(el[3]);
-      fragspec[n + 2].push_back(e);
-      fragspec[n + 2].push_back(el[0]);
-      fragspec[n + 2].push_back(el[2]);
-      fragspec[n + 2].push_back(el[3]);
-
-      fragspec[n + 1].push_back(el[0]);
-      fragspec[n + 1].push_back(el[3]);
-      fragspec[n + 1].push_back(el[1]);
-      fragspec[n + 1].push_back(e);
-      fragspec[n + 1].push_back(el[0]);
-      fragspec[n + 1].push_back(el[3]);
-      fragspec[n + 1].push_back(el[1]);
-
-      fragspec[n + 3].push_back(el[1]);
-      fragspec[n + 3].push_back(el[3]);
-      fragspec[n + 3].push_back(el[2]);
-      fragspec[n + 3].push_back(e);
-      fragspec[n + 3].push_back(el[1]);
-      fragspec[n + 3].push_back(el[3]);
-      fragspec[n + 3].push_back(el[2]);
+      add_frag(0, {el[0], el[1], el[2]});
+      add_frag(2, {el[0], el[2], el[3]});
+      add_frag(1, {el[0], el[3], el[1]});
+      add_frag(3, {el[1], el[3], el[2]});
     }
   }
 

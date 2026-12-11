@@ -20,7 +20,6 @@
 #include <mujoco/mjdata.h>
 #include <mujoco/mjmacro.h>
 #include <mujoco/mjmodel.h>
-#include "engine/engine_collision_primitive.h"
 #include "engine/engine_crossplatform.h"
 #include "engine/engine_inline.h"
 #include "engine/engine_memory.h"
@@ -33,6 +32,8 @@
 
 
 
+//-------------------------- model properties ------------------------------------------------------
+
 // determine type of constraint Jacobian
 int mj_isSparse(const mjModel* m) {
   if (m->opt.jacobian == mjJAC_SPARSE ||
@@ -40,6 +41,47 @@ int mj_isSparse(const mjModel* m) {
     return 1;
   } else {
     return 0;
+  }
+}
+
+
+// multiply Jacobian by vector
+void mj_mulJacVec(const mjModel* m, const mjData* d, mjtNum* res, const mjtNum* vec) {
+  // exit if no constraints
+  if (!d->nefc) {
+    return;
+  }
+
+  // sparse Jacobian
+  if (mj_isSparse(m)) {
+    mju_mulMatVecSparse(res, d->efc_J, vec, d->nefc,
+                        d->efc_J_rownnz, d->efc_J_rowadr,
+                        d->efc_J_colind, d->efc_J_rowsuper);
+  }
+
+  // dense Jacobian
+  else {
+    mju_mulMatVec(res, d->efc_J, vec, d->nefc, m->nv);
+  }
+}
+
+
+// multiply JacobianT by vector
+void mj_mulJacTVec(const mjModel* m, const mjData* d, mjtNum* res, const mjtNum* vec) {
+  // exit if no constraints
+  if (!d->nefc) {
+    return;
+  }
+
+  // sparse Jacobian
+  if (mj_isSparse(m)) {
+    mju_mulMatTVecSparse(res, d->efc_J, vec, d->nefc, m->nv,
+                        d->efc_J_rownnz, d->efc_J_rowadr, d->efc_J_colind);
+  }
+
+  // dense Jacobian
+  else {
+    mju_mulMatTVec(res, d->efc_J, vec, d->nefc, m->nv);
   }
 }
 
@@ -66,6 +108,16 @@ int mj_isDual(const mjModel* m) {
 
 
 //-------------------------- sparse chains ---------------------------------------------------------
+
+// reverse an integer array in place
+static void reverseInt(int* arr, int n) {
+  for (int i=0; i < n/2; i++) {
+    int tmp = arr[i];
+    arr[i] = arr[n-i-1];
+    arr[n-i-1] = tmp;
+  }
+}
+
 
 // merge dof chains for two bodies
 int mj_mergeChain(const mjModel* m, int* chain, int b1, int b2, int flg_skipcommon) {
@@ -104,11 +156,7 @@ int mj_mergeChain(const mjModel* m, int* chain, int b1, int b2, int flg_skipcomm
 
   // reverse order of chain: make it increasing
   if (chain) {
-    for (int i=0; i < NV/2; i++) {
-      int tmp = chain[i];
-      chain[i] = chain[NV-i-1];
-      chain[NV-i-1] = tmp;
-    }
+    reverseInt(chain, NV);
   }
 
   return NV;
@@ -116,7 +164,7 @@ int mj_mergeChain(const mjModel* m, int* chain, int b1, int b2, int flg_skipcomm
 
 
 // merge dof chains for two different simple bodies
-int mj_mergeChainSimple(const mjModel* m, int* chain, int b1, int b2) {
+static int mj_mergeChainSimple(const mjModel* m, int* chain, int b1, int b2) {
   // swap bodies if wrong order
   if (b1 > b2) {
     int tmp = b1;
@@ -179,11 +227,7 @@ int mj_bodyChain(const mjModel* m, int body, int* chain) {
     }
 
     // reverse order of chain: make it increasing
-    for (int i=0; i < NV/2; i++) {
-      int tmp = chain[i];
-      chain[i] = chain[NV-i-1];
-      chain[NV-i-1] = tmp;
-    }
+    reverseInt(chain, NV);
 
     return NV;
   }
@@ -225,6 +269,24 @@ int mj_wrapBodyId(const mjModel* m, int wrap_index) {
 
 //-------------------------- Jacobians -------------------------------------------------------------
 
+// write one column of point Jacobian into row-major jacp and jacr
+static inline void writeJacCol(mjtNum* jacp, mjtNum* jacr, const mjtNum* cdof,
+                               const mjtNum offset[3], int col, int stride) {
+  if (jacr) {
+    jacr[col+0*stride] = cdof[0];
+    jacr[col+1*stride] = cdof[1];
+    jacr[col+2*stride] = cdof[2];
+  }
+  if (jacp) {
+    mjtNum tmp[3];
+    mji_cross(tmp, cdof, offset);
+    jacp[col+0*stride] = cdof[3] + tmp[0];
+    jacp[col+1*stride] = cdof[4] + tmp[1];
+    jacp[col+2*stride] = cdof[5] + tmp[2];
+  }
+}
+
+
 // compute 3/6-by-nv Jacobian of global point attached to given body
 void mj_jac(const mjModel* m, const mjData* d,
             mjtNum* jacp, mjtNum* jacr, const mjtNum point[3], int body) {
@@ -253,23 +315,10 @@ void mj_jac(const mjModel* m, const mjData* d,
 
   // backward pass over dof ancestor chain
   while (i >= 0) {
-    mjtNum* cdof = d->cdof+6*i;
+    const mjtNum* cdof = d->cdof+6*i;
 
-    // construct rotation jacobian
-    if (jacr) {
-      jacr[i+0*nv] = cdof[0];
-      jacr[i+1*nv] = cdof[1];
-      jacr[i+2*nv] = cdof[2];
-    }
-
-    // construct translation jacobian (correct for rotation)
-    if (jacp) {
-      mjtNum tmp[3];
-      mji_cross(tmp, cdof, offset);
-      jacp[i+0*nv] = cdof[3] + tmp[0];
-      jacp[i+1*nv] = cdof[4] + tmp[1];
-      jacp[i+2*nv] = cdof[5] + tmp[2];
-    }
+    // construct rotation and translation jacobian column
+    writeJacCol(jacp, jacr, cdof, offset, i, nv);
 
     // advance to parent dof
     i = m->dof_parentid[i];
@@ -380,7 +429,7 @@ void mj_jacSparse(const mjModel* m, const mjData* d,
   // get last dof that affects this (as well as the original) body
   int da = m->body_dofadr[body] + m->body_dofnum[body] - 1;
 
-  // start and the end of the chain (chain is in increasing order)
+  // start at the end of the chain (chain is in increasing order)
   int ci = NV-1;
 
   // backward pass over dof ancestor chain
@@ -401,22 +450,8 @@ void mj_jacSparse(const mjModel* m, const mjData* d,
 
     const mjtNum* cdof = d->cdof + 6*da;
 
-    // construct rotation jacobian
-    if (jacr) {
-      jacr[ci+0*NV] = cdof[0];
-      jacr[ci+1*NV] = cdof[1];
-      jacr[ci+2*NV] = cdof[2];
-    }
-
-    // construct translation jacobian (correct for rotation)
-    if (jacp) {
-      mjtNum tmp[3];
-      mji_cross(tmp, cdof, offset);
-
-      jacp[ci+0*NV] = cdof[3] + tmp[0];
-      jacp[ci+1*NV] = cdof[4] + tmp[1];
-      jacp[ci+2*NV] = cdof[5] + tmp[2];
-    }
+    // construct rotation and translation jacobian column
+    writeJacCol(jacp, jacr, cdof, offset, ci, NV);
 
     // advance to parent dof
     da = m->dof_parentid[da];
@@ -425,9 +460,10 @@ void mj_jacSparse(const mjModel* m, const mjData* d,
 
 
 // sparse Jacobian difference for simple body contacts
-void mj_jacSparseSimple(const mjModel* m, const mjData* d,
-                        mjtNum* jacdifp, mjtNum* jacdifr, const mjtNum* point,
-                        int body, int flg_second, int NV, int start) {
+//   writes only [start, start + body_dofnum[body]); outputs are not zeroed
+static void mj_jacSparseSimple(const mjModel* m, const mjData* d,
+                               mjtNum* jacdifp, mjtNum* jacdifr, const mjtNum* point,
+                               int body, int flg_second, int NV, int start) {
   // compute point-com offset
   mjtNum offset[3];
   mju_sub3(offset, point, d->subtree_com+3*m->body_rootid[body]);
@@ -441,7 +477,7 @@ void mj_jacSparseSimple(const mjModel* m, const mjData* d,
   int ci = start;
   int end = m->body_dofadr[body] + m->body_dofnum[body];
   for (int da=m->body_dofadr[body]; da < end; da++) {
-    mjtNum *cdof = d->cdof+6*da;
+    const mjtNum* cdof = d->cdof+6*da;
 
     // construct rotation jacobian
     if (jacdifr) {
@@ -624,6 +660,18 @@ int mj_jacDisjointBodies(const mjModel* m, int n, const int* body, const mjtNum*
 }
 
 
+// compute packed sparse Jacobian (translational, optionally followed by rotational) for one body
+static void jacBodySparse(const mjModel* m, const mjData* d, mjtNum* jac, int flg_rot,
+                          const mjtNum point[3], int body, int NV, const int* chain) {
+  mjtNum* jr = flg_rot ? jac + 3*NV : NULL;
+  if (m->body_simple[body]) {
+    mj_jacSparseSimple(m, d, jac, jr, point, body, 1, NV, 0);
+  } else {
+    mj_jacSparse(m, d, jac, jr, point, body, NV, chain, /*flg_skipcommon=*/0);
+  }
+}
+
+
 // dense or sparse weighted sum of multiple body Jacobians at same point
 int mj_jacSum(const mjModel* m, mjData* d, int* chain,
               int n, const int* body, const mjtNum* weight,
@@ -649,7 +697,7 @@ int mj_jacSum(const mjModel* m, mjData* d, int* chain,
       }
 
       mjtNum offset[3];
-      mji_sub3(offset, point, d->subtree_com+3*m->body_rootid[b]);
+      mju_sub3(offset, point, d->subtree_com+3*m->body_rootid[b]);
       int j = m->body_dofadr[b] + m->body_dofnum[b] - 1;
       while (j >= 0) {
         const mjtNum* cdof = d->cdof + 6*j;
@@ -767,12 +815,7 @@ int mj_jacSum(const mjModel* m, mjData* d, int* chain,
   NV = mj_bodyChain(m, body[0], chain);
   if (NV) {
     // get Jacobian
-    mjtNum* jr = flg_rot ? jac + 3*NV : NULL;
-    if (m->body_simple[body[0]]) {
-      mj_jacSparseSimple(m, d, jac, jr, point, body[0], 1, NV, 0);
-    } else {
-      mj_jacSparse(m, d, jac, jr, point, body[0], NV, chain, /*flg_skipcommon=*/0);
-    }
+    jacBodySparse(m, d, jac, flg_rot, point, body[0], NV, chain);
 
     // apply weight
     mju_scl(jac, jac, weight[0], flg_rot ? 6*NV : 3*NV);
@@ -785,12 +828,7 @@ int mj_jacSum(const mjModel* m, mjData* d, int* chain,
     if (!bodyNV) {
       continue;
     }
-    mjtNum* jr = flg_rot ? jtmp + 3*bodyNV : NULL;
-    if (m->body_simple[body[i]]) {
-      mj_jacSparseSimple(m, d, jtmp, jr, point, body[i], 1, bodyNV, 0);
-    } else {
-      mj_jacSparse(m, d, jtmp, jr, point, body[i], bodyNV, bodychain, /*flg_skipcommon=*/0);
-    }
+    jacBodySparse(m, d, jtmp, flg_rot, point, body[i], bodyNV, bodychain);
 
     // combine sparse matrices
     NV = mju_addToSparseMat(jac, jtmp, nv, flg_rot ? 6 : 3, weight[i],
@@ -899,7 +937,7 @@ void mj_flexNodePos(const mjModel* m, const mjData* d, int f, int n, mjtNum pos[
 }
 
 
-//---------------------------- flex interpolation -------------------------------------------------
+//---------------------------- flex interpolation --------------------------------------------------
 // Vertex interpolation of interpolated flexes (flex_interp != 0):
 //   flex_interp > 0: Lagrange basis of order flex_interp in the vertex's active cell.
 //   flex_interp < 0: 4-node linear barycentric binding onto the shrink-wrapped coarse cage.
@@ -1120,7 +1158,7 @@ static mjALWAYS_INLINE void flexInterpVertOrder(const mjModel* m, int f, int ord
         }
       }
     }
-    mji_copy3(vvec+3*v, r);
+    mju_copy3(vvec+3*v, r);
     v++;
   }
 }
@@ -1230,6 +1268,7 @@ static void flexInterpVertT(const mjModel* m, int f, const mjtNum* vertvec, mjtN
 _Static_assert(mjMAXFLEXINTERPW <= 127, "mjMAXFLEXINTERPW must fit in signed char hash slot");
 static inline int flexAddWeightHash(int* key, mjtNum* weight, signed char slot[256],
                                     int n, int cap, int k, mjtNum w) {
+  // Knuth multiplicative hash
   unsigned h = ((unsigned)k * 2654435761u) >> 24;
   for (;; h = (h + 1) & 255) {
     int idx = slot[h];
@@ -1407,12 +1446,12 @@ int mj_contactBodyWeight(const mjModel* m, const mjData* d, const mjContact* con
     mjtNum coord[3];
     int cell = -1;
     if (nw == 1) {
-      mji_copy3(coord, m->flex_vert0+3*vid[0]);
+      mju_copy3(coord, m->flex_vert0+3*vid[0]);
       cell = m->flex_vertcell[vid[0]];
     } else {
       mju_zero3(coord);
       for (int i=0; i < nw; i++) {
-        mji_addToScl3(coord, m->flex_vert0+3*vid[i], vweight[i]);
+        mju_addToScl3(coord, m->flex_vert0+3*vid[i], vweight[i]);
       }
 
       // clip to the box of the blended vertices: rounding can carry the convex blend past a cell
@@ -1484,6 +1523,31 @@ int mj_contactBodyWeight(const mjModel* m, const mjData* d, const mjContact* con
 }
 
 
+// accumulate one column of point Jacobian time derivative into row-major jacp and jacr
+static inline void addJacDotCol(mjtNum* jacp, mjtNum* jacr, const mjtNum* cdof,
+                                const mjtNum cdof_dot[6], const mjtNum offset[3],
+                                const mjtNum pvel[6], int col, int stride) {
+  if (jacr) {
+    jacr[col+0*stride] += cdof_dot[0];
+    jacr[col+1*stride] += cdof_dot[1];
+    jacr[col+2*stride] += cdof_dot[2];
+  }
+  if (jacp) {
+    // first correction term, account for varying cdof
+    mjtNum tmp1[3];
+    mji_cross(tmp1, cdof_dot, offset);
+
+    // second correction term, account for point translational velocity
+    mjtNum tmp2[3];
+    mji_cross(tmp2, cdof, pvel + 3);
+
+    jacp[col+0*stride] += cdof_dot[3] + tmp1[0] + tmp2[0];
+    jacp[col+1*stride] += cdof_dot[4] + tmp1[1] + tmp2[1];
+    jacp[col+2*stride] += cdof_dot[5] + tmp1[2] + tmp2[2];
+  }
+}
+
+
 // compute 3/6-by-nv Jacobian time derivative of global point attached to given body
 void mj_jacDot(const mjModel* m, const mjData* d,
                mjtNum* jacp, mjtNum* jacr, const mjtNum point[3], int body) {
@@ -1516,8 +1580,8 @@ void mj_jacDot(const mjModel* m, const mjData* d,
   // backward pass over dof ancestor chain
   while (i >= 0) {
     mjtNum cdof_dot[6];
-    mji_copy6(cdof_dot, d->cdof_dot+6*i);
-    mjtNum* cdof = d->cdof+6*i;
+    mju_copy(cdof_dot, d->cdof_dot+6*i, 6);
+    const mjtNum* cdof = d->cdof+6*i;
 
     // check for quaternion
     mjtJoint type = m->jnt_type[m->dof_jntid[i]];
@@ -1526,30 +1590,11 @@ void mj_jacDot(const mjModel* m, const mjData* d,
 
     // compute cdof_dot for quaternion (use current body cvel)
     if (is_quat) {
-      mji_crossMotion(cdof_dot, d->cvel+6*m->dof_bodyid[i], cdof);
+      mju_crossMotion(cdof_dot, d->cvel+6*m->dof_bodyid[i], cdof);
     }
 
-    // construct rotation jacobian
-    if (jacr) {
-      jacr[i+0*nv] += cdof_dot[0];
-      jacr[i+1*nv] += cdof_dot[1];
-      jacr[i+2*nv] += cdof_dot[2];
-    }
-
-    // construct translation jacobian (correct for rotation)
-    if (jacp) {
-      // first correction term, account for varying cdof
-      mjtNum tmp1[3];
-      mji_cross(tmp1, cdof_dot, offset);
-
-      // second correction term, account for point translational velocity
-      mjtNum tmp2[3];
-      mji_cross(tmp2, cdof, pvel + 3);
-
-      jacp[i+0*nv] += cdof_dot[3] + tmp1[0] + tmp2[0];
-      jacp[i+1*nv] += cdof_dot[4] + tmp1[1] + tmp2[1];
-      jacp[i+2*nv] += cdof_dot[5] + tmp1[2] + tmp2[2];
-    }
+    // accumulate rotation and translation jacobian column
+    addJacDotCol(jacp, jacr, cdof, cdof_dot, offset, pvel, i, nv);
 
     // advance to parent dof
     i = m->dof_parentid[i];
@@ -1606,8 +1651,8 @@ void mj_jacDotSparse(const mjModel* m, const mjData* d,
     }
 
     mjtNum cdof_dot[6];
-    mji_copy6(cdof_dot, d->cdof_dot+6*da);
-    mjtNum* cdof = d->cdof+6*da;
+    mju_copy(cdof_dot, d->cdof_dot+6*da, 6);
+    const mjtNum* cdof = d->cdof+6*da;
 
     // check for quaternion
     mjtJoint type = m->jnt_type[m->dof_jntid[da]];
@@ -1616,30 +1661,11 @@ void mj_jacDotSparse(const mjModel* m, const mjData* d,
 
     // compute cdof_dot for quaternion (use current body cvel)
     if (is_quat) {
-      mji_crossMotion(cdof_dot, d->cvel+6*m->dof_bodyid[da], cdof);
+      mju_crossMotion(cdof_dot, d->cvel+6*m->dof_bodyid[da], cdof);
     }
 
-    // construct rotation jacobian
-    if (jacr) {
-      jacr[ci+0*NV] += cdof_dot[0];
-      jacr[ci+1*NV] += cdof_dot[1];
-      jacr[ci+2*NV] += cdof_dot[2];
-    }
-
-    // construct translation jacobian (correct for rotation)
-    if (jacp) {
-      // first correction term, account for varying cdof
-      mjtNum tmp1[3];
-      mji_cross(tmp1, cdof_dot, offset);
-
-      // second correction term, account for point translational velocity
-      mjtNum tmp2[3];
-      mji_cross(tmp2, cdof, pvel + 3);
-
-      jacp[ci+0*NV] += cdof_dot[3] + tmp1[0] + tmp2[0];
-      jacp[ci+1*NV] += cdof_dot[4] + tmp1[1] + tmp2[1];
-      jacp[ci+2*NV] += cdof_dot[5] + tmp1[2] + tmp2[2];
-    }
+    // accumulate rotation and translation jacobian column
+    addJacDotCol(jacp, jacr, cdof, cdof_dot, offset, pvel, ci, NV);
 
     // advance to parent dof
     da = m->dof_parentid[da];
@@ -1676,7 +1702,7 @@ void mj_angmomMat(const mjModel* m, mjData* d, mjtNum* mat, int body) {
 
     // orientation of the COM (inertial) frame of b-th body
     mjtNum ximat[9];
-    mji_copy9(ximat, d->ximat+9*b);
+    mju_copy9(ximat, d->ximat+9*b);
 
     // save the inertia matrix of b-th body
     mjtNum inertia[9] = {0};
@@ -1687,12 +1713,12 @@ void mj_angmomMat(const mjModel* m, mjData* d, mjtNum* mat, int body) {
     // term1 = body angular momentum about self COM in world frame
     mjtNum tmp1[9], tmp2[9];
     mji_mulMatMat3(tmp1, ximat, inertia);          // tmp1  = ximat * inertia
-    mju_mulMatMatT3(tmp2, tmp1, ximat);            // tmp2  = ximat * inertia * ximat^T
+    mji_mulMatMatT3(tmp2, tmp1, ximat);            // tmp2  = ximat * inertia * ximat^T
     mju_mulMatMat(term1, tmp2, jacr, 3, 3, nv);    // term1 = ximat * inertia * ximat^T * jacr
 
     // location of body COM w.r.t subtree COM
     mjtNum com[3];
-    mji_sub3(com, d->xipos+3*b, subtree_com);
+    mju_sub3(com, d->xipos+3*b, subtree_com);
 
     // skew symmetric matrix representing body_com vector
     mjtNum com_mat[9] = {0};
@@ -1718,49 +1744,47 @@ void mj_angmomMat(const mjModel* m, mjData* d, mjtNum* mat, int body) {
 
 //-------------------------- spatial frame utilities -----------------------------------------------
 
+// resolve body id (or -1 if invalid), global position, and optional rotation matrix
+static int objectFrame(const mjModel* m, const mjData* d, int objtype, int objid, int flg_local,
+                       const mjtNum** pos, const mjtNum** rot) {
+  switch ((mjtObj) objtype) {
+  case mjOBJ_BODY:
+    *pos = d->xipos+3*objid;
+    *rot = flg_local ? d->ximat+9*objid : NULL;
+    return objid;
+
+  case mjOBJ_XBODY:
+    *pos = d->xpos+3*objid;
+    *rot = flg_local ? d->xmat+9*objid : NULL;
+    return objid;
+
+  case mjOBJ_GEOM:
+    *pos = d->geom_xpos+3*objid;
+    *rot = flg_local ? d->geom_xmat+9*objid : NULL;
+    return m->geom_bodyid[objid];
+
+  case mjOBJ_SITE:
+    *pos = d->site_xpos+3*objid;
+    *rot = flg_local ? d->site_xmat+9*objid : NULL;
+    return m->site_bodyid[objid];
+
+  case mjOBJ_CAMERA:
+    *pos = d->cam_xpos+3*objid;
+    *rot = flg_local ? d->cam_xmat+9*objid : NULL;
+    return m->cam_bodyid[objid];
+
+  default:
+    return -1;
+  }
+}
+
+
 // compute object 6D velocity in object-centered frame, world/local orientation
 void mj_objectVelocity(const mjModel* m, const mjData* d,
                        int objtype, int objid, mjtNum res[6], int flg_local) {
-  int bodyid = 0;
-  const mjtNum *pos = 0, *rot = 0;
-
-  // body-inertial
-  if (objtype == mjOBJ_BODY) {
-    bodyid = objid;
-    pos = d->xipos+3*objid;
-    rot = (flg_local ? d->ximat+9*objid : 0);
-  }
-
-  // body-regular
-  else if (objtype == mjOBJ_XBODY) {
-    bodyid = objid;
-    pos = d->xpos+3*objid;
-    rot = (flg_local ? d->xmat+9*objid : 0);
-  }
-
-  // geom
-  else if (objtype == mjOBJ_GEOM) {
-    bodyid = m->geom_bodyid[objid];
-    pos = d->geom_xpos+3*objid;
-    rot = (flg_local ? d->geom_xmat+9*objid : 0);
-  }
-
-  // site
-  else if (objtype == mjOBJ_SITE) {
-    bodyid = m->site_bodyid[objid];
-    pos = d->site_xpos+3*objid;
-    rot = (flg_local ? d->site_xmat+9*objid : 0);
-  }
-
-  // camera
-  else if (objtype == mjOBJ_CAMERA) {
-    bodyid = m->cam_bodyid[objid];
-    pos = d->cam_xpos+3*objid;
-    rot = (flg_local ? d->cam_xmat+9*objid : 0);
-  }
-
-  // object without spatial frame
-  else {
+  const mjtNum *pos = NULL, *rot = NULL;
+  int bodyid = objectFrame(m, d, objtype, objid, flg_local, &pos, &rot);
+  if (bodyid < 0) {
     mjERROR("invalid object type %d", objtype);
   }
 
@@ -1786,55 +1810,18 @@ void mj_geomSurfaceVelocity(const mjModel* m, const mjData* d, int geomid,
 
   // add angular velocity contribution (w x r) at the query point
   mjtNum arm[3], wxr[3];
-  mji_sub3(arm, point, d->geom_xpos + 3*geomid);
+  mju_sub3(arm, point, d->geom_xpos + 3*geomid);
   mji_cross(wxr, angular, arm);
-  mji_addTo3(linear, wxr);
+  mju_addTo3(linear, wxr);
 }
 
 
 // compute object 6D acceleration in object-centered frame, world/local orientation
 void mj_objectAcceleration(const mjModel* m, const mjData* d,
                            int objtype, int objid, mjtNum res[6], int flg_local) {
-  int bodyid = 0;
-  const mjtNum *pos = 0, *rot = 0;
-
-  // body-inertial
-  if (objtype == mjOBJ_BODY) {
-    bodyid = objid;
-    pos = d->xipos+3*objid;
-    rot = (flg_local ? d->ximat+9*objid : 0);
-  }
-
-  // body-regular
-  else if (objtype == mjOBJ_XBODY) {
-    bodyid = objid;
-    pos = d->xpos+3*objid;
-    rot = (flg_local ? d->xmat+9*objid : 0);
-  }
-
-  // geom
-  else if (objtype == mjOBJ_GEOM) {
-    bodyid = m->geom_bodyid[objid];
-    pos = d->geom_xpos+3*objid;
-    rot = (flg_local ? d->geom_xmat+9*objid : 0);
-  }
-
-  // site
-  else if (objtype == mjOBJ_SITE) {
-    bodyid = m->site_bodyid[objid];
-    pos = d->site_xpos+3*objid;
-    rot = (flg_local ? d->site_xmat+9*objid : 0);
-  }
-
-  // camera
-  else if (objtype == mjOBJ_CAMERA) {
-    bodyid = m->cam_bodyid[objid];
-    pos = d->cam_xpos+3*objid;
-    rot = (flg_local ? d->cam_xmat+9*objid : 0);
-  }
-
-  // object without spatial frame
-  else {
+  const mjtNum *pos = NULL, *rot = NULL;
+  int bodyid = objectFrame(m, d, objtype, objid, flg_local, &pos, &rot);
+  if (bodyid < 0) {
     mjERROR("invalid object type %d", objtype);
   }
 
@@ -1853,7 +1840,7 @@ void mj_objectAcceleration(const mjModel* m, const mjData* d,
   // add Coriolis correction due to rotating frame:  acc_tran += vel_rot x vel_tran
   mjtNum correction[3];
   mji_cross(correction, vel, vel+3);
-  mji_addTo3(res+3, correction);
+  mju_addTo3(res+3, correction);
 }
 
 
@@ -1870,13 +1857,13 @@ void mj_local2Global(mjData* d, mjtNum xpos[3], mjtNum xmat[9],
     case mjSAMEFRAME_BODYROT:
     case mjSAMEFRAME_INERTIAROT:
       mji_mulMatVec3(xpos, d->xmat+9*body, pos);
-      mji_addTo3(xpos, d->xpos+3*body);
+      mju_addTo3(xpos, d->xpos+3*body);
       break;
     case mjSAMEFRAME_BODY:
-      mji_copy3(xpos, d->xpos+3*body);
+      mju_copy3(xpos, d->xpos+3*body);
       break;
     case mjSAMEFRAME_INERTIA:
-      mji_copy3(xpos, d->xipos+3*body);
+      mju_copy3(xpos, d->xipos+3*body);
       break;
     }
   }
@@ -1891,11 +1878,11 @@ void mj_local2Global(mjData* d, mjtNum xpos[3], mjtNum xmat[9],
       break;
     case mjSAMEFRAME_BODY:
     case mjSAMEFRAME_BODYROT:
-      mji_copy9(xmat, d->xmat+9*body);
+      mju_copy9(xmat, d->xmat+9*body);
       break;
     case mjSAMEFRAME_INERTIA:
     case mjSAMEFRAME_INERTIAROT:
-      mji_copy9(xmat, d->ximat+9*body);
+      mju_copy9(xmat, d->ximat+9*body);
       break;
     }
   }
@@ -1904,8 +1891,8 @@ void mj_local2Global(mjData* d, mjtNum xpos[3], mjtNum xmat[9],
 
 //-------------------------- miscellaneous utilities -----------------------------------------------
 
-// Check weld parent for independent ordered XYZ slides. Used only to select fast paths;
-// general attachments use the point Jacobian. The same test sizes the constant factor in mjCFlex.
+// check weld parent for independent ordered XYZ slides; used only to select fast paths
+// (general attachments use the point Jacobian; same test sizes the constant factor in mjCFlex)
 int mj_flexBodySimple(const mjModel* m, int body) {
   body = m->body_weldid[body];
   if (m->body_dofnum[body] != 3 || m->body_jntnum[body] != 3 ||
@@ -1923,7 +1910,7 @@ int mj_flexBodySimple(const mjModel* m, int body) {
 }
 
 
-// Check for standard fixed-frame three-DOF assembly flex and compatibility with cached factor.
+// check for standard fixed-frame three-DOF assembly flex and compatibility with cached factor
 int mj_flexSimple(const mjModel* m, int f) {
   if (m->flex_interp[f] > 0) {
     return 0;
@@ -1943,7 +1930,8 @@ int mj_flexSimple(const mjModel* m, int f) {
 }
 
 
-// map a single world point attached to body (gather: res += J_p * vec; scatter: res += scale * J_p^T * vec)
+// map a single world point attached to body
+// (gather: res += J_p * vec; scatter: res += scale * J_p^T * vec)
 static void flexPointMap(const mjModel* m, const mjData* d, int body, const mjtNum point[3],
                          mjtNum* res, const mjtNum* vec, mjtNum scale, int transpose) {
   body = m->body_weldid[body];
@@ -1964,11 +1952,11 @@ static void flexPointMap(const mjModel* m, const mjData* d, int body, const mjtN
     return;
   }
   mjtNum offset[3];
-  mji_sub3(offset, point, d->subtree_com + 3*m->body_rootid[body]);
+  mju_sub3(offset, point, d->subtree_com + 3*m->body_rootid[body]);
   for (int i=da + m->body_dofnum[body]-1; i >= 0; i=m->dof_parentid[i]) {
     mjtNum column[3];
     mji_cross(column, d->cdof + 6*i, offset);
-    mji_addTo3(column, d->cdof + 6*i+3);
+    mju_addTo3(column, d->cdof + 6*i+3);
     if (transpose) {
       res[i] += scale*mju_dot3(column, vec);
     } else {
@@ -1978,12 +1966,11 @@ static void flexPointMap(const mjModel* m, const mjData* d, int body, const mjtN
 }
 
 
-// Apply the point Jacobian or its transpose without constructing a matrix. The general
-// path walks the same motion axes as mj_jac, including every ancestor and the vertex offset.
-// Gather overwrites 3*nvert world components; scatter adds to nv generalized components.
-// For an interpolated flex (flex_interp != 0), the map factors through the lattice nodes: DOFs <->
-// lattice nodes, then lattice nodes <-> vertices via mj_flexInterpNodes, mj_flexInterpVert and
-// flexInterpVertT.
+// apply the point Jacobian or its transpose without constructing a matrix; the general path walks
+// the same motion axes as mj_jac, including every ancestor and the vertex offset. Gather overwrites
+// 3*nvert world components; scatter adds to nv generalized components. For an interpolated flex
+// (flex_interp != 0), the map factors through the lattice nodes via mj_flexInterpVert and
+// flexInterpVertT (mj_flexInterpNodes is a no-op)
 static void flexMap(const mjModel* m, mjData* d, int f, mjtNum* res,
                     const mjtNum* vec, mjtNum scale, int transpose) {
   int vadr = m->flex_vertadr[f];
@@ -1991,26 +1978,20 @@ static void flexMap(const mjModel* m, mjData* d, int f, mjtNum* res,
   int interp = m->flex_interp[f];
   if (!interp) {
     for (int v=0; v < vertnum; v++) {
-      if (!transpose) mji_zero3(res + 3*v);
+      if (!transpose) mju_zero3(res + 3*v);
       flexPointMap(m, d, m->flex_vertbodyid[vadr+v], d->flexvert_xpos + 3*(vadr+v),
                    transpose ? res : res + 3*v, transpose ? vec + 3*v : vec, scale, transpose);
     }
     return;
   }
 
-  int nadr = m->flex_nodeadr[f];
   int nodenum = m->flex_nodenum[f];
   mj_markStack(d);
   mjtNum* node_vec = mjSTACKALLOC(d, 3*nodenum, mjtNum);
 
   // gather: DOFs -> lattice nodes -> vertices
   if (!transpose) {
-    mju_zero(node_vec, 3*nodenum);
-    for (int i=0; i < nodenum; i++) {
-      mjtNum point[3];
-      mj_flexNodePos(m, d, f, nadr + i, point);
-      flexPointMap(m, d, m->flex_nodebodyid[nadr + i], point, node_vec + 3*i, vec, 1, 0);
-    }
+    mj_flexNodeGather(m, d, f, node_vec, vec);
     mj_flexInterpNodes(m, f, node_vec);
     mj_flexInterpVert(m, f, node_vec, res);
   }
@@ -2019,48 +2000,41 @@ static void flexMap(const mjModel* m, mjData* d, int f, mjtNum* res,
   else {
     mju_zero(node_vec, 3*nodenum);
     flexInterpVertT(m, f, vec, node_vec);
-    for (int i=0; i < nodenum; i++) {
-      if (!node_vec[3*i+0] && !node_vec[3*i+1] && !node_vec[3*i+2]) {
-        continue;
-      }
-      mjtNum point[3];
-      mj_flexNodePos(m, d, f, nadr + i, point);
-      flexPointMap(m, d, m->flex_nodebodyid[nadr + i], point, res, node_vec + 3*i, scale, 1);
-    }
+    mj_flexNodeScatter(m, d, f, res, node_vec, scale);
   }
 
   mj_freeStack(d);
 }
 
 
-// Gather an arbitrary generalized vector (including qvel) in world vertex coordinates.
+// gather an arbitrary generalized vector (including qvel) in world vertex coordinates
 void mj_flexGather(const mjModel* m, mjData* d, int f, mjtNum* res, const mjtNum* vec) {
   flexMap(m, d, f, res, vec, 1, 0);
 }
 
 
-// Accumulate world vertex forces in generalized coordinates, including pin reactions.
+// accumulate world vertex forces in generalized coordinates, including pin reactions
 void mj_flexScatter(const mjModel* m, mjData* d, int f, mjtNum* res,
                     const mjtNum* vec, mjtNum scale) {
   flexMap(m, d, f, res, vec, scale, 1);
 }
 
 
-// Gather generalized vector directly in world coordinates of flex_node bodies.
-void mj_flexNodeGather(const mjModel* m, mjData* d, int f, mjtNum* res, const mjtNum* vec) {
+// gather generalized vector directly in world coordinates of flex_node bodies
+void mj_flexNodeGather(const mjModel* m, const mjData* d, int f, mjtNum* res, const mjtNum* vec) {
   int nadr = m->flex_nodeadr[f];
   int nodenum = m->flex_nodenum[f];
   for (int i=0; i < nodenum; i++) {
     mjtNum point[3];
     mj_flexNodePos(m, d, f, nadr + i, point);
-    mji_zero3(res + 3*i);
-    flexPointMap(m, d, m->flex_nodebodyid[nadr + i], point, res + 3*i, vec, 1, 0);
+    mju_zero3(res + 3*i);
+    flexPointMap(m, d, m->flex_nodebodyid[nadr+i], point, res + 3*i, vec, 1, 0);
   }
 }
 
 
-// Scatter world forces on flex_node bodies directly into generalized coordinates.
-void mj_flexNodeScatter(const mjModel* m, mjData* d, int f, mjtNum* res,
+// scatter world forces on flex_node bodies directly into generalized coordinates
+void mj_flexNodeScatter(const mjModel* m, const mjData* d, int f, mjtNum* res,
                         const mjtNum* vec, mjtNum scale) {
   int nadr = m->flex_nodeadr[f];
   int nodenum = m->flex_nodenum[f];
@@ -2070,7 +2044,7 @@ void mj_flexNodeScatter(const mjModel* m, mjData* d, int f, mjtNum* res,
     }
     mjtNum point[3];
     mj_flexNodePos(m, d, f, nadr + i, point);
-    flexPointMap(m, d, m->flex_nodebodyid[nadr + i], point, res, vec + 3*i, scale, 1);
+    flexPointMap(m, d, m->flex_nodebodyid[nadr+i], point, res, vec + 3*i, scale, 1);
   }
 }
 
@@ -2082,12 +2056,13 @@ void mju_flexGatherState(const mjModel* m, const mjData* d, int f, mjtNum* xpos,
 
   // compute positions and velocities
   for (int i=0; i < nodenum; i++) {
-    int bid = m->flex_nodebodyid[nstart + i];
+    int bid = m->flex_nodebodyid[nstart+i];
     mj_flexNodePos(m, d, f, nstart + i, xpos + 3*i);
 
     if (vel) {
       mjtNum body_vel[6];
-      mj_objectVelocity(m, d, mjOBJ_BODY, bid, body_vel, 0);  // returns [omega, v_CoM] in world frame
+      // returns [omega, v_CoM] in world frame
+      mj_objectVelocity(m, d, mjOBJ_BODY, bid, body_vel, 0);
 
       // linear velocity at CoM
       mju_copy3(vel + 3*i, body_vel + 3);
@@ -2100,7 +2075,7 @@ void mju_flexGatherState(const mjModel* m, const mjData* d, int f, mjtNum* xpos,
     }
   }
 
-  // shell mode: interior nodes follow the boundary
+  // no-op (shell cages have no interior nodes)
   mj_flexInterpNodes(m, f, xpos);
   if (vel) {
     mj_flexInterpNodes(m, f, vel);
@@ -2110,7 +2085,7 @@ void mju_flexGatherState(const mjModel* m, const mjData* d, int f, mjtNum* xpos,
 
 // extract 6D force:torque for one contact, in contact frame
 void mj_contactForce(const mjModel* m, const mjData* d, int id, mjtNum result[6]) {
-  mjContact* con;
+  const mjContact* con;
 
   // clear result
   mju_zero(result, 6);
@@ -2133,7 +2108,7 @@ void mj_contactForce(const mjModel* m, const mjData* d, int id, mjtNum result[6]
 
 
 // count the number of length limit violations for tendon i (0, 1 or 2)
-int tendonLimit(const mjModel* m, const mjtNum* ten_length, int i) {
+int mj_tendonLimit(const mjModel* m, const mjtNum* ten_length, int i) {
   if (!m->tendon_limited[i]) {
     return 0;
   }
@@ -2152,19 +2127,45 @@ int tendonLimit(const mjModel* m, const mjtNum* ten_length, int i) {
 }
 
 
+// return active spring resting-length pair [lower, upper] for tendon i (plastic state if present)
+static const mjtNum* tendonLengthSpring(const mjModel* m, const mjData* d, int i) {
+  return m->tendon_plasticadr[i] >= 0 ?
+         d->plastic + m->tendon_plasticadr[i] :
+         m->tendon_lengthspring + 2*i;
+}
+
+
+// evaluate tendon i damper magnitude D = v*poly(v) and optional derivative dD; return 1 if nonzero
+static int tendonDamperForce(const mjModel* m, const mjData* d, int i, mjtNum* D, mjtNum* dD) {
+  if (mjDISABLED(mjDSBL_DAMPER)) {
+    return 0;
+  }
+  mjtNum dpoly[mjNPOLY];
+  mju_copy(dpoly, m->tendon_dampingpoly + mjNPOLY*i, mjNPOLY);
+  mjtNum damping = m->tendon_damping[i] + mj_actuatorDamping(m, mjOBJ_TENDON, i, dpoly);
+  if (!damping && mju_isZero(dpoly, mjNPOLY)) {
+    return 0;
+  }
+  mjtNum v = d->ten_velocity[i];
+  *D = v * mju_polyForce(damping, dpoly, v, mjNPOLY, 1);
+  if (dD) {
+    *dD = mjd_xPolyForce(damping, dpoly, v, mjNPOLY, 1);
+  }
+  return 1;
+}
+
+
 // pull-only spring-damper of a cable: spatial tendon i with spring range [0, L], L > 0
 //   spring S = x*poly(x) at stretch x > 0, damper D = v*poly(v), tension T >= 0:
 //   T = S*(1 + g*phi(D/(g*S))), phi(z) = z/sqrt(1+z^2), g = 1 if D <= 0, g = 2 if D > 0
-//   T = 0 if x <= 0 or S <= 0; frc = -T, frc_spring = -S, frc_damper = -(T - S)
+//   T = 0 if x <= 0 or S <= 0; frc = -T, frc_spring = -S, frc_damper = -(T - S) (cancellation-free)
 //   optional outputs: frc, frc_spring, frc_damper, dTdx, dTdv; return 0 if not a cable
 int mj_tendonCable(const mjModel* m, const mjData* d, int i, mjtNum* frc,
                    mjtNum* frc_spring, mjtNum* frc_damper, mjtNum* dTdx, mjtNum* dTdv) {
   if (m->tendon_type[i] != mjTENDON_SPATIAL) {
     return 0;
   }
-  const mjtNum* lengthspring = m->tendon_plasticadr[i] >= 0 ?
-                               d->plastic + m->tendon_plasticadr[i] :
-                               m->tendon_lengthspring + 2*i;
+  const mjtNum* lengthspring = tendonLengthSpring(m, d, i);
   if (lengthspring[0] != 0 || !(lengthspring[1] > 0)) {
     return 0;
   }
@@ -2191,18 +2192,7 @@ int mj_tendonCable(const mjModel* m, const mjData* d, int i, mjtNum* frc,
 
   // damper force, damping includes the contribution of actuators
   mjtNum D = 0, dD = 0;
-  if (!mjDISABLED(mjDSBL_DAMPER)) {
-    mjtNum dpoly[mjNPOLY];
-    mju_copy(dpoly, m->tendon_dampingpoly + mjNPOLY*i, mjNPOLY);
-    mjtNum damping = m->tendon_damping[i] + mj_actuatorDamping(m, mjOBJ_TENDON, i, dpoly);
-    if (damping || !mju_isZero(dpoly, mjNPOLY)) {
-      mjtNum v = d->ten_velocity[i];
-      D = v * mju_polyForce(damping, dpoly, v, mjNPOLY, 1);
-      if (dTdv) {
-        dD = mjd_xPolyForce(damping, dpoly, v, mjNPOLY, 1);
-      }
-    }
-  }
+  tendonDamperForce(m, d, i, &D, dTdv ? &dD : NULL);
 
   // tension T and its partials T_S, T_D, saturated outside the band |z| < zmax
 #ifdef mjUSESINGLE
@@ -2263,9 +2253,7 @@ void mj_tendonSpringDamper(const mjModel* m, const mjData* d, int i,
     const mjtNum* spoly = m->tendon_stiffnesspoly + mjNPOLY*i;
     if (stiffness || !mju_isZero(spoly, mjNPOLY)) {
       mjtNum length = d->ten_length[i];
-      const mjtNum* lengthspring = m->tendon_plasticadr[i] >= 0 ?
-                                   d->plastic + m->tendon_plasticadr[i] :
-                                   m->tendon_lengthspring + 2*i;
+      const mjtNum* lengthspring = tendonLengthSpring(m, d, i);
       mjtNum lower = lengthspring[0];
       mjtNum upper = lengthspring[1];
       mjtNum x = (length > upper) ? length - upper : (length < lower) ? length - lower : 0;
@@ -2274,15 +2262,57 @@ void mj_tendonSpringDamper(const mjModel* m, const mjData* d, int i,
   }
 
   // damper force: velocity, damping includes the contribution of actuators
-  if (!mjDISABLED(mjDSBL_DAMPER)) {
-    mjtNum dpoly[mjNPOLY];
-    mju_copy(dpoly, m->tendon_dampingpoly + mjNPOLY*i, mjNPOLY);
-    mjtNum damping = m->tendon_damping[i] + mj_actuatorDamping(m, mjOBJ_TENDON, i, dpoly);
-    if (damping || !mju_isZero(dpoly, mjNPOLY)) {
-      mjtNum v = d->ten_velocity[i];
-      *frc_damper = -v * mju_polyForce(damping, dpoly, v, mjNPOLY, 1);
+  mjtNum D;
+  if (tendonDamperForce(m, d, i, &D, NULL)) {
+    *frc_damper = -D;
+  }
+}
+
+
+// sum gear^2-scaled actuator scalar (and optional polynomial) contributions onto a joint or tendon
+static mjtNum actuatorGearSum(const mjModel* m, mjtObj type, int id, const mjtNum* val,
+                              const mjtNum* valpoly, mjtNum poly[mjNPOLY]) {
+  int actuatorid = type == mjOBJ_JOINT ? m->jnt_actuatorid[id] : m->tendon_actuatorid[id];
+  if (actuatorid == -1) {
+    return 0;
+  }
+
+  // single actuator contributes
+  if (actuatorid >= 0) {
+    mjtNum gear = m->actuator_gear[6*m->actuator_outadr[actuatorid]];
+    mjtNum gear2 = gear * gear;
+    if (valpoly) {
+      for (int j=0; j < mjNPOLY; j++) {
+        poly[j] += valpoly[mjNPOLY*actuatorid+j] * gear2;
+      }
+    }
+    return val[actuatorid] * gear2;
+  }
+
+  // actuatorid < -1: scan all actuators for contributions
+  mjtNum total = 0;
+  for (int k=0; k < m->nactuator; k++) {
+    if (m->actuator_trnid[2*k] != id) {
+      continue;
+    }
+    if (type == mjOBJ_JOINT &&
+        m->actuator_trntype[k] != mjTRN_JOINT &&
+        m->actuator_trntype[k] != mjTRN_JOINTINPARENT) {
+      continue;
+    }
+    if (type == mjOBJ_TENDON && m->actuator_trntype[k] != mjTRN_TENDON) {
+      continue;
+    }
+    mjtNum gear = m->actuator_gear[6*m->actuator_outadr[k]];
+    mjtNum gear2 = gear * gear;
+    total += val[k] * gear2;
+    if (valpoly) {
+      for (int j=0; j < mjNPOLY; j++) {
+        poly[j] += valpoly[mjNPOLY*k+j] * gear2;
+      }
     }
   }
+  return total;
 }
 
 
@@ -2292,51 +2322,7 @@ mjtNum mj_actuatorDamping(const mjModel* m, mjtObj type, int id, mjtNum poly[mjN
     mjERROR("only joint and tendon objects can inherit damping from actuators");
     return 0;
   }
-
-  // get actuator id
-  int actuatorid = type == mjOBJ_JOINT ? m->jnt_actuatorid[id] : m->tendon_actuatorid[id];
-
-  if (actuatorid == -1) {
-    return 0;
-  }
-
-  mjtNum damping = 0;
-
-  // single actuator contributes damping
-  if (actuatorid >= 0) {
-    mjtNum gear2 = m->actuator_gear[6*m->actuator_outadr[actuatorid]] * m->actuator_gear[6*m->actuator_outadr[actuatorid]];
-    damping = m->actuator_damping[actuatorid] * gear2;
-    for (int k = 0; k < mjNPOLY; k++) {
-      poly[k] += m->actuator_dampingpoly[mjNPOLY*actuatorid+k] * gear2;
-    }
-  }
-
-  // actuatorid < -1: scan all actuators for contributions
-  else {
-    for (int k = 0; k < m->nactuator; k++) {
-      // skip actuators that don't actuate the given joint/tendon
-      if (m->actuator_trnid[2*k] != id) {
-        continue;
-      }
-      if (type == mjOBJ_JOINT &&
-          m->actuator_trntype[k] != mjTRN_JOINT &&
-          m->actuator_trntype[k] != mjTRN_JOINTINPARENT) {
-        continue;
-      }
-      if (type == mjOBJ_TENDON && m->actuator_trntype[k] != mjTRN_TENDON) {
-        continue;
-      }
-
-      // accumulate damping contribution
-      mjtNum gear2 = m->actuator_gear[6*m->actuator_outadr[k]] * m->actuator_gear[6*m->actuator_outadr[k]];
-      damping += m->actuator_damping[k] * gear2;
-      for (int j = 0; j < mjNPOLY; j++) {
-        poly[j] += m->actuator_dampingpoly[mjNPOLY*k+j] * gear2;
-      }
-    }
-  }
-
-  return damping;
+  return actuatorGearSum(m, type, id, m->actuator_damping, m->actuator_dampingpoly, poly);
 }
 
 
@@ -2346,46 +2332,7 @@ mjtNum mj_actuatorArmature(const mjModel* m, mjtObj type, int id) {
     mjERROR("only joint and tendon objects can inherit armature from actuators");
     return 0;
   }
-
-  // get actuator id
-  int actuatorid = type == mjOBJ_JOINT ? m->jnt_actuatorid[id] : m->tendon_actuatorid[id];
-
-  // no actuator contribution
-  if (actuatorid == -1) {
-    return 0;
-  }
-
-  mjtNum armature = 0;
-
-  // single actuator contributes armature
-  if (actuatorid >= 0) {
-    mjtNum gear2 = m->actuator_gear[6*m->actuator_outadr[actuatorid]] * m->actuator_gear[6*m->actuator_outadr[actuatorid]];
-    armature = m->actuator_armature[actuatorid] * gear2;
-  }
-
-  // actuatorid < -1: scan all actuators for contributions
-  else {
-    for (int k = 0; k < m->nactuator; k++) {
-      // skip actuators that don't actuate the given joint/tendon
-      if (m->actuator_trnid[2*k] != id) {
-        continue;
-      }
-      if (type == mjOBJ_JOINT &&
-          m->actuator_trntype[k] != mjTRN_JOINT &&
-          m->actuator_trntype[k] != mjTRN_JOINTINPARENT) {
-        continue;
-      }
-      if (type == mjOBJ_TENDON && m->actuator_trntype[k] != mjTRN_TENDON) {
-        continue;
-      }
-
-      // accumulate armature contribution
-      mjtNum gear2 = m->actuator_gear[6*m->actuator_outadr[k]] * m->actuator_gear[6*m->actuator_outadr[k]];
-      armature += m->actuator_armature[k] * gear2;
-    }
-  }
-
-  return armature;
+  return actuatorGearSum(m, type, id, m->actuator_armature, NULL, NULL);
 }
 
 
@@ -2409,6 +2356,35 @@ mjtNum mj_dcmotorResistance(const mjModel* m, const mjData* d, int id) {
 }
 
 
+// read the geom_fluid_coefs array into its constituent parts
+void mj_readFluidGeomInteraction(const mjtNum* geom_fluid_coefs,
+                                 mjtNum* geom_fluid_coef,
+                                 mjtNum* blunt_drag_coef,
+                                 mjtNum* slender_drag_coef,
+                                 mjtNum* ang_drag_coef,
+                                 mjtNum* kutta_lift_coef,
+                                 mjtNum* magnus_lift_coef,
+                                 mjtNum virtual_mass[3],
+                                 mjtNum virtual_inertia[3]) {
+  int i = 0;
+  geom_fluid_coef[0]   = geom_fluid_coefs[i++];
+  blunt_drag_coef[0]   = geom_fluid_coefs[i++];
+  slender_drag_coef[0] = geom_fluid_coefs[i++];
+  ang_drag_coef[0]     = geom_fluid_coefs[i++];
+  kutta_lift_coef[0]   = geom_fluid_coefs[i++];
+  magnus_lift_coef[0]  = geom_fluid_coefs[i++];
+  virtual_mass[0]      = geom_fluid_coefs[i++];
+  virtual_mass[1]      = geom_fluid_coefs[i++];
+  virtual_mass[2]      = geom_fluid_coefs[i++];
+  virtual_inertia[0]   = geom_fluid_coefs[i++];
+  virtual_inertia[1]   = geom_fluid_coefs[i++];
+  virtual_inertia[2]   = geom_fluid_coefs[i++];
+  if (i != mjNFLUID) {
+    mjERROR("wrong number of entries.");
+  }
+}
+
+
 // count warnings, print only the first time
 void mj_warning(mjData* d, int warning, int info) {
   // check type
@@ -2429,7 +2405,7 @@ void mj_warning(mjData* d, int warning, int info) {
 }
 
 
-//-------------------------- effective-metric predicates ------------------------------------------
+//-------------------------- effective-metric predicates -------------------------------------------
 
 // the selected integrator performs the constraint solve in the effective metric.
 // The option-level gate decision; d->efm_active reports whether the per-step build ran
@@ -2613,6 +2589,83 @@ int mj_effActuatorPossible(const mjModel* m, int i) {
          m->actuator_gaintype[i] == mjGAIN_SO3     ||
          m->actuator_gaintype[i] == mjGAIN_MUSCLE  ||
          m->actuator_gaintype[i] == mjGAIN_DCMOTOR;
+}
+
+
+// runtime option validation for the discrete integrator
+void mj_checkDiscrete(const mjModel* m) {
+  // the IPC contact mode is a mode of the discrete integrator: its inner solves are the
+  // discrete solve, so no other integrator can host it
+  if (mjENABLED(mjENBL_IPC) && m->opt.integrator != mjINT_DISCRETE) {
+    mjERROR("flag ipc requires integrator='discrete'");
+  }
+
+  // the inner solves use a primal solver (Newton or CG) over the monolithic problem
+  if (mjENABLED(mjENBL_IPC) && m->opt.solver != mjSOL_NEWTON && m->opt.solver != mjSOL_CG) {
+    mjERROR("flag ipc requires solver='Newton' or 'CG'");
+  }
+
+  // inverse dynamics is not supported under the flag (discreteAcc), and this option runs it
+  // on every step
+  if (mjENABLED(mjENBL_IPC) && mjENABLED(mjENBL_FWDINV)) {
+    mjERROR("flag ipc does not support flag fwdinv: inverse dynamics is not available");
+  }
+
+  // the IPC step appends every articulated tree to its solve and writes the result back, with no
+  // notion of a sleeping tree; sleeping bodies are also invisible to its flex broad phase
+  if (mjENABLED(mjENBL_IPC) && mjENABLED(mjENBL_SLEEP)) {
+    mjERROR("flag ipc does not support flag sleep");
+  }
+
+  // SNH and passive flex contact require the discrete integrator's effective metric
+  if (!mj_isMetric(m)) {
+    for (int f=0; f < m->nflex; f++) {
+      int stiffnessadr = m->flex_stiffnessadr[f];
+      if (!m->flex_interp[f] && m->flex_dim[f] == 3 && stiffnessadr >= 0 &&
+          m->flex_stiffness[stiffnessadr+21] != 0) {
+        mjERROR("stable Neo-Hookean elasticity requires integrator='discrete'");
+      }
+      if (mj_effFlexContactPossible(m, f)) {
+        mjERROR("passive flex contact requires an integrator with the effective metric: "
+                "set integrator='discrete'");
+      }
+    }
+
+    // until the discrete integrator, flex elasticity was integrated implicitly under
+    // implicit and implicitfast; those models need the metric. Euler and RK4 always
+    // integrated it explicitly and still do
+    if (m->opt.integrator == mjINT_IMPLICIT || m->opt.integrator == mjINT_IMPLICITFAST) {
+      for (int f=0; f < m->nflex; f++) {
+        if (mj_effFlexStiffPossible(m, f)) {
+          mjERROR("flex elasticity is no longer integrated implicitly under "
+                  "integrator='implicit' and 'implicitfast': set "
+                  "integrator='discrete', or 'Euler' with a small timestep");
+        }
+      }
+    }
+    return;
+  }
+  for (int f=0; f < m->nflex; f++) {
+    if (!m->flex_rigid[f] && (m->flex_edgestiffness[f] != 0 || m->flex_edgedamping[f] != 0)) {
+      mjERROR("discrete integrator: flex edge stiffness and damping are not supported; "
+              "use <elasticity> or <edge equality> instead");
+    }
+  }
+  if (mj_isDual(m)) {
+    // the dual solvers assemble the constraint-space AR from an explicit factorization of
+    // the metric, and the only factor is the qH backbone. Under PGS the tendon and
+    // actuator classes are therefore excluded from the metric and integrate explicitly
+    // (mj_effCouplings), and the backbone IS the metric; under a primal solver without
+    // mjENBL_PRIMALNOSLIP, the noslip post-pass consumes the backbone AR as an approximation.
+    // Flex cannot be excluded: explicit flex elasticity is the divergence the metric exists
+    // to prevent
+    if (mj_effFlexAny(m)) {
+      mjERROR("discrete integrator: PGS and noslip not yet supported with flex");
+    }
+  }
+  if (mjENABLED(mjENBL_SLEEP) && mjDISABLED(mjDSBL_ISLAND)) {
+    mjERROR("discrete integrator: sleep without islands not yet supported");
+  }
 }
 
 
@@ -3015,7 +3068,7 @@ static int boxSurfaceNodeId(int nx, int ny, int nz, int gi, int gj, int gk) {
 static void cageEmitTri(int t, int v0, int v1, int v2,
                         int* elem, int* elemedge, int* edge, int* edgeflap,
                         int* adj_cnt, int* adj_to, int* adj_id, int* nedge) {
-  static const int local_edge[3][2] = {{1, 2}, {2, 0}, {0, 1}};
+  const int (*local_edge)[2] = mj_stretchEdges[0];
   int v[3] = {v0, v1, v2};
   if (elem) {
     elem[3*t+0] = v0;
@@ -3274,13 +3327,13 @@ void mj_flexCageHessianMul(const mjModel* m, int f, const int* edge, int nedge,
 // orthonormal axes (u, v) orthogonal to the edge (x1, x2); returns 0 if the edge is degenerate
 static int rodEdgeFrame(const mjtNum x1[3], const mjtNum x2[3], mjtNum u[3], mjtNum v[3]) {
   mjtNum frame[9] = {0};
-  mji_sub3(frame, x2, x1);
+  mju_sub3(frame, x2, x1);
   if (mju_normalize3(frame) < mjMINVAL) {
     return 0;
   }
   mju_makeFrame(frame);
-  mji_copy3(u, frame+3);
-  mji_copy3(v, frame+6);
+  mju_copy3(u, frame+3);
+  mju_copy3(v, frame+6);
   return 1;
 }
 
@@ -3289,8 +3342,8 @@ static int rodEdgeFrame(const mjtNum x1[3], const mjtNum x2[3], mjtNum u[3], mjt
 int mj_rodHinge(const mjtNum xa[3], const mjtNum xv[3], const mjtNum xb[3],
                 mjtNum kb[3], mjtNum J[27]) {
   mjtNum e0[3], e1[3];
-  mji_sub3(e0, xv, xa);
-  mji_sub3(e1, xb, xv);
+  mju_sub3(e0, xv, xa);
+  mju_sub3(e1, xb, xv);
   mjtNum l0 = mju_norm3(e0), l1 = mju_norm3(e1);
   mjtNum denom = l0*l1 + mju_dot3(e0, e1);
   if (l0 < mjMINVAL || l1 < mjMINVAL || denom < mjMINVAL) {
@@ -3298,17 +3351,17 @@ int mj_rodHinge(const mjtNum xa[3], const mjtNum xv[3], const mjtNum xb[3],
   }
   mjtNum cross[3];
   mji_cross(cross, e0, e1);
-  mji_scl3(kb, cross, 2/denom);
+  mju_scl3(kb, cross, 2/denom);
   if (!J) {
     return 1;
   }
 
   // gradients of denom with respect to e0 and e1
   mjtNum g0[3], g1[3];
-  mji_scl3(g0, e0, l1/l0);
-  mji_addTo3(g0, e1);
-  mji_scl3(g1, e1, l0/l1);
-  mji_addTo3(g1, e0);
+  mju_scl3(g0, e0, l1/l0);
+  mju_addTo3(g0, e1);
+  mju_scl3(g1, e1, l0/l1);
+  mju_addTo3(g1, e0);
 
   // A0 = d(kb)/d(e0) = (-2[e1]x - kb g0') / denom,  A1 = d(kb)/d(e1) = (2[e0]x - kb g1') / denom
   mjtNum A0[9] = {0, e1[2], -e1[1], -e1[2], 0, e1[0], e1[1], -e1[0], 0};
@@ -3332,17 +3385,18 @@ int mj_rodHinge(const mjtNum xa[3], const mjtNum xv[3], const mjtNum xb[3],
 }
 
 
-// signed dihedral angle theta in (-pi, pi] between triangles (x0, x1, x2) and (x1, x0, x3) across
-// shared edge (x0, x1), and its exact gradient grad[0..3] with respect to (x0, x1, x2, x3)
+// signed dihedral angle theta in [-pi, pi] between triangles (x0, x1, x2) and (x1, x0, x3) across
+// shared edge (x0, x1), and its exact gradient grad[0..3] with respect to (x0, x1, x2, x3);
+// regularizes nearly collapsed flaps (altitude/edge < 1e-3); returns 0 if completely degenerate
 int mj_dihedralAngleGrad(const mjtNum x0[3], const mjtNum x1[3],
                          const mjtNum x2[3], const mjtNum x3[3],
                          mjtNum* theta_out, mjtNum grad[4][3]) {
   mjtNum e0[3], e1[3], e2[3], e3[3], e4[3];
-  mji_sub3(e0, x1, x0);
-  mji_sub3(e1, x2, x0);
-  mji_sub3(e2, x3, x0);
-  mji_sub3(e3, x2, x1);
-  mji_sub3(e4, x3, x1);
+  mju_sub3(e0, x1, x0);
+  mju_sub3(e1, x2, x0);
+  mju_sub3(e2, x3, x0);
+  mju_sub3(e3, x2, x1);
+  mju_sub3(e4, x3, x1);
 
   mjtNum n1[3], n2[3];
   mji_cross(n1, e0, e1);
@@ -3380,8 +3434,8 @@ int mj_dihedralAngleGrad(const mjtNum x0[3], const mjtNum x1[3],
       inv2 = 1 / (L * n2_sq);
     }
     mjtNum u1[3], u2[3];
-    mji_scl3(u1, n1, inv1);
-    mji_scl3(u2, n2, inv2);
+    mju_scl3(u1, n1, inv1);
+    mju_scl3(u2, n2, inv2);
 
     mjtNum c01 = -mju_dot3(e0, e3);
     mjtNum c02 = -mju_dot3(e0, e4);
@@ -3405,12 +3459,12 @@ void mj_rodHingeWeights(mjtNum g[3], mjtNum Wk[9], mjtNum Wd[9],
   mjtNum r = mju_norm3(kb);
   mjtNum n[3] = {0, 0, 0};
   if (r >= mjMINVAL) {
-    mji_scl3(n, kb, 1/r);
+    mju_scl3(n, kb, 1/r);
   }
 
   // straight reference: energy k |kb|^2, gradient 2k kb, Hessian 2k I
   if (kb0 == 0) {
-    if (g) mji_scl3(g, kb, 2*k);
+    if (g) mju_scl3(g, kb, 2*k);
     for (int i=0; i < 3; i++) {
       for (int j=0; j < 3; j++) {
         mjtNum w = (i == j) ? 2*k : 0;
@@ -3429,7 +3483,7 @@ void mj_rodHingeWeights(mjtNum g[3], mjtNum Wk[9], mjtNum Wd[9],
   mjtNum rho2 = c*c + e2;
   mjtNum rho = mju_sqrt(rho2);
   mjtNum s = 1 - gam/rho;
-  if (g) mji_scl3(g, kb, 2*k*s);
+  if (g) mju_scl3(g, kb, 2*k*s);
 
   // Hessian: tangential 2k s and radial 2k (1 - gam e^2 / rho^3), clamped to PSD
   mjtNum tang = mju_max(0, s);
@@ -3647,9 +3701,9 @@ static int rodParallelTransport(const mjtNum t_from[3], const mjtNum t_to[3],
     return 0;
   }
   mjtNum sum[3];
-  mji_add3(sum, t_from, t_to);
+  mju_add3(sum, t_from, t_to);
   mjtNum scale = mju_dot3(t_to, u_in) / denom;
-  mji_addScl3(u_out, u_in, sum, -scale);
+  mju_addScl3(u_out, u_in, sum, -scale);
   mju_normalize3(u_out);
   mji_cross(v_out, t_to, u_out);
   return 1;
@@ -3736,7 +3790,7 @@ static const mjtNum* rodEdgeState(const mjModel* m, const mjData* d, int f, int 
     return NULL;
   }
   const mjtNum* s = d->plastic + m->flex_plasticadr[f] + 6*e;
-  return (mju_dot3(s, s) > 0.25 && mju_dot3(s + 3, s + 3) > 0.25) ? s : NULL;
+  return (mju_dot3(s, s) > 0.25f && mju_dot3(s + 3, s + 3) > 0.25f) ? s : NULL;
 }
 
 
@@ -3744,7 +3798,7 @@ static const mjtNum* rodEdgeState(const mjModel* m, const mjData* d, int f, int 
 static void rodAnyNormal(const mjtNum t[3], mjtNum u[3], mjtNum v[3]) {
   mjtNum frame[9] = {t[0], t[1], t[2], 0, 0, 0, 0, 0, 0};
   mju_makeFrame(frame);
-  mji_copy3(u, frame + 3);
+  mju_copy3(u, frame + 3);
   mji_cross(v, t, u);
 }
 
@@ -3786,8 +3840,8 @@ static int rodChainRefFrame(const mjModel* m, int f, const mjtNum* b, const int*
   mji_mulMatVec3(t_cur, R0_0, frame_loc);
   mji_mulMatVec3(u_cur, R0_0, u_loc);
   mji_mulMatVec3(v_cur, R0_0, v_loc);
-  if (t_ref) mji_copy3(t_ref, t_cur);
-  if (u_ref) mji_copy3(u_ref, u_cur);
+  if (t_ref) mju_copy3(t_ref, t_cur);
+  if (u_ref) mju_copy3(u_ref, u_cur);
   if (om0) mju_zero(om0, 2*nhinge);
 
   for (int h = 0; propagate && h < nhinge; h++) {
@@ -3804,10 +3858,10 @@ static int rodChainRefFrame(const mjModel* m, int f, const mjtNum* b, const int*
         !rodParallelTransport(t_cur, t_nxt, u_cur, u_nxt, v_cur)) {
       return 0;
     }
-    mji_copy3(t_cur, t_nxt);
-    mji_copy3(u_cur, u_nxt);
-    if (t_ref) mji_copy3(t_ref + 3*(h+1), t_cur);
-    if (u_ref) mji_copy3(u_ref + 3*(h+1), u_cur);
+    mju_copy3(t_cur, t_nxt);
+    mju_copy3(u_cur, u_nxt);
+    if (t_ref) mju_copy3(t_ref + 3*(h+1), t_cur);
+    if (u_ref) mju_copy3(u_ref + 3*(h+1), u_cur);
   }
   return 1;
 }
@@ -3815,6 +3869,7 @@ static int rodChainRefFrame(const mjModel* m, int f, const mjtNum* b, const int*
 
 // evaluate a 1D DER rod chain of single hinges with time-parallel reference directors and per-edge
 // twist hinge DOFs; returns 1 if handled
+//   d_stack == NULL allocates scratch via mju_malloc/mju_free (used by mj_rodBoxEdge)
 static int rodChain(const mjModel* m, const mjData* d, mjData* d_stack, int f, mjtNum* energy_out,
                     mjtNum* frc, mjtNum* qfrc_out,
                     mjtNum* Wk_out, mjtNum* Wd_out, mjtNum* state_out,
@@ -3928,14 +3983,14 @@ static int rodChain(const mjModel* m, const mjData* d, mjData* d_stack, int f, m
     mjtNum pT[3], qT[4], R0_T[9], loc[3], R_rel[9];
     rodBodyPose0(m, bT, pT, qT);
     mji_quat2Mat(R0_T, qT);
-    mju_mulMatMatT3(R_rel, d->xmat + 9*bT, R0_T);
+    mji_mulMatMatT3(R_rel, d->xmat + 9*bT, R0_T);
     mji_mulMatVec3(loc, R_rel, t_ref + 3*nhinge);
-    mji_copy3(tT_ref, loc);
+    mju_copy3(tT_ref, loc);
     mji_mulMatVec3(loc, R_rel, u_ref + 3*nhinge);
-    mji_copy3(uT_ref, loc);
+    mju_copy3(uT_ref, loc);
   }
 
-  // deformed edges and exact 6-float time-parallel reference directors in d->plastic (6*nedge)
+  // deformed edges and exact 6-mjtNum time-parallel reference directors in d->plastic (6*nedge)
   mjtNum* t_prev = ptr; ptr += 3*nedge;
   mjtNum* t_edge = ptr; ptr += 3*nedge;
   mjtNum* u_edge = ptr; ptr += 3*nedge;
@@ -3965,7 +4020,7 @@ static int rodChain(const mjModel* m, const mjData* d, mjData* d_stack, int f, m
     if ((e == 0 && root_clamped) || (e == nhinge && tail_clamped)) {
       const mjtNum* tc = e ? tT_ref : t0_ref;
       const mjtNum* uc = e ? uT_ref : u0_ref;
-      mji_copy3(t_prev + 3*e, tc);
+      mju_copy3(t_prev + 3*e, tc);
       anchored[e] = 1;
       if (!rodParallelTransport(tc, te, uc, u_edge + 3*e, v_edge + 3*e)) {
         mjROD_FREE();
@@ -3975,12 +4030,12 @@ static int rodChain(const mjModel* m, const mjData* d, mjData* d_stack, int f, m
     }
     const mjtNum* state_e = state ? rodEdgeState(m, d, f, e) : NULL;
     if (state_e && rodParallelTransport(state_e, te, state_e + 3, u_edge + 3*e, v_edge + 3*e)) {
-      mji_copy3(t_prev + 3*e, state_e);
+      mju_copy3(t_prev + 3*e, state_e);
       anchored[e] = 1;
       continue;
     }
     anchored[e] = 0;
-    mji_copy3(t_prev + 3*e, te);
+    mju_copy3(t_prev + 3*e, te);
     mjtNum* ue = u_edge + 3*e;
     int ok = (e > 0) ? rodParallelTransport(te - 3, te, ue - 3, ue, v_edge + 3*e)
                      : rodParallelTransport(t_ref, te, u_ref, u_edge, v_edge);
@@ -4004,14 +4059,15 @@ static int rodChain(const mjModel* m, const mjData* d, mjData* d_stack, int f, m
     }
     dpsi[h] = mju_atan2(mju_dot3(u_edge + 3*(h+1), v_trans), mju_dot3(u_edge + 3*(h+1), u_trans));
     if (psi_state && anchored[h] && anchored[h+1]) {
+      const mjtNum pi = mjPI;
       mjtNum jump = dpsi[h] - psi_state[h];
-      dpsi[h] -= 2*mjPI * mju_round(jump / (2*mjPI));
+      dpsi[h] -= 2*pi * mju_round(jump / (2*pi));
     }
   }
   if (state_out) {
     for (int e = 0; e < nedge; e++) {
-      mji_copy3(state_out + 6*e, t_edge + 3*e);
-      mji_copy3(state_out + 6*e + 3, u_edge + 3*e);
+      mju_copy3(state_out + 6*e, t_edge + 3*e);
+      mju_copy3(state_out + 6*e + 3, u_edge + 3*e);
     }
     mju_copy(state_out + 6*nedge, dpsi, nhinge);
   }
@@ -4080,7 +4136,7 @@ static int rodChain(const mjModel* m, const mjData* d, mjData* d_stack, int f, m
         mjtNum w2 = -se*om_e0 + ce*om_e1;
         mjtNum dw1 = w1 - w1_0, dw2 = w2 - w2_0;
 
-        energy += 0.5 * (k1*dw1*dw1 + k2*dw2*dw2);
+        energy += (k1*dw1*dw1 + k2*dw2*dw2)/2;
         if (frc) {
           for (int c = 0; c < 3; c++) {
             g_kb[c] += k1*dw1*m1[c] + k2*dw2*m2[c];
@@ -4177,8 +4233,8 @@ static int rodChain(const mjModel* m, const mjData* d, mjData* d_stack, int f, m
             mji_addToScl3(g_edge + 3*e, cross_e, -grad_theta[e] / denom_e);
           }
         }
-        mji_addTo3(frc + 3*v_chain[e],     g_edge + 3*e);
-        mji_subFrom3(frc + 3*v_chain[e+1], g_edge + 3*e);
+        mju_addTo3(frc + 3*v_chain[e],     g_edge + 3*e);
+        mju_subFrom3(frc + 3*v_chain[e+1], g_edge + 3*e);
       }
     }
 
@@ -4194,7 +4250,7 @@ static int rodChain(const mjModel* m, const mjData* d, mjData* d_stack, int f, m
       if (d0 >= mjMINVAL) {
         mjtNum sum0[3], tau_b[3];
         mju_add3(sum0, tc, t_edge + 3*e);
-        mji_scl3(tau_b, sum0, -grad_theta[e] / d0);
+        mju_scl3(tau_b, sum0, -grad_theta[e] / d0);
         int bw = m->body_weldid[end ? bT : b0];
         for (int i = m->body_dofadr[bw] + m->body_dofnum[bw] - 1; i >= 0; i = m->dof_parentid[i]) {
           qfrc_out[i] += mju_dot3(d->cdof + 6*i, tau_b);
@@ -4250,6 +4306,7 @@ static int rodChain(const mjModel* m, const mjData* d, mjData* d_stack, int f, m
 }
 
 
+// evaluate a 1D DER rod chain using d's scratch stack; returns 1 if handled
 int mj_rodChain(const mjModel* m, mjData* d, int f, mjtNum* energy_out,
                 mjtNum* frc, mjtNum* qfrc_out,
                 mjtNum* Wk_out, mjtNum* Wd_out, mjtNum* ktheta_out,
@@ -4684,7 +4741,8 @@ int mj_rodHasTwist(const mjModel* m, int f) {
 }
 
 
-// cross-section half-sizes (a >= b) of a 1D DER rod with a box section; returns 1 if box, 0 else
+// cross-section half-sizes (a >= b) of a 1D DER rod with a box section (size may be NULL);
+// returns 1 if box, 0 else
 int mj_rodBoxSize(const mjModel* m, int f, mjtNum size[2]) {
   if (m->flex_dim[f] != 1 || m->flex_bendingadr[f] < 0) {
     return 0;
@@ -4785,15 +4843,15 @@ static int rodTailDirector(const mjModel* m, const mjData* d, int f,
         !rodParallelTransport(t_cur, t_next, u_cur, u_next, v_cur)) {
       return 0;
     }
-    mji_copy3(t_cur, t_next);
-    mji_copy3(u_cur, u_next);
-    mji_copy3(x1, x2);
+    mju_copy3(t_cur, t_next);
+    mju_copy3(u_cur, u_next);
+    mju_copy3(x1, x2);
   }
   int bT = m->flex_vertbodyid[va + rodChainVert(b, nhinge, nhinge + 1)];
   mjtNum pT[3], qT[4], R0_T[9], R_rel[9];
   rodBodyPose0(m, bT, pT, qT);
   mju_quat2Mat(R0_T, qT);
-  mju_mulMatMatT3(R_rel, d->xmat + 9*bT, R0_T);
+  mji_mulMatMatT3(R_rel, d->xmat + 9*bT, R0_T);
   mju_mulMatVec3(t_out, R_rel, t_cur);
   mju_mulMatVec3(u_out, R_rel, u_cur);
   return 1;
@@ -4848,8 +4906,8 @@ static int rodEdgeDirector(const mjModel* m, const mjData* d, int f, int c,
     if (!rodParallelTransport(t_out, t_e, u_out, u_e, v_out)) {
       rodAnyNormal(t_e, u_e, v_out);
     }
-    mji_copy3(t_out, t_e);
-    mji_copy3(u_out, u_e);
+    mju_copy3(t_out, t_e);
+    mju_copy3(u_out, u_e);
   }
   return 1;
 }
@@ -4876,7 +4934,7 @@ int mj_rodBoxElem(const mjModel* m, const mjData* d, int f, int e,
   int v0 = edata[0], v1 = edata[1];
   mju_add3(pos, xpos + 3*v0, xpos + 3*v1);
   mju_scl3(pos, pos, 0.5);
-  size[2] = 0.5 * mju_dist3(xpos + 3*v0, xpos + 3*v1);
+  size[2] = mju_dist3(xpos + 3*v0, xpos + 3*v1)/2;
 
   int c_target = -1;
   mjtNum sgn = 1;
@@ -5052,7 +5110,7 @@ void mj_rodContactJac(const mjModel* m, const mjData* d, const mjContact* con, i
     mju_sub3(dvec, con->pos, x_vert);
     if (con->geom[1-side] >= 0 && m->geom_type[con->geom[1-side]] == mjGEOM_PLANE) {
       mjtNum nsign = side ? 1 : -1;
-      mju_addToScl3(dvec, con->frame, 0.5 * nsign * con->dist);
+      mju_addToScl3(dvec, con->frame, nsign * con->dist/2);
     }
   } else {
     mjtNum ap[3], p_axis[3];
@@ -5138,7 +5196,7 @@ void mj_rodContactJac(const mjModel* m, const mjData* d, const mjContact* con, i
       mji_cross(cross_st, t_s, t_chain);
       mjtNum denom = le * (1 + mju_dot3(t_s, t_chain));
       if (denom >= mjMINVAL) {
-        mji_scl3(g_psi, cross_st, -1 / denom);
+        mju_scl3(g_psi, cross_st, -1 / denom);
       }
     }
   }
@@ -5281,7 +5339,7 @@ static void snhEigen3(mjtNum value[3], mjtNum Q[9], const mjtNum A[9]) {
   mjtNum determinant = B[0]*(B[4]*B[8]-B[5]*B[5])
                        - B[1]*(B[1]*B[8]-B[2]*B[5])
                        + B[2]*(B[1]*B[5]-B[2]*B[4]);
-  mjtNum r = .5*determinant;
+  mjtNum r = determinant/2;
 
   // solve depressed cubic via trigonometric formula; choose isolated root (extreme eigenvalue)
   mjtNum root = 2*mju_cos(mju_acos(mju_min(1, mju_abs(r)))/3);
@@ -5330,7 +5388,7 @@ static void snhEigen3(mjtNum value[3], mjtNum Q[9], const mjtNum A[9]) {
   mjtNum a = mju_dot3(u, Du), b = mju_dot3(u, Dv), c = mju_dot3(v, Dv);
   mjtNum cosine = 1, sine = 0, t = 0;
   if (b) {
-    mjtNum delta = .5*(c-a);
+    mjtNum delta = (c-a)/2;
     mjtNum wscale = mju_max(mju_abs(delta), mju_abs(b));
     mjtNum x = delta/wscale, y = b/wscale;
     t = (x >= 0 ? y : -y)/(mju_abs(x)+mju_sqrt(x*x+y*y));
@@ -5381,7 +5439,7 @@ static void snhSVD(mjtNum U[9], mjtNum sigma[3], mjtNum V[9], const mjtNum F[9])
           continue;
         }
         converged = 0;
-        mjtNum delta = .5*(qq-pp);
+        mjtNum delta = (qq-pp)/2;
         mjtNum t = (delta >= 0 ? pq : -pq)/(mju_abs(delta)+mju_sqrt(delta*delta+pq*pq));
         mjtNum c = 1/mju_sqrt(1+t*t), s = t*c;
         for (int r=0; r < 3; r++) {
@@ -5509,9 +5567,9 @@ static int snhPositive3(const mjtNum A[9]) {
 // by mj_snhCubic, shared with the force calculation
 static void snhCubicMetric(mjtNum metric[36], const mjtNum s[6], mjtNum gamma) {
   mjtNum a = s[0], b = s[2], c = s[4];
-  mjtNum d = .5*(s[0]+s[2]-s[1]);
-  mjtNum e = .5*(s[0]+s[4]-s[5]);
-  mjtNum f = .5*(s[2]+s[4]-s[3]);
+  mjtNum d = (s[0]+s[2]-s[1])/2;
+  mjtNum e = (s[0]+s[4]-s[5])/2;
+  mjtNum f = (s[2]+s[4]-s[3])/2;
 
   // columns of the constant map s -> (a,b,c,d,e,f)
   static const mjtNum basis[6][6] = {
@@ -5638,7 +5696,7 @@ static void snhProject(mjSnhHessian* hessian, const mjtNum k[24], mjtNum edgevec
       }
       mj_stretchTension(response, metric, direction, 6);
       mjtNum material = mju_dot(direction, response, 6);
-      mjtNum geometric = .5*(geo[i]+geo[j]);
+      mjtNum geometric = (geo[i]+geo[j])/2;
       mjtNum sum = sigma[i]+sigma[j], diff = sigma[i]-sigma[j];
       mjtNum cross = pressure*sigma[3-i-j];
       hessian->symmetric[mode] = mju_max(0, sum*sum*material+geometric-cross);
@@ -5662,8 +5720,8 @@ static void snhProjectedBlock(mjtNum block[9], const mjSnhHessian* hessian, int 
   int mode = 0;
   for (int r=0; r < 3; r++) {
     for (int c=r+1; c < 3; c++) {
-      mjtNum sum = .5*(hessian->symmetric[mode]+hessian->skew[mode]);
-      mjtNum diff = .5*(hessian->symmetric[mode]-hessian->skew[mode]);
+      mjtNum sum = (hessian->symmetric[mode]+hessian->skew[mode])/2;
+      mjtNum diff = (hessian->symmetric[mode]-hessian->skew[mode])/2;
       mode++;
       local[4*r] += sum*a[c]*b[c];
       local[4*c] += sum*a[r]*b[r];
@@ -5672,7 +5730,7 @@ static void snhProjectedBlock(mjtNum block[9], const mjSnhHessian* hessian, int 
     }
   }
   mji_mulMatMat3(tmp, hessian->rotation, local);
-  mju_mulMatMatT3(block, tmp, hessian->rotation);
+  mji_mulMatMatT3(block, tmp, hessian->rotation);
 }
 
 
@@ -5681,9 +5739,9 @@ static void snhProjectedBlock(mjtNum block[9], const mjSnhHessian* hessian, int 
 // add its gradient to the same edge tension used for the quadratic energy
 void mj_snhCubic(mjtNum tension[6], const mjtNum s[6], mjtNum gamma) {
   mjtNum a = s[0], b = s[2], c = s[4];
-  mjtNum d = 0.5 * (s[0] + s[2] - s[1]);
-  mjtNum e = 0.5 * (s[0] + s[4] - s[5]);
-  mjtNum f = 0.5 * (s[2] + s[4] - s[3]);
+  mjtNum d = (s[0] + s[2] - s[1])/2;
+  mjtNum e = (s[0] + s[4] - s[5])/2;
+  mjtNum f = (s[2] + s[4] - s[3])/2;
   mjtNum cof[6] = {b*c-f*f, a*c-e*e, a*b-d*d, e*f-c*d, d*f-b*e, d*e-a*f};
   mjtNum g[6] = {cof[0]+cof[3]+cof[4], -cof[3], cof[1]+cof[3]+cof[5],
                  -cof[5], cof[2]+cof[4]+cof[5], -cof[4]};

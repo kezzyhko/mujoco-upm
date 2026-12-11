@@ -1871,6 +1871,25 @@ TEST_F(CameraSpecTest, FovyLimits) {
   EXPECT_THAT(error.data(), HasSubstr("line 6"));
 }
 
+TEST_F(CameraSpecTest, FovyErrorFormatsDouble) {
+  static constexpr char xml[] = R"(
+  <mujoco>
+    <worldbody>
+      <body>
+        <geom size="1"/>
+        <camera name="wide" fovy="180.5"/>
+      </body>
+    </worldbody>
+  </mujoco>
+  )";
+  std::array<char, 1024> error;
+  MjModelPtr m = LoadModelFromString(xml, error.data(), error.size());
+  EXPECT_THAT(m.get(), IsNull());
+  EXPECT_THAT(
+      error.data(),
+      HasSubstr("fovy too large in camera 'wide' (id = 0, value = 180.5)"));
+}
+
 TEST_F(CameraSpecTest, DuplicatedFocalIgnorePixel) {
   static constexpr char xml[] = R"(
   <mujoco>
@@ -5714,6 +5733,61 @@ TEST_F(MujocoTest, OptionSolMix) {
   EXPECT_EQ(LoadModelFromString("<mujoco><option solmix='bogus'/></mujoco>",
                                 error.data(), error.size()),
             nullptr);
+}
+
+TEST_F(MujocoTest, FreeJointLimitedWarnsUnlessInherited) {
+  std::array<char, 1024> error;
+  auto compile = [&](const char* xml, int expected_warnings) {
+    mjSpec* spec = mj_parseXMLString(xml, nullptr, error.data(), error.size());
+    ASSERT_THAT(spec, NotNull()) << error.data();
+    mjModel* m = mj_compile(spec, nullptr);
+    ASSERT_THAT(m, NotNull()) << mjs_getError(spec);
+    EXPECT_EQ(m->jnt_limited[0], 0);
+    ASSERT_EQ(mjs_numWarnings(spec), expected_warnings);
+    if (expected_warnings > 0) {
+      EXPECT_THAT(mjs_getWarning(spec, 0),
+                  HasSubstr("free joint cannot be limited"));
+    }
+    mj_deleteModel(m);
+    mj_deleteSpec(spec);
+  };
+
+  compile(R"(
+    <mujoco>
+      <default><joint limited="true"/></default>
+      <worldbody>
+        <body>
+          <joint name="root" type="free"/>
+          <geom size=".1"/>
+        </body>
+      </worldbody>
+    </mujoco>
+  )",
+          0);
+  compile(R"(
+    <mujoco>
+      <default><default class="c"><joint limited="true"/></default></default>
+      <worldbody>
+        <body childclass="c">
+          <joint name="root" type="free"/>
+          <geom size=".1"/>
+        </body>
+      </worldbody>
+    </mujoco>
+  )",
+          0);
+  mock_warning_handler.ExpectWarnings("free joint cannot be limited");
+  compile(R"(
+    <mujoco>
+      <worldbody>
+        <body>
+          <joint name="root" type="free" limited="true"/>
+          <geom size=".1"/>
+        </body>
+      </worldbody>
+    </mujoco>
+  )",
+          1);
 }
 
 }  // namespace

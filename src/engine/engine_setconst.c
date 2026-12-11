@@ -23,12 +23,12 @@
 #include <mujoco/mjsan.h>  // IWYU pragma: keep
 #include "engine/engine_core_smooth.h"
 #include "engine/engine_core_util.h"
-#include "engine/engine_forward.h"
 #include "engine/engine_io.h"
 #include "engine/engine_memory.h"
 #include "engine/engine_metric.h"
 #include "engine/engine_sleep.h"
 #include "engine/engine_sort.h"
+#include "engine/engine_step.h"
 #include "engine/engine_util_blas.h"
 #include "engine/engine_util_errmem.h"
 #include "engine/engine_util_misc.h"
@@ -36,9 +36,10 @@
 #include "engine/engine_util_spatial.h"
 
 
+//----------------------------- constant group helpers ---------------------------------------------
+
 // compute dof_M0 via composite rigid body algorithm
 static void mj_setM0(mjModel* m, mjData* d) {
-  mjtNum buf[6];
   mjtNum* crb = d->crb;
   int last_body = m->nbody - 1, nv = m->nv;
 
@@ -53,7 +54,8 @@ static void mj_setM0(mjModel* m, mjData* d) {
   }
 
   for (int i=0; i < nv; i++) {
-    // precomute buf = crb_body_i * cdof_i
+    // precompute buf = crb_body_i * cdof_i
+    mjtNum buf[6];
     mju_mulInertVec(buf, crb+10*m->dof_bodyid[i], d->cdof+6*i);
 
     // dof_M0(i) = armature inertia + cdof_i * (crb_body_i * cdof_i)
@@ -64,7 +66,7 @@ static void mj_setM0(mjModel* m, mjData* d) {
 
 
 // helper function to get the tree id of a wrap object
-static int GetWrapBodyTreeId(const mjModel* m, int wrap_index) {
+static int wrapBodyTreeId(const mjModel* m, int wrap_index) {
   int bodyid = mj_wrapBodyId(m, wrap_index);
   return (bodyid != -1) ? m->body_treeid[bodyid] : -1;
 }
@@ -118,12 +120,28 @@ static int isSameVec3(const mjtNum v1[3], const mjtNum v2[3]) {
 }
 
 
+// classify a child frame (geom or site) relative to its body and body inertial frames
+static mjtByte childSameframe(const mjtNum pos[3], const mjtNum quat[4],
+                              const mjtNum ipos[3], const mjtNum iquat[4]) {
+  if (isNullVec3(pos) && isNullQuat(quat)) {
+    return mjSAMEFRAME_BODY;
+  } else if (isNullQuat(quat)) {
+    return mjSAMEFRAME_BODYROT;
+  } else if (isSameVec3(pos, ipos) && isSameQuat(quat, iquat)) {
+    return mjSAMEFRAME_INERTIA;
+  } else if (isSameQuat(quat, iquat)) {
+    return mjSAMEFRAME_INERTIAROT;
+  }
+  return mjSAMEFRAME_NONE;
+}
+
+
 // recompute body_sameframe, geom_sameframe, site_sameframe from model geometry
 static void setSameframe(mjModel* m) {
   // body_sameframe: compare body inertial frame to body frame
   for (int i=1; i < m->nbody; i++) {
-    mjtNum* ipos = m->body_ipos+3*i;
-    mjtNum* iquat = m->body_iquat+4*i;
+    const mjtNum* ipos = m->body_ipos+3*i;
+    const mjtNum* iquat = m->body_iquat+4*i;
     if (isNullVec3(ipos) && isNullQuat(iquat)) {
       m->body_sameframe[i] = mjSAMEFRAME_BODY;
     } else if (isNullQuat(iquat)) {
@@ -136,41 +154,15 @@ static void setSameframe(mjModel* m) {
   // geom_sameframe: compare geom frame to body and inertial frames
   for (int i=0; i < m->ngeom; i++) {
     int b = m->geom_bodyid[i];
-    mjtNum* gpos = m->geom_pos+3*i;
-    mjtNum* gquat = m->geom_quat+4*i;
-    mjtNum* ipos = m->body_ipos+3*b;
-    mjtNum* iquat = m->body_iquat+4*b;
-    if (isNullVec3(gpos) && isNullQuat(gquat)) {
-      m->geom_sameframe[i] = mjSAMEFRAME_BODY;
-    } else if (isNullQuat(gquat)) {
-      m->geom_sameframe[i] = mjSAMEFRAME_BODYROT;
-    } else if (isSameVec3(gpos, ipos) && isSameQuat(gquat, iquat)) {
-      m->geom_sameframe[i] = mjSAMEFRAME_INERTIA;
-    } else if (isSameQuat(gquat, iquat)) {
-      m->geom_sameframe[i] = mjSAMEFRAME_INERTIAROT;
-    } else {
-      m->geom_sameframe[i] = mjSAMEFRAME_NONE;
-    }
+    m->geom_sameframe[i] = childSameframe(m->geom_pos+3*i, m->geom_quat+4*i,
+                                          m->body_ipos+3*b, m->body_iquat+4*b);
   }
 
   // site_sameframe: compare site frame to body and inertial frames
   for (int i=0; i < m->nsite; i++) {
     int b = m->site_bodyid[i];
-    mjtNum* spos = m->site_pos+3*i;
-    mjtNum* squat = m->site_quat+4*i;
-    mjtNum* ipos = m->body_ipos+3*b;
-    mjtNum* iquat = m->body_iquat+4*b;
-    if (isNullVec3(spos) && isNullQuat(squat)) {
-      m->site_sameframe[i] = mjSAMEFRAME_BODY;
-    } else if (isNullQuat(squat)) {
-      m->site_sameframe[i] = mjSAMEFRAME_BODYROT;
-    } else if (isSameVec3(spos, ipos) && isSameQuat(squat, iquat)) {
-      m->site_sameframe[i] = mjSAMEFRAME_INERTIA;
-    } else if (isSameQuat(squat, iquat)) {
-      m->site_sameframe[i] = mjSAMEFRAME_INERTIAROT;
-    } else {
-      m->site_sameframe[i] = mjSAMEFRAME_NONE;
-    }
+    m->site_sameframe[i] = childSameframe(m->site_pos+3*i, m->site_quat+4*i,
+                                          m->body_ipos+3*b, m->body_iquat+4*b);
   }
 }
 
@@ -269,7 +261,7 @@ static void setBound(mjModel* m, mjData* d) {
       mjtNum* size = m->geom_size + 3*i;
       size[0] = hsize[0];
       size[1] = hsize[1];
-      size[2] = 0.25*hsize[2] + 0.5*hsize[3];
+      size[2] = hsize[2]/4 + hsize[3]/2;
     }
 
     mjtNum aamm[6], rbound;
@@ -477,19 +469,33 @@ static void setFluid(mjModel* m) {
     double zx = dz*dz - dx*dx;
     double xy = dx*dx - dy*dy;
     double Ixfac = yz*yz * fabs(kz - ky) /
-                   mju_max(kBoundEps, fabs(2*yz + (dy*dy + dz*dz)*(ky - kz)));
+                   fmax(kBoundEps, fabs(2*yz + (dy*dy + dz*dz)*(ky - kz)));
     double Iyfac = zx*zx * fabs(kx - kz) /
-                   mju_max(kBoundEps, fabs(2*zx + (dz*dz + dx*dx)*(kz - kx)));
+                   fmax(kBoundEps, fabs(2*zx + (dz*dz + dx*dx)*(kz - kx)));
     double Izfac = xy*xy * fabs(ky - kx) /
-                   mju_max(kBoundEps, fabs(2*xy + (dx*dx + dy*dy)*(kx - ky)));
+                   fmax(kBoundEps, fabs(2*xy + (dx*dx + dy*dy)*(kx - ky)));
 
     // virtual mass and inertia, entries 6-11 of the fluid coefficients
-    fluid[6] = volume * kx / mju_max(kBoundEps, 2 - kx);
-    fluid[7] = volume * ky / mju_max(kBoundEps, 2 - ky);
-    fluid[8] = volume * kz / mju_max(kBoundEps, 2 - kz);
+    fluid[6] = volume * kx / fmax(kBoundEps, 2 - kx);
+    fluid[7] = volume * ky / fmax(kBoundEps, 2 - ky);
+    fluid[8] = volume * kz / fmax(kBoundEps, 2 - kz);
     fluid[9] = volume * Ixfac / 5;
     fluid[10] = volume * Iyfac / 5;
     fluid[11] = volume * Izfac / 5;
+  }
+}
+
+
+// record damping/armature actuator index on a joint or tendon, using -2 when multiple attach
+static void recordActuatorId(int* dst, int actid) {
+  *dst = (*dst == -1) ? actid : -2;
+}
+
+
+// disallow automatic sleeping for treeid if its policy is mjSLEEP_AUTO
+static void disableAutoSleep(mjModel* m, int treeid) {
+  if (treeid != -1 && m->tree_sleep_policy[treeid] == mjSLEEP_AUTO) {
+    m->tree_sleep_policy[treeid] = mjSLEEP_AUTO_NEVER;
   }
 }
 
@@ -556,36 +562,16 @@ static void setFixed(mjModel* m, mjData* d) {
     // joint or jointinparent transmission
     if (m->actuator_trntype[i] == mjTRN_JOINT ||
         m->actuator_trntype[i] == mjTRN_JOINTINPARENT) {
-      int jntid = m->actuator_trnid[2*i];
-
-      // first actuator: set id to i
-      if (m->jnt_actuatorid[jntid] == -1) {
-        m->jnt_actuatorid[jntid] = i;
-      }
-
-      // multiple actuators acting on single transmission: use -2 sentinel
-      else {
-        m->jnt_actuatorid[jntid] = -2;
-      }
+      recordActuatorId(m->jnt_actuatorid + m->actuator_trnid[2*i], i);
     }
 
     // tendon transmission
     else if (m->actuator_trntype[i] == mjTRN_TENDON) {
-      int tenid = m->actuator_trnid[2*i];
-
-      // first actuator: set id to i
-      if (m->tendon_actuatorid[tenid] == -1) {
-        m->tendon_actuatorid[tenid] = i;
-      }
-
-      // multiple actuators acting on single transmission: use -2 sentinel
-      else {
-        m->tendon_actuatorid[tenid] = -2;
-      }
+      recordActuatorId(m->tendon_actuatorid + m->actuator_trnid[2*i], i);
     }
   }
 
-  // ----- tree related (body_treeid and dof_treeid already computed)
+  // ----- tree related (dof_treeid already computed)
 
   // compute body_treeid
   for (int i=0; i < m->nbody; i++) {
@@ -629,7 +615,7 @@ static void setFixed(mjModel* m, mjData* d) {
     m->tendon_treeid[2*i+1] = -1;
 
     for (int j = m->tendon_adr[i]; j < m->tendon_adr[i] + m->tendon_num[i]; j++) {
-      int wrap_treeid = GetWrapBodyTreeId(m, j);
+      int wrap_treeid = wrapBodyTreeId(m, j);
       if (wrap_treeid != -1 && !tree_marker[wrap_treeid]) {
         tree_marker[wrap_treeid] = 1;
         if (m->tendon_treenum[i] == 0) {
@@ -677,10 +663,7 @@ static void setFixed(mjModel* m, mjData* d) {
     case mjTRN_TENDON:
       // wake all trees connected by this actuated tendon
       for (int j = m->tendon_adr[tid]; j < m->tendon_adr[tid] + m->tendon_num[tid]; j++) {
-        int treeid = GetWrapBodyTreeId(m, j);
-        if (treeid != -1 && m->tree_sleep_policy[treeid] == mjSLEEP_AUTO) {
-          m->tree_sleep_policy[treeid] = mjSLEEP_AUTO_NEVER;
-        }
+        disableAutoSleep(m, wrapBodyTreeId(m, j));
       }
       continue;  // next actuator
     case mjTRN_UNDEFINED:
@@ -689,21 +672,15 @@ static void setFixed(mjModel* m, mjData* d) {
 
     // wake tree containing bodyid, if any
     if (bodyid != -1) {
-      int treeid = m->body_treeid[bodyid];
-      if (treeid != -1 && m->tree_sleep_policy[treeid] == mjSLEEP_AUTO) {
-        m->tree_sleep_policy[treeid] = mjSLEEP_AUTO_NEVER;
-      }
+      disableAutoSleep(m, m->body_treeid[bodyid]);
     }
     if (bodyid2 != -1) {
-      int treeid = m->body_treeid[bodyid2];
-      if (treeid != -1 && m->tree_sleep_policy[treeid] == mjSLEEP_AUTO) {
-        m->tree_sleep_policy[treeid] = mjSLEEP_AUTO_NEVER;
-      }
+      disableAutoSleep(m, m->body_treeid[bodyid2]);
     }
   }
 
-  // trees with inter-tree tendons that have non-zero stiffness or damping do not auto-sleep
-  // if the tendon spans more than 2 trees.
+  // trees connected by a tendon spanning more than 2 trees, or 2 trees with non-zero stiffness
+  // or damping, do not auto-sleep
   for (int i=0; i < m->ntendon; i++) {
     int treenum = m->tendon_treenum[i];
 
@@ -720,7 +697,7 @@ static void setFixed(mjModel* m, mjData* d) {
     // tendon spans two trees with stiffness or damping or more than two trees: wake all trees
     mju_zeroInt(tree_marker, m->ntree);
     for (int j = m->tendon_adr[i]; j < m->tendon_adr[i] + m->tendon_num[i]; j++) {
-      int treeid = GetWrapBodyTreeId(m, j);
+      int treeid = wrapBodyTreeId(m, j);
 
       // if the tree is not yet marked, mark it and wake it up
       if (treeid != -1 && !tree_marker[treeid]) {
@@ -758,24 +735,18 @@ static void setFixed(mjModel* m, mjData* d) {
     // node-based flex
     if (m->flex_interp[i]) {
       int nodenum = m->flex_nodenum[i];
-      int* bodyid = m->flex_nodebodyid + m->flex_nodeadr[i];
+      const int* bodyid = m->flex_nodebodyid + m->flex_nodeadr[i];
       for (int j = 0; j < nodenum; ++j) {
-        int treeid = m->body_treeid[bodyid[j]];
-        if (treeid != -1 && m->tree_sleep_policy[treeid] == mjSLEEP_AUTO) {
-          m->tree_sleep_policy[treeid] = mjSLEEP_AUTO_NEVER;
-        }
+        disableAutoSleep(m, m->body_treeid[bodyid[j]]);
       }
     }
 
     // vertex-based flex
     else {
       int vertnum = m->flex_vertnum[i];
-      int* bodyid = m->flex_vertbodyid + m->flex_vertadr[i];
+      const int* bodyid = m->flex_vertbodyid + m->flex_vertadr[i];
       for (int j = 0; j < vertnum; ++j) {
-        int treeid = m->body_treeid[bodyid[j]];
-        if (treeid != -1 && m->tree_sleep_policy[treeid] == mjSLEEP_AUTO) {
-          m->tree_sleep_policy[treeid] = mjSLEEP_AUTO_NEVER;
-        }
+        disableAutoSleep(m, m->body_treeid[bodyid[j]]);
       }
       if (m->flex_dim[i] == 1 && m->flex_bendingadr[i] >= 0) {
         const mjtNum* b = m->flex_bending + m->flex_bendingadr[i];
@@ -783,10 +754,7 @@ static void setFixed(mjModel* m, mjData* d) {
         for (int e = 0; e <= nhinge; ++e) {
           int jnt = mj_rodChainTwistJnt(m, i, e);
           if (jnt >= 0) {
-            int treeid = m->dof_treeid[m->jnt_dofadr[jnt]];
-            if (treeid != -1 && m->tree_sleep_policy[treeid] == mjSLEEP_AUTO) {
-              m->tree_sleep_policy[treeid] = mjSLEEP_AUTO_NEVER;
-            }
+            disableAutoSleep(m, m->dof_treeid[m->jnt_dofadr[jnt]]);
           }
         }
       }
@@ -802,6 +770,7 @@ static void setFixed(mjModel* m, mjData* d) {
 
   mj_freeStack(d);
 }
+
 
 // compute tendon Jacobian sparsity
 static void makeTendonSparse(mjModel* m) {
@@ -830,8 +799,10 @@ static void makeTendonSparse(mjModel* m) {
         colind[rowadr[i] + j] = m->jnt_dofadr[m->wrap_objid[adr + j]];
       }
       rownnz[i] = num;
-    } else {
-      // spatial tendon: find lowest common ancestor of all wrap object bodies
+    }
+
+    // spatial tendon: find lowest common ancestor of all wrap object bodies
+    else {
       int lca = -1;
       for (int j = 0; j < num; j++) {
         int bodyid = mj_wrapBodyId(m, adr + j);
@@ -915,7 +886,7 @@ static void makeFlexSparse(mjModel* m, mjData* d) {
   mju_zeroInt(rownnz, m->nflexedge);
   mju_zeroInt(m->flexedge_J_colind, m->nJfe);
 
-  // compute lengths and Jacobians of edges
+  // compute sparsity of edge Jacobians
   int total_nnz = 0;
   for (int f = 0; f < m->nflex; f++) {
     int ebase = m->flex_edgeadr[f];
@@ -923,35 +894,35 @@ static void makeFlexSparse(mjModel* m, mjData* d) {
     // skip if edges cannot generate forces
     if (m->flex_rigid[f] || m->flex_interp[f]) {
       for (int e = 0; e < m->flex_edgenum[f]; e++) {
-        rowadr[ebase + e] = total_nnz;
+        rowadr[ebase+e] = total_nnz;
       }
       continue;
     }
 
     // skip Jacobian if no built-in passive force is needed
-    int skipjacobian = !m->flex_edgeequality[f] && !m->flex_edgedamping[f] &&
+    int skipjacobian = m->flex_edgeequality[f] != 1 && !m->flex_edgedamping[f] &&
                        !m->flex_edgestiffness[f] && !m->flex_damping[f];
 
     // process edges of this flex
     int vbase = m->flex_vertadr[f];
     for (int e = 0; e < m->flex_edgenum[f]; e++) {
       // set rowadr
-      rowadr[ebase + e] = total_nnz;
+      rowadr[ebase+e] = total_nnz;
       if (skipjacobian) {
         continue;
       }
 
       int v1 = m->flex_edge[2 * (ebase + e)];
       int v2 = m->flex_edge[2 * (ebase + e) + 1];
-      int b1 = m->flex_vertbodyid[vbase + v1];
-      int b2 = m->flex_vertbodyid[vbase + v2];
+      int b1 = m->flex_vertbodyid[vbase+v1];
+      int b2 = m->flex_vertbodyid[vbase+v2];
 
       // get sparsity
       int NV = mj_jacDifPair(m, d, chain, b1, b2, dummy_pos, dummy_pos, NULL,
                              NULL, NULL, NULL, NULL, NULL, /*issparse=*/1, /*flg_skipcommon=*/0);
 
       // copy sparsity info
-      rownnz[ebase + e] = NV;
+      rownnz[ebase+e] = NV;
       mju_copyInt(colind + total_nnz, chain, NV);
       total_nnz += NV;
     }
@@ -965,7 +936,7 @@ static void makeFlexSparse(mjModel* m, mjData* d) {
 // the branch of the angle between the anchor site and the next site (or the center of the next
 // cylinder) around the cylinder axis that is nearest to the current constant; assumes the
 // kinematics in qpos0
-static void setSpool0(mjModel* m, mjData* d) {
+static void setSpool0(mjModel* m, const mjData* d) {
   for (int i=0; i < m->nwrap; i++) {
     if (m->wrap_type[i] != mjWRAP_SPOOL) {
       continue;
@@ -1043,7 +1014,7 @@ static mjtNum triArea(const mjtNum p0[3], const mjtNum p1[3], const mjtNum p2[3]
   mju_sub3(e1, p1, p0);
   mju_sub3(e2, p2, p0);
   mju_cross(cr, e1, e2);
-  return 0.5 * mju_norm3(cr);
+  return mju_norm3(cr)/2;
 }
 
 
@@ -1108,8 +1079,8 @@ static void setFlexContactWeights(mjModel* m, mjData* d) {
         const int* el = m->flex_elem + edataadr + 2*e;
         mjtNum len = mju_dist3(vx + 3*el[0], vx + 3*el[1]);
         ew[e] = len;
-        vw[el[0]] += 0.5 * len;
-        vw[el[1]] += 0.5 * len;
+        vw[el[0]] += len/2;
+        vw[el[1]] += len/2;
         total += len;
       }
       if (total > mjMINVAL) {
@@ -1220,7 +1191,7 @@ static void setFlexContactWeights(mjModel* m, mjData* d) {
         for (int e=0; e < nelem; e++) {
           const int* el = m->flex_elem + edataadr + 4*e;
           mjtNum vol = tetVolume(vx + 3*el[0], vx + 3*el[1], vx + 3*el[2], vx + 3*el[3]);
-          mjtNum quarter = 0.25 * vol;
+          mjtNum quarter = vol/4;
           vvol[el[0]] += quarter;
           vvol[el[1]] += quarter;
           vvol[el[2]] += quarter;
@@ -1299,7 +1270,7 @@ static void setKinematics0(mjModel* m, mjData* d) {
     }
   }
 
-  // camera compos0, pos0, mat0
+  // camera poscom0, pos0, mat0
   for (int i=0; i < m->ncam; i++) {
     // get body ids
     int id = m->cam_bodyid[i];              // camera body
@@ -1317,7 +1288,7 @@ static void setKinematics0(mjModel* m, mjData* d) {
     mju_copy9(m->cam_mat0+9*i, mat);
   }
 
-  // light compos0, pos0, dir0
+  // light poscom0, pos0, dir0
   for (int i=0; i < m->nlight; i++) {
     // get body ids
     int id = m->light_bodyid[i];            // light body
@@ -1466,11 +1437,8 @@ static void setInertia0(mjModel* m, mjData* d) {
         // handle general edge
         else {
           // make dense vector into tmp
-          mju_zero(tmp, nv);
-          int end = m->flexedge_J_rowadr[i] + m->flexedge_J_rownnz[i];
-          for (int j=m->flexedge_J_rowadr[i]; j < end; j++) {
-            tmp[m->flexedge_J_colind[j]] = d->flexedge_J[j];
-          }
+          mju_sparse2dense(tmp, d->flexedge_J, 1, nv, m->flexedge_J_rownnz+i,
+                           m->flexedge_J_rowadr+i, m->flexedge_J_colind);
 
           // solve into tmp+nv
           mj_solveM(m, d, tmp+nv, tmp, 1);
@@ -1495,7 +1463,10 @@ static void setInertia0(mjModel* m, mjData* d) {
       mj_solveM(m, d, tmp, moment, 1);
       m->actuator_acc0[i] = mju_norm(tmp, nv);
     }
-  } else {
+  }
+
+  // no dofs: clear outputs
+  else {
     mju_zero(m->tendon_invweight0, m->ntendon);
     mju_zero(m->actuator_acc0, m->nout);
   }
@@ -1505,7 +1476,7 @@ static void setInertia0(mjModel* m, mjData* d) {
 
 
 // accumulate bounding box
-static void updateBox(mjtNum* xmin, mjtNum* xmax, mjtNum* pos, mjtNum radius) {
+static void updateBox(mjtNum* xmin, mjtNum* xmax, const mjtNum* pos, mjtNum radius) {
   for (int i=0; i < 3; i++) {
     xmin[i] = mjMIN(xmin[i], pos[i] - radius);
     xmax[i] = mjMAX(xmax[i], pos[i] + radius);
@@ -1610,7 +1581,6 @@ static void setSpring(mjModel* m, mjData* d) {
 static void setStat(mjModel* m, mjData* d) {
   mjtNum xmin[3] = {1E+10, 1E+10, 1E+10};
   mjtNum xmax[3] = {-1E+10, -1E+10, -1E+10};
-  mjtNum rbound;
   mj_markStack(d);
 
   // compute bounding box of bodies, joint centers, geoms and sites
@@ -1626,10 +1596,13 @@ static void setStat(mjModel* m, mjData* d) {
   }
   for (int i=0; i < m->ngeom; i++) {
     // set rbound: regular geom rbound, or 0.1 of plane or hfield max size
-    rbound = 0;
+    mjtNum rbound = 0;
     if (m->geom_rbound[i] > 0) {
       rbound = m->geom_rbound[i];
-    } else if (m->geom_type[i] == mjGEOM_PLANE) {
+    }
+
+    // plane
+    else if (m->geom_type[i] == mjGEOM_PLANE) {
       // finite in at least one direction
       if (m->geom_size[3*i] || m->geom_size[3*i+1]) {
         rbound = mjMAX(m->geom_size[3*i], m->geom_size[3*i+1]) * 0.1;
@@ -1639,7 +1612,10 @@ static void setStat(mjModel* m, mjData* d) {
       else {
         rbound = 0.01;
       }
-    } else if (m->geom_type[i] == mjGEOM_HFIELD) {
+    }
+
+    // height field
+    else if (m->geom_type[i] == mjGEOM_HFIELD) {
       int j = m->geom_dataid[i];
       rbound = mjMAX(m->hfield_size[4*j],
                      mjMAX(m->hfield_size[4*j+1],
@@ -1654,9 +1630,10 @@ static void setStat(mjModel* m, mjData* d) {
   mju_scl3(m->stat.center, m->stat.center, 0.5);
 
   // compute bounding box size
-  if (xmax[0] > xmin[0])
+  if (xmax[0] > xmin[0] || xmax[1] > xmin[1] || xmax[2] > xmin[2]) {
     m->stat.extent = mju_max(1E-5,
                              mju_max(xmax[0]-xmin[0], mju_max(xmax[1]-xmin[1], xmax[2]-xmin[2])));
+  }
 
   // compute meansize
   if (m->nbody > 1) {
@@ -1704,7 +1681,7 @@ static void setDampRatio(mjModel* m, mjData* d) {
   for (int i=0; i < m->nactuator; i++) {
     // get bias, gain parameters
     mjtNum* biasprm = m->actuator_biasprm + i*mjNBIAS;
-    mjtNum* gainprm = m->actuator_gainprm + i*mjNGAIN;
+    const mjtNum* gainprm = m->actuator_gainprm + i*mjNGAIN;
 
     // not a position-like actuator: skip (PID single-sources kp in biasprm[1])
     int is_pid = m->actuator_gaintype[i] == mjGAIN_PID;
@@ -1750,7 +1727,7 @@ static void setDampRatio(mjModel* m, mjData* d) {
 
 // set the spring length range of tendons which have none, given as (-1, -1), to their length;
 // assume computations already executed in qpos_spring
-static void setSpringLength(mjModel* m, mjData* d) {
+static void setSpringLength(mjModel* m, const mjData* d) {
   for (int i=0; i < m->ntendon; i++) {
     if (m->tendon_lengthspring[2*i] == -1 && m->tendon_lengthspring[2*i+1] == -1) {
       m->tendon_lengthspring[2*i] = m->tendon_lengthspring[2*i+1] = d->ten_length[i];
@@ -1888,11 +1865,13 @@ static void setConst(mjModel* m, mjData* d, int compiled) {
 }
 
 
+// set constant fields of mjModel corresponding to qpos0 configuration
 void mj_setConst(mjModel* m, mjData* d) {
   setConst(m, d, 0);
 }
 
 
+// set constant fields of mjModel in qpos0 plus compilation-only derived constants
 void mj_setCompiledConst(mjModel* m, mjData* d) {
   setConst(m, d, 1);
 }
@@ -1939,7 +1918,7 @@ static mjtNum evalAct(const mjModel* m, mjData* d, int index, int side,
 }
 
 
-// Set length range for specified actuator, return 1 if ok, 0 if error.
+// set length range for specified actuator, return 1 if ok, 0 if error
 int mj_setLengthRange(mjModel* m, mjData* d, int index,
                       const mjLROpt* opt, char* error, int error_sz) {
   // check index
@@ -1967,7 +1946,7 @@ int mj_setLengthRange(mjModel* m, mjData* d, int index,
   }
 
   // get transmission id
-  int threadid = m->actuator_trnid[2*index];
+  int trnid = m->actuator_trnid[2*index];
 
   // use joint and tendon limits if available
   if (opt->uselimit) {
@@ -1975,10 +1954,10 @@ int mj_setLengthRange(mjModel* m, mjData* d, int index,
     if (m->actuator_trntype[index] == mjTRN_JOINT ||
         m->actuator_trntype[index] == mjTRN_JOINTINPARENT) {
       // make sure joint is limited
-      if (m->jnt_limited[threadid]) {
+      if (m->jnt_limited[trnid]) {
         // copy range
-        m->actuator_lengthrange[2*out] = m->jnt_range[2*threadid];
-        m->actuator_lengthrange[2*out+1] = m->jnt_range[2*threadid+1];
+        m->actuator_lengthrange[2*out] = m->jnt_range[2*trnid];
+        m->actuator_lengthrange[2*out+1] = m->jnt_range[2*trnid+1];
 
         // skip optimization
         return 1;
@@ -1988,10 +1967,10 @@ int mj_setLengthRange(mjModel* m, mjData* d, int index,
     // tendon
     if (m->actuator_trntype[index] == mjTRN_TENDON) {
       // make sure tendon is limited
-      if (m->tendon_limited[threadid]) {
+      if (m->tendon_limited[trnid]) {
         // copy range
-        m->actuator_lengthrange[2*out] = m->tendon_range[2*threadid];
-        m->actuator_lengthrange[2*out+1] = m->tendon_range[2*threadid+1];
+        m->actuator_lengthrange[2*out] = m->tendon_range[2*trnid];
+        m->actuator_lengthrange[2*out+1] = m->tendon_range[2*trnid+1];
 
         // skip optimization
         return 1;
@@ -2001,8 +1980,7 @@ int mj_setLengthRange(mjModel* m, mjData* d, int index,
 
   // optimize in both directions
   mjtNum lmin[2] = {0, 0}, lmax[2] = {0, 0};
-  int side;
-  for (side=0; side < 2; side++) {
+  for (int side=0; side < 2; side++) {
     // init at qpos0
     mj_resetData(m, d);
 
@@ -2060,7 +2038,7 @@ int mj_setLengthRange(mjModel* m, mjData* d, int index,
   if (lmax[1]-lmin[1] > opt->tolrange*dif) {
     snprintf(error, error_sz,
              "Lengthrange computation did not converge in actuator %d:\n"
-             "  eval (%g, %g)\n range (%g, %g)",
+             "  eval (%g, %g)\n  range (%g, %g)",
              index, lmin[1], lmax[1],
              m->actuator_lengthrange[2*out],
              m->actuator_lengthrange[2*out+1]);

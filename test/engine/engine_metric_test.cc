@@ -19,6 +19,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstddef>
+#include <cstdlib>
 #include <string>
 #include <vector>
 
@@ -653,7 +654,7 @@ TEST_F(MetricTest, EffSolve3DFlexExact) {
     data->qvel[0] = 0.7;
     data->qvel[1] = -0.4;
     mj_forward(model.get(), data.get());
-    EXPECT_EQ(data->nefmL, 0);
+    EXPECT_TRUE(data->nefmL == 0 || (data->nefmL == 1 && data->efm_L[0] < 0));
     verify_exact(model.get(), data.get());
   }
 
@@ -785,7 +786,7 @@ TEST_F(MetricTest, EffSolve3DFlexExact) {
     }
     EXPECT_EQ(data->warning[mjWARN_INERTIA].number, 0);
     ASSERT_GT(data->nefmcon, 0);
-    EXPECT_EQ(data->nefmL, 0);
+    EXPECT_TRUE(data->nefmL == 0 || (data->nefmL == 1 && data->efm_L[0] < 0));
     verify_exact(model.get(), data.get());
   }
 }
@@ -814,7 +815,7 @@ TEST_F(MetricTest, EffSolve3DFlexConvergence) {
   auto data = MakeData(model);
   mj_forward(model.get(), data.get());
   ASSERT_GT(data->nefmK, 0);
-  ASSERT_EQ(data->nefmL, 0);
+  ASSERT_TRUE(data->nefmL == 0 || (data->nefmL == 1 && data->efm_L[0] < 0));
 
   int nv = model->nv;
   vector<mjtNum> b(nv), x(nv), Ax(nv);
@@ -1497,7 +1498,8 @@ TEST_F(MetricTest, EffSolveNewtonDirect) {
   ASSERT_NO_FATAL_FAILURE(check_residual(m_tet.get(), d_tet.get()));
 
   // 4. Covered 2D cloth alongside a multi-DOF stiff tendon at iterations=0:
-  // effCholCoversMetric routes to effSolveNewton without eagerly filling efm_L.
+  // effCholCoversMetric routes directly to effSolveNewton without reserving or
+  // filling efm_L.
   static constexpr char kClothTendonXml[] = R"(
   <mujoco>
     <option integrator="discrete" solver="Newton" iterations="0"
@@ -1532,8 +1534,9 @@ TEST_F(MetricTest, EffSolveNewtonDirect) {
   MjDataPtr d_ten = MakeData(m_ten);
   d_ten->qpos[m_ten->nq - 2] = 0.05;
   mj_forward(m_ten.get(), d_ten.get());
-  ASSERT_GT(d_ten->nefmL, 0);
-  EXPECT_EQ(d_ten->efm_L[0], 2);  // EFF_CHOL_PENDING: efm_L not filled
+  // effChol not reserved when effSolveNewton runs (1-word EFF_NOMF_TAG).
+  ASSERT_EQ(d_ten->nefmL, 1);
+  EXPECT_EQ(d_ten->efm_L[0], -3);
   ASSERT_GT(d_ten->nefmT, 0);
   EXPECT_EQ(d_ten->warning[mjWARN_INERTIA].number, 0);
   ASSERT_NO_FATAL_FAILURE(check_residual(m_ten.get(), d_ten.get()));
@@ -3460,6 +3463,689 @@ TEST_F(MetricTest, EffShiftFlexCSRBranches) {
   )",
                "mixed_assembled_and_matrix_free", /*expect_csr=*/true,
                /*expect_mf=*/true);
+}
+
+// Verify lazy effCholReserve lifecycle: deferred past mj_effBuild on
+// constrained steps (holding EFF_ISLAND_TAG or NULL), allocated and factored
+// on first demand with no redundant re-allocation across mj_forwardSkip, safe
+// under mj_copyData, tight arenas, and multi-threaded island dispatch.
+TEST_F(MetricTest, LazyEffCholLifecycle) {
+  static constexpr char kTwoSheetsXml[] = R"(
+  <mujoco>
+    <option integrator="discrete" solver="Newton" timestep="0.002"
+            viscosity="0.5" tolerance="1e-10"/>
+    <worldbody>
+      <flexcomp name="c0" type="grid" count="5 5 1" spacing="0.04 0.04 0.04"
+                pos="-0.3 0 0.5" radius="0.005" dim="2" mass="0.3">
+        <pin id="0"/>
+        <contact selfcollide="none" contype="0" conaffinity="0"/>
+        <edge equality="true"/>
+        <elasticity young="5e3" poisson="0.2" damping="0.02" elastic2d="bend"
+                    thickness="0.005"/>
+      </flexcomp>
+      <flexcomp name="c1" type="grid" count="5 5 1" spacing="0.04 0.04 0.04"
+                pos="0.3 0 0.5" radius="0.005" dim="2" mass="0.3">
+        <pin id="0"/>
+        <contact selfcollide="none" contype="0" conaffinity="0"/>
+        <edge equality="true"/>
+        <elasticity young="5e3" poisson="0.2" damping="0.02" elastic2d="bend"
+                    thickness="0.005"/>
+      </flexcomp>
+    </worldbody>
+  </mujoco>
+  )";
+  char error[1024] = {0};
+  MjModelPtr m = LoadModelFromString(kTwoSheetsXml, error, sizeof(error));
+  ASSERT_THAT(m, NotNull()) << error;
+  m->opt.tolerance = MjTol(1e-10, 1e-4);
+
+  // 1. Constrained discrete Newton skips effCholReserve: efm_L holds per-island
+  // lists (EFF_ISLAND_TAG = -1) with islands enabled, and NULL when disabled.
+  MjDataPtr d = MakeData(m);
+  mj_forward(m.get(), d.get());
+  ASSERT_EQ(d->nisland, 2);
+  ASSERT_GT(d->nefmL, 0);
+  EXPECT_EQ(d->efm_L[0], -1);
+  int nefmL_island = d->nefmL;
+  mjtSize parena_island = d->parena;
+
+  // mj_copyData copies the unreserved island-list state cleanly.
+  MjDataPtr d_copy(mj_copyData(nullptr, m.get(), d.get()));
+  ASSERT_EQ(d_copy->nefmL, nefmL_island);
+  EXPECT_EQ(d_copy->efm_L[0], -1);
+
+  // Demanding qacc_smooth lazily reserves and fills effChol once, preserving
+  // exact (M + S) x = b residual.
+  mj_fwdAcceleration(m.get(), d.get());
+  ASSERT_GT(d->nefmL, nefmL_island);
+  EXPECT_EQ(d->efm_L[0], 1);
+  EXPECT_EQ(d->warning[mjWARN_CNSTRFULL].number, 0);
+  EXPECT_EQ(d->warning[mjWARN_INERTIA].number, 0);
+  const mjtNum* chol_ptr = d->efm_L;
+  int chol_len = d->nefmL;
+  mjtSize parena_after_chol = d->parena;
+  EXPECT_GT(parena_after_chol, parena_island);
+
+  // Re-running from mjSTAGE_POS invalidates and re-factors effChol in place
+  // without re-reserving or growing d->parena.
+  for (int i = 0; i < m->nv; i++) {
+    d->qvel[i] = 0.2 * (mju_Halton(i + 1, 3) - 0.5);
+  }
+  mj_forwardSkip(m.get(), d.get(), mjSTAGE_POS, /*skipsensor=*/1);
+  EXPECT_EQ(d->efm_L, chol_ptr);
+  EXPECT_EQ(d->nefmL, chol_len);
+  EXPECT_EQ(d->efm_L[0], 2);  // invalidated by viscosity update, not re-filled
+  EXPECT_EQ(d->parena, parena_after_chol);
+  mj_fwdAcceleration(m.get(), d.get());
+  EXPECT_EQ(d->efm_L, chol_ptr);
+  EXPECT_EQ(d->nefmL, chol_len);
+  EXPECT_EQ(d->efm_L[0], 1);
+  EXPECT_EQ(d->parena, parena_after_chol);
+
+  // Transitioning the unreserved copy via coldstart mj_forwardSkip(mjSTAGE_VEL)
+  // triggers lazy effCholReserve and matches d->qacc_smooth.
+  m->opt.disableflags |= mjDSBL_WARMSTART;
+  for (int i = 0; i < m->nv; i++) {
+    d_copy->qvel[i] = d->qvel[i];
+  }
+  mj_forwardSkip(m.get(), d_copy.get(), mjSTAGE_POS, /*skipsensor=*/1);
+  ASSERT_EQ(d_copy->nefmL, chol_len);
+  EXPECT_EQ(d_copy->efm_L[0], 1);
+  for (int i = 0; i < m->nv; i++) {
+    EXPECT_MJTNUM_EQ(d_copy->qacc_smooth[i], d->qacc_smooth[i]);
+  }
+  m->opt.disableflags &= ~mjDSBL_WARMSTART;
+
+  // 2. Multi-threaded constrained Newton skips effCholReserve on both islands
+  // and matches single-threaded qacc identically without racing.
+  MjDataPtr d_thr = MakeData(m);
+  mju_threadpool(d_thr.get(), 2);
+  MjDataPtr d_ref = MakeData(m);
+  for (int step = 0; step < 5; step++) {
+    mj_step(m.get(), d_thr.get());
+    mj_step(m.get(), d_ref.get());
+    ASSERT_GT(d_thr->nefmL, 0);
+    EXPECT_EQ(d_thr->efm_L[0], -1);
+  }
+  for (int i = 0; i < m->nv; i++) {
+    EXPECT_MJTNUM_EQ(d_thr->qacc[i], d_ref->qacc[i]);
+  }
+
+  // 3. Monolithic (islands disabled) caches the 1-word EFF_NOMF_TAG (-3)
+  // sentinel until demanded; tight-arena exhaustion warns cleanly and flips it
+  // in place to EFF_CHOL_FAILED_NOMF (-4) so repeated mj_effPrec calls do not
+  // re-run symbolic analysis or overflow.
+  m->opt.disableflags |= mjDSBL_ISLAND;
+  MjDataPtr d_mono = MakeData(m);
+  mj_forward(m.get(), d_mono.get());
+  ASSERT_EQ(d_mono->nefmL, 1);
+  EXPECT_EQ(d_mono->efm_L[0], -3);
+
+  mjtSize full_eff_parena = d_mono->parena;
+  std::vector<mjtNum> b(m->nv, 1.0), x(m->nv, 0.0);
+  mj_effPrec(m.get(), d_mono.get(), x.data(), b.data());
+  ASSERT_GT(d_mono->nefmL, 0);
+  EXPECT_EQ(d_mono->efm_L[0], 1);
+  mjtSize chol_delta = d_mono->parena - full_eff_parena;
+  ASSERT_GT(chol_delta, 0);
+
+  MjDataPtr d_tight = MakeData(m);
+  mj_forward(m.get(), d_tight.get());
+  ASSERT_EQ(d_tight->nefmL, 1);
+  ASSERT_EQ(d_tight->efm_L[0], -3);
+  // Leave room for the backbone preconditioner, not effChol.
+  d_tight->narena = d_tight->parena + m->nv * sizeof(mjtNum) * 16 + 4096;
+  d_tight->maxuse_arena = d_tight->parena;
+  MockWarningHandler warning_handler;
+  warning_handler.ExpectWarnings("Insufficient arena memory");
+  mj_effPrec(m.get(), d_tight.get(), x.data(), b.data());
+  int warn_after_first = d_tight->warning[mjWARN_CNSTRFULL].number;
+  EXPECT_GT(warn_after_first, 0);
+  ASSERT_EQ(d_tight->nefmL, 1);
+  EXPECT_EQ(d_tight->efm_L[0], -4);
+  // Subsequent calls hit the cached sentinel without emitting new warnings.
+  mj_effPrec(m.get(), d_tight.get(), x.data(), b.data());
+  EXPECT_EQ(d_tight->warning[mjWARN_CNSTRFULL].number, warn_after_first);
+  EXPECT_LE(d_tight->maxuse_arena, d_tight->narena);
+  for (int i = 0; i < m->nv; i++) {
+    EXPECT_TRUE(std::isfinite(x[i]));
+  }
+
+  // 4. Per-island tight-arena failure keeps the EFF_ISLAND_TAG buffer valid and
+  // caches the failure bit so repeated mj_effPrec calls do not re-warn.
+  m->opt.disableflags &= ~mjDSBL_ISLAND;
+  MjDataPtr d_isl_tight = MakeData(m);
+  mj_forward(m.get(), d_isl_tight.get());
+  ASSERT_GT(d_isl_tight->nefmL, 1);
+  ASSERT_EQ(d_isl_tight->efm_L[0], -1);
+  int nefmL_saved = d_isl_tight->nefmL;
+  d_isl_tight->narena =
+      d_isl_tight->parena + m->nv * sizeof(mjtNum) * 16 + 4096;
+  d_isl_tight->maxuse_arena = d_isl_tight->parena;
+  mj_effPrec(m.get(), d_isl_tight.get(), x.data(), b.data());
+  int isl_warn = d_isl_tight->warning[mjWARN_CNSTRFULL].number;
+  EXPECT_GT(isl_warn, 0);
+  EXPECT_EQ(d_isl_tight->nefmL, nefmL_saved);
+  EXPECT_EQ(d_isl_tight->efm_L[0], -1);
+  mj_effPrec(m.get(), d_isl_tight.get(), x.data(), b.data());
+  EXPECT_EQ(d_isl_tight->warning[mjWARN_CNSTRFULL].number, isl_warn);
+  EXPECT_LE(d_isl_tight->maxuse_arena, d_isl_tight->narena);
+
+  // 5. Large uncovered rigid tree alongside a small 2D cloth (nv >> 3*nb):
+  // verify lazy effCholReserve reserves downstream stack headroom cleanly.
+  std::string big_xml = R"(
+  <mujoco>
+    <option integrator="discrete" solver="CG" timestep="0.002"/>
+    <worldbody>
+      <flexcomp name="c" type="grid" count="3 3 1" spacing="0.05 0.05 0.05"
+                pos="0 0 1" radius="0.005" dim="2" mass="0.2">
+        <pin id="0"/>
+        <contact selfcollide="none" contype="0" conaffinity="0"/>
+        <elasticity young="1e3" poisson="0.2" damping="0.02" elastic2d="both"
+                    thickness="0.005"/>
+      </flexcomp>
+  )";
+  for (int k = 0; k < 40; k++) {
+    big_xml += "<body pos=\"" + std::to_string(2 + k) +
+               " 0 1\"><freejoint/><geom type=\"sphere\" size=\"0.05\" "
+               "mass=\"0.1\" contype=\"0\" conaffinity=\"0\"/></body>";
+  }
+  big_xml += "</worldbody></mujoco>";
+  MjModelPtr m_big = LoadModelFromString(big_xml.c_str(), error, sizeof(error));
+  ASSERT_THAT(m_big, NotNull()) << error;
+  ASSERT_GT(m_big->nv, 240);
+  MjDataPtr d_big_ref = MakeData(m_big);
+  mj_forward(m_big.get(), d_big_ref.get());
+  ASSERT_GT(d_big_ref->nefmL, 1);
+  ASSERT_EQ(d_big_ref->efm_L[0], 1);
+  EXPECT_EQ(d_big_ref->warning[mjWARN_CNSTRFULL].number, 0);
+  EXPECT_EQ(d_big_ref->warning[mjWARN_INERTIA].number, 0);
+  int saved_perm0 = m_big->efmC_perm[0];
+  m_big->efmC_perm[0] = -1;
+  MjDataPtr d_big_base = MakeData(m_big);
+  mj_forward(m_big.get(), d_big_base.get());
+  m_big->efmC_perm[0] = saved_perm0;
+  size_t lo = d_big_base->maxuse_arena + 1024;
+  size_t hi = d_big_ref->maxuse_arena + 4096;
+  for (int k = 0; k <= 8; k++) {
+    m_big->narena = lo + (hi > lo ? ((hi - lo) * k) / 8 : 0);
+    MjDataPtr d_sweep = MakeData(m_big);
+    mj_forward(m_big.get(), d_sweep.get());
+    EXPECT_LE(d_sweep->maxuse_arena, d_sweep->narena);
+  }
+
+  // 6. Monolithic CG skips effIslandBuild even with islands enabled and
+  // caches EFF_NOMF_TAG (-3), lazily reserving effChol on mj_fwdAcceleration.
+  m->opt.solver = mjSOL_CG;
+  MjDataPtr d_cg = MakeData(m);
+  mj_forward(m.get(), d_cg.get());
+  ASSERT_EQ(d_cg->nisland, 2);
+  ASSERT_EQ(d_cg->nefmL, 1);
+  EXPECT_EQ(d_cg->efm_L[0], -3);
+  mj_fwdAcceleration(m.get(), d_cg.get());
+  ASSERT_GT(d_cg->nefmL, 1);
+  EXPECT_EQ(d_cg->efm_L[0], 1);
+}
+
+template <typename T>
+class ScopedSet {
+ public:
+  ScopedSet(T& global, T value) : global_(global), saved_(global) {
+    global_ = value;
+  }
+  ~ScopedSet() { global_ = saved_; }
+
+ private:
+  T& global_;
+  T saved_;
+};
+template <typename T>
+ScopedSet(T&, T) -> ScopedSet<T>;
+
+// Stepping a shrink-wrapped shell cage flex with bending stiffness must not
+// perform heap allocations inside effCholBendFlaps.
+TEST_F(MetricTest, EffCholBendFlapsCageNoHeapAlloc) {
+  static const char* const kCageXml = R"(
+  <mujoco>
+    <option timestep="0.002" integrator="discrete" solver="Newton"/>
+    <worldbody>
+      <flexcomp name="box" type="grid" count="3 3 3" cellcount="1 1 1"
+                spacing="0.1 0.1 0.1" radius="0.01" dim="3" mass="1.0"
+                pos="0 0 0.2" dof="trilinear">
+        <contact selfcollide="none" contype="0" conaffinity="0"/>
+        <elasticity young="1e5" poisson="0.3" damping="1e-4" thickness="0.01"
+                    elastic2d="bend"/>
+      </flexcomp>
+    </worldbody>
+  </mujoco>
+  )";
+  char error[1024] = {0};
+  MjModelPtr model = LoadModelFromString(kCageXml, error, sizeof(error));
+  ASSERT_THAT(model.get(), NotNull()) << error;
+  ASSERT_LT(model->flex_interp[0], 0);
+  MjDataPtr data = MakeData(model);
+
+  static int alloc_count = 0;
+  alloc_count = 0;
+  {
+    ScopedSet malloc_hook(
+        mju_user_malloc, +[](size_t size) -> void* {
+          alloc_count++;
+          return std::malloc(size);
+        });
+    mj_step(model.get(), data.get());
+  }
+
+  EXPECT_GT(data->nefmL, 1);
+  EXPECT_EQ(data->efm_L[0], 1);
+  EXPECT_EQ(alloc_count, 0);
+}
+
+// Multiply symmetric lower-triangular + optional-diagonal CSR (handles empty
+// rows when flg_addM == 0, unlike mju_mulSymVecSparse).
+void MulLowerSymCSR(std::vector<mjtNum>& out, const std::vector<mjtNum>& val,
+                    const std::vector<mjtNum>& vec, int n,
+                    const std::vector<int>& rownnz,
+                    const std::vector<int>& rowadr,
+                    const std::vector<int>& colind) {
+  out.assign(n, 0);
+  for (int i = 0; i < n; i++) {
+    int a = rowadr[i], e = a + rownnz[i];
+    for (int k = a; k < e; k++) {
+      int j = colind[k];
+      mjtNum v = val[k];
+      out[i] += v * vec[j];
+      if (j < i) {
+        out[j] += v * vec[i];
+      }
+    }
+  }
+}
+
+// Verify mj_effLower single-DOF (nnz == 1) diagonal rank-1 fast path,
+// including duplicate actuators targeting the same DOF, across both
+// flg_addM = 0/1 and global vs. per-island calls.
+TEST_F(MetricTest, EffLowerSingleDofRank1FastPath) {
+  constexpr int nact = 3;
+  std::string xml = R"(
+    <mujoco>
+      <option timestep="0.002" integrator="discrete" solver="Newton"/>
+      <worldbody>
+        <geom type="plane" size="5 5 0.1"/>
+        <flexcomp name="patch" type="grid" dim="2" count="3 3 1"
+                  spacing="0.04 0.04 0.04" radius="0.004" mass="0.05"
+                  pos="0 0 0.2">
+          <contact selfcollide="none"/>
+          <elasticity young="1e5" poisson="0.25" thickness="0.004"
+                      elastic2d="bend" damping="0.002"/>
+        </flexcomp>
+    )";
+  for (int i = 0; i < nact; i++) {
+    std::string s = std::to_string(i);
+    xml += "<body name=\"b" + s + "\" pos=\"" + std::to_string(0.5 + 0.2 * i) +
+           " 0 0.019\"><joint name=\"j" + s +
+           "\" type=\"slide\" axis=\"0 0 1\" damping=\"1\"/>"
+           "<geom size=\"0.02\" mass=\"0.1\"/></body>";
+  }
+  xml += "</worldbody><actuator>";
+  for (int i = 0; i < nact; i++) {
+    std::string s = std::to_string(i);
+    xml += "<position name=\"a" + s + "\" joint=\"j" + s +
+           "\" kp=\"500\" kv=\"10\"/>";
+  }
+  // Duplicate actuator on j0 to verify coalescing of identical single-DOF
+  // terms.
+  xml += "<position name=\"a_dup\" joint=\"j0\" kp=\"250\" kv=\"5\"/>";
+  xml += "</actuator></mujoco>";
+
+  char error[1024] = {0};
+  MjModelPtr m = LoadModelFromString(xml.c_str(), error, sizeof(error));
+  ASSERT_THAT(m, NotNull()) << error;
+  MjDataPtr d = MakeData(m);
+  mj_forward(m.get(), d.get());
+
+  int nv = m->nv;
+  std::vector<mjtNum> vec(nv), ref(nv), out(nv);
+  for (int i = 0; i < nv; i++) {
+    vec[i] = mju_Halton(i + 1, 2) - 0.5;
+  }
+
+  for (int flg_addM : {0, 1}) {
+    int nr1 = -1, nR = -1, use_conK = 0;
+    int cap = mj_effLowerCap(m.get(), d.get(), /*island=*/-1, flg_addM, &nr1,
+                             &nR, &use_conK);
+    EXPECT_EQ(nr1, 0);
+    EXPECT_EQ(nR, nact + 1);
+
+    std::vector<int> rownnz(nv), rowadr(nv), colind(cap);
+    std::vector<mjtNum> val(cap);
+    int nnz = mj_effLower(m.get(), d.get(), /*island=*/-1, flg_addM, nr1, nR,
+                          use_conK, rownnz.data(), rowadr.data(), colind.data(),
+                          val.data());
+    EXPECT_LE(nnz, cap);
+    // Verify strictly ascending, lower-triangular + diag CSR columns.
+    for (int r = 0; r < nv; r++) {
+      for (int k = 1; k < rownnz[r]; k++) {
+        EXPECT_LT(colind[rowadr[r] + k - 1], colind[rowadr[r] + k]);
+      }
+      if (rownnz[r] > 0) {
+        EXPECT_LE(colind[rowadr[r] + rownnz[r] - 1], r);
+      }
+    }
+
+    if (flg_addM) {
+      mj_mulM(m.get(), d.get(), ref.data(), vec.data());
+    } else {
+      std::fill(ref.begin(), ref.end(), 0);
+    }
+    mj_effMulAdd(m.get(), d.get(), ref.data(), vec.data(), /*flg_contact=*/1);
+    MulLowerSymCSR(out, val, vec, nv, rownnz, rowadr, colind);
+    mjtNum nrm = mju_max(1.0, mju_norm(ref.data(), nv));
+    for (int i = 0; i < nv; i++) {
+      EXPECT_NEAR(out[i], ref[i], MjTol(1e-11, 1e-4) * nrm)
+          << "nact=" << nact << " addM=" << flg_addM << " dof=" << i;
+    }
+  }
+
+  // Per-island check for every constrained island.
+  for (int isl = 0; isl < d->nisland; isl++) {
+    int inv = d->island_nv[isl];
+    int adr = d->island_idofadr[isl];
+    int nr1 = -1, nR = -1, use_conK = 0;
+    int cap = mj_effLowerCap(m.get(), d.get(), isl, /*flg_addM=*/0, &nr1, &nR,
+                             &use_conK);
+    std::vector<int> rownnz(inv), rowadr(inv), colind(cap > 0 ? cap : 1);
+    std::vector<mjtNum> val(cap > 0 ? cap : 1);
+    int nnz =
+        mj_effLower(m.get(), d.get(), isl, /*flg_addM=*/0, nr1, nR, use_conK,
+                    rownnz.data(), rowadr.data(), colind.data(), val.data());
+    EXPECT_LE(nnz, cap);
+    std::vector<mjtNum> vloc(inv), rref(inv, 0), rout(inv, 0);
+    for (int k = 0; k < inv; k++) {
+      vloc[k] = vec[d->map_idof2dof[adr + k]];
+    }
+    mj_effMulAddIsland(m.get(), d.get(), rref.data(), vloc.data(), isl);
+    MulLowerSymCSR(rout, val, vloc, inv, rownnz, rowadr, colind);
+    mjtNum nrm = mju_max(1.0, mju_norm(rref.data(), inv));
+    for (int k = 0; k < inv; k++) {
+      EXPECT_NEAR(rout[k], rref[k], MjTol(1e-11, 1e-4) * nrm)
+          << "island=" << isl << " k=" << k;
+    }
+  }
+}
+
+// Verify multi-DOF rank-1 transpose (with single-DOF e.nnz == 1 exclusion)
+// matches mj_effMulAdd / mj_effMulAddIsland on 1D DER rod twist chains (both
+// free and clamped root).
+TEST_F(MetricTest, EffLowerMultiDofRank1Parity) {
+  static constexpr char kXml[] = R"(
+  <mujoco>
+    <option timestep="0.002" integrator="discrete" solver="Newton"/>
+    <worldbody>
+      <geom type="plane" size="5 5 0.1"/>
+      <flexcomp name="free_rod" type="direct" dim="1" radius="0.005" mass="0.05"
+                point="0 0 0.05  0.04 0 0.05  0.08 0.01 0.05  0.12 0 0.05  0.16 0 0.05"
+                element="0 1  1 2  2 3  3 4">
+        <contact selfcollide="none"/>
+        <edge equality="true"/>
+        <elasticity young="1e7" shear="4e6" damping="0.005"/>
+      </flexcomp>
+      <flexcomp name="pinned_rod" type="direct" dim="1" radius="0.005" mass="0.05"
+                point="0 0.2 0.1  0.04 0.2 0.1  0.08 0.21 0.1  0.12 0.2 0.1  0.16 0.2 0.1"
+                element="0 1  1 2  2 3  3 4">
+        <contact selfcollide="none"/>
+        <edge equality="true"/>
+        <elasticity young="1e7" shear="4e6" damping="0.005"/>
+        <pin id="0 1"/>
+      </flexcomp>
+    </worldbody>
+  </mujoco>
+  )";
+  char error[1024] = {0};
+  MjModelPtr m = LoadModelFromString(kXml, error, sizeof(error));
+  ASSERT_THAT(m, NotNull()) << error;
+  MjDataPtr d = MakeData(m);
+  for (int s = 0; s < 5; s++) {
+    mj_step(m.get(), d.get());
+  }
+  mj_forward(m.get(), d.get());
+
+  int nv = m->nv;
+  std::vector<mjtNum> vec(nv), ref(nv, 0), out(nv, 0);
+  for (int i = 0; i < nv; i++) {
+    vec[i] = mju_Halton(i + 1, 3) - 0.5;
+  }
+
+  for (int flg_addM : {0, 1}) {
+    int nr1 = 0, nR = 0, use_conK = 0;
+    int cap = mj_effLowerCap(m.get(), d.get(), /*island=*/-1, flg_addM, &nr1,
+                             &nR, &use_conK);
+    EXPECT_GT(nr1, 0);
+    std::vector<int> rownnz(nv), rowadr(nv), colind(cap);
+    std::vector<mjtNum> val(cap);
+    int nnz = mj_effLower(m.get(), d.get(), /*island=*/-1, flg_addM, nr1, nR,
+                          use_conK, rownnz.data(), rowadr.data(), colind.data(),
+                          val.data());
+    EXPECT_LE(nnz, cap);
+    for (int r = 0; r < nv; r++) {
+      for (int k = 1; k < rownnz[r]; k++) {
+        EXPECT_LT(colind[rowadr[r] + k - 1], colind[rowadr[r] + k]);
+      }
+      if (rownnz[r] > 0) {
+        EXPECT_LE(colind[rowadr[r] + rownnz[r] - 1], r);
+      }
+    }
+    if (flg_addM) {
+      mj_mulM(m.get(), d.get(), ref.data(), vec.data());
+    } else {
+      std::fill(ref.begin(), ref.end(), 0);
+    }
+    mj_effMulAdd(m.get(), d.get(), ref.data(), vec.data(), /*flg_contact=*/1);
+    MulLowerSymCSR(out, val, vec, nv, rownnz, rowadr, colind);
+    mjtNum nrm = mju_max(1.0, mju_norm(ref.data(), nv));
+    for (int i = 0; i < nv; i++) {
+      EXPECT_NEAR(out[i], ref[i], MjTol(1e-11, 1e-4) * nrm)
+          << "addM=" << flg_addM << " dof=" << i;
+    }
+  }
+
+  for (int isl = 0; isl < d->nisland; isl++) {
+    int inv = d->island_nv[isl];
+    int adr = d->island_idofadr[isl];
+    std::vector<mjtNum> vloc(inv), il_mul(inv, 0), il_low(inv, 0);
+    for (int k = 0; k < inv; k++) {
+      vloc[k] = vec[d->map_idof2dof[adr + k]];
+    }
+    mj_effMulAddIsland(m.get(), d.get(), il_mul.data(), vloc.data(), isl);
+    int nr1 = 0, nR = 0, use_conK = 0;
+    int cap = mj_effLowerCap(m.get(), d.get(), isl, /*flg_addM=*/0, &nr1, &nR,
+                             &use_conK);
+    std::vector<int> rownnz(inv), rowadr(inv), colind(cap);
+    std::vector<mjtNum> val(cap);
+    int nnz =
+        mj_effLower(m.get(), d.get(), isl, /*flg_addM=*/0, nr1, nR, use_conK,
+                    rownnz.data(), rowadr.data(), colind.data(), val.data());
+    EXPECT_LE(nnz, cap);
+    MulLowerSymCSR(il_low, val, vloc, inv, rownnz, rowadr, colind);
+    mjtNum nrm = mju_max(1.0, mju_norm(il_mul.data(), inv));
+    for (int k = 0; k < inv; k++) {
+      EXPECT_NEAR(il_low[k], il_mul[k], MjTol(1e-11, 1e-4) * nrm)
+          << "island=" << isl << " k=" << k;
+    }
+  }
+}
+
+// Verify IPC lagged-friction steps with a trilinear flex on a frictional plane
+// engage friction, aggregate contact pairs via stack-resident efm_conK with
+// zero retained parena growth, clear stale efm_conK on bailout, match raw
+// rank-1 assembly, and leave no stale allocations after mj_step / mj_forward.
+TEST_F(MetricTest, IpcFrictionConKCleanupAndParity) {
+  static constexpr char kXml[] = R"(
+  <mujoco>
+    <option timestep="0.002" integrator="discrete" solver="Newton">
+      <flag ipc="enable"/>
+    </option>
+    <size memory="16M"/>
+    <worldbody>
+      <geom type="plane" size="2 2 0.1" condim="3" friction="0.4"/>
+      <flexcomp name="block" type="grid" count="5 5 2" cellcount="1 1 1"
+                spacing="0.02 0.02 0.02" radius="0.002" dim="3" mass="0.2"
+                pos="0 0 0.01" dof="trilinear">
+        <contact condim="3" friction="0.4" selfcollide="none"/>
+        <elasticity young="1e5" poisson="0.25" damping="0.01"/>
+      </flexcomp>
+    </worldbody>
+  </mujoco>
+  )";
+  char error[1024] = {0};
+  MjModelPtr m = LoadModelFromString(kXml, error, sizeof(error));
+  ASSERT_THAT(m, NotNull()) << error;
+  MjDataPtr d = MakeData(m);
+  for (int i = 0; i < m->nv; i += 3) {
+    d->qvel[i] = 0.05;
+  }
+  for (int s = 0; s < 25; s++) {
+    mj_step(m.get(), d.get());
+    EXPECT_EQ(d->nefmcon, 0);
+    EXPECT_EQ(d->nefmconK, 0);
+    EXPECT_EQ(d->efm_conK, nullptr);
+    EXPECT_EQ(d->warning[mjWARN_CNSTRFULL].number, 0);
+    EXPECT_EQ(d->warning[mjWARN_BADQACC].number, 0);
+  }
+  // Confirm lateral sliding actually decelerated under IPC friction.
+  mjtNum mean_vx = 0;
+  for (int i = 0; i < m->nv; i += 3) {
+    mean_vx += d->qvel[i];
+  }
+  mean_vx /= (m->nv / 3);
+  EXPECT_LT(mean_vx, 0.049);
+  for (int i = 0; i < m->nv; i++) {
+    EXPECT_TRUE(std::isfinite(d->qvel[i])) << "dof=" << i;
+    EXPECT_TRUE(std::isfinite(d->qacc[i])) << "dof=" << i;
+  }
+  mj_forward(m.get(), d.get());
+  EXPECT_EQ(d->nefmconK, 0);
+  EXPECT_EQ(d->efm_conK, nullptr);
+
+  // Directly exercise mj_effConKReserveStack on packed friction rows:
+  // verify stack allocation with zero parena growth, mj_effLower parity vs.
+  // unaggregated fallback, and clearing of stale efm_conK on tight-stack bail.
+  int nv = m->nv;
+  ASSERT_GE(nv, 6);
+  std::vector<int> con_ind = {
+      4, ~0, 0, 1, 3, 4, 4, ~0, 0, 1, 3, 4, 4, ~1, 2, 3, 4, 5,
+  };
+  std::vector<mjtNum> con_val = {
+      3.5, 0.0, 0.7,  -0.4, 0.5, 0.2, 2.0, 0.0,  -0.3,
+      0.8, 0.1, -0.6, 4.0,  0.0, 0.6, 0.2, -0.5, 0.4,
+  };
+  d->efm_con_ind = con_ind.data();
+  d->efm_con_val = con_val.data();
+  d->nefmcon = static_cast<int>(con_ind.size());
+
+  mj_markStack(d.get());
+  size_t parena_before = d->parena;
+  mj_effConKReserveStack(m.get(), d.get());
+  EXPECT_EQ(d->parena, parena_before);
+  ASSERT_GT(d->nefmconK, 0);
+  ASSERT_NE(d->efm_conK, nullptr);
+
+  // Parity: mj_effLower using stack efm_conK matches unaggregated rank-1 path.
+  int nr1_ck = 0, nR_ck = 0, use_ck = 0;
+  int cap_ck =
+      mj_effLowerCap(m.get(), d.get(), -1, 0, &nr1_ck, &nR_ck, &use_ck);
+  ASSERT_EQ(use_ck, 1);
+  std::vector<int> rnnz_ck(nv), radr_ck(nv), col_ck(cap_ck);
+  std::vector<mjtNum> val_ck(cap_ck);
+  int nnz_ck =
+      mj_effLower(m.get(), d.get(), -1, 0, nr1_ck, nR_ck, use_ck,
+                  rnnz_ck.data(), radr_ck.data(), col_ck.data(), val_ck.data());
+
+  // Tight-stack bailout must clear the pre-existing efm_conK/nefmconK.
+  mjtSize avail_now = d->narena - d->pstack - d->parena;
+  if (avail_now > 1024) {
+    (void)mj_stackAllocByte(d.get(), avail_now - 512, 8);
+  }
+  mj_effConKReserveStack(m.get(), d.get());
+  EXPECT_EQ(d->efm_conK, nullptr);
+  EXPECT_EQ(d->nefmconK, 0);
+  EXPECT_EQ(d->parena, parena_before);
+  mj_freeStack(d.get());
+
+  // Compare assembled lower CSR against raw unaggregated rank-1 path.
+  int nr1_raw = 0, nR_raw = 0, use_raw = 0;
+  int cap_raw =
+      mj_effLowerCap(m.get(), d.get(), -1, 0, &nr1_raw, &nR_raw, &use_raw);
+  ASSERT_EQ(use_raw, 0);
+  std::vector<int> rnnz_raw(nv), radr_raw(nv), col_raw(cap_raw);
+  std::vector<mjtNum> val_raw(cap_raw);
+  int nnz_raw = mj_effLower(m.get(), d.get(), -1, 0, nr1_raw, nR_raw, use_raw,
+                            rnnz_raw.data(), radr_raw.data(), col_raw.data(),
+                            val_raw.data());
+  ASSERT_EQ(nnz_ck, nnz_raw);
+  std::vector<mjtNum> vec(nv), out_ck(nv, 0), out_raw(nv, 0);
+  for (int i = 0; i < nv; i++) {
+    vec[i] = mju_Halton(i + 1, 3) - 0.5;
+  }
+  MulLowerSymCSR(out_ck, val_ck, vec, nv, rnnz_ck, radr_ck, col_ck);
+  MulLowerSymCSR(out_raw, val_raw, vec, nv, rnnz_raw, radr_raw, col_raw);
+  mjtNum nrm = mju_max(1.0, mju_norm(out_raw.data(), nv));
+  for (int i = 0; i < nv; i++) {
+    EXPECT_NEAR(out_ck[i], out_raw[i], MjTol(1e-11, 1e-4) * nrm) << "dof=" << i;
+  }
+  d->efm_con_ind = nullptr;
+  d->efm_con_val = nullptr;
+  d->nefmcon = 0;
+}
+
+// Verify sparse Newton reordering (zero-sort in-place permutation of discrete
+// metric S in primalTryReorder) actually runs and matches dense Newton.
+TEST_F(MetricTest, SparseNewtonPermutedMetricParity) {
+  static constexpr char kXml[] = R"(
+  <mujoco>
+    <option timestep="0.004" integrator="discrete" solver="Newton"
+            jacobian="sparse" tolerance="1e-12" iterations="200">
+      <flag warmstart="disable"/>
+    </option>
+    <worldbody>
+      <geom type="plane" size="2 2 0.1" condim="1"/>
+      <flexcomp name="sheet" type="grid" dim="2" count="14 14 1"
+                spacing="0.02 0.02 0.02" radius="0.002" mass="0.1"
+                pos="0 0 0.001">
+        <contact condim="1" selfcollide="none"/>
+        <elasticity young="1e6" poisson="0.25" thickness="0.003"
+                    elastic2d="both" damping="0.01"/>
+      </flexcomp>
+    </worldbody>
+  </mujoco>
+  )";
+  char error[1024] = {0};
+  MjModelPtr m_newton = LoadModelFromString(kXml, error, sizeof(error));
+  ASSERT_THAT(m_newton, NotNull()) << error;
+  MjModelPtr m_dense = LoadModelFromString(kXml, error, sizeof(error));
+  ASSERT_THAT(m_dense, NotNull()) << error;
+  m_dense->opt.jacobian = mjJAC_DENSE;
+
+  MjDataPtr d_sparse = MakeData(m_newton);
+  MjDataPtr d_dense = MakeData(m_dense);
+  for (int i = 0; i < m_newton->nv; i++) {
+    d_sparse->qvel[i] = d_dense->qvel[i] = 0.02 * (mju_Halton(i + 1, 2) - 0.5);
+  }
+  mj_forward(m_newton.get(), d_sparse.get());
+  mj_forward(m_dense.get(), d_dense.get());
+  ASSERT_GT(d_sparse->nefc, 0);
+  EXPECT_EQ(d_sparse->warning[mjWARN_CNSTRFULL].number, 0);
+  EXPECT_EQ(d_sparse->warning[mjWARN_BADQACC].number, 0);
+  // Natural 2-ring bandwidth ~84 on nv=588 produces >40k L nonzeros plus nH
+  // (~64k total); AMD reordering in primalTryReorder stays below 57k
+  // (matching Discrete2DFlexNewtonSparseMatchesDense in engine_solver_test.cc).
+  EXPECT_GT(d_sparse->solver_nnz[0], d_sparse->nJ);
+  EXPECT_LT(d_sparse->solver_nnz[0], 57000);
+  mjtNum nrm = mju_max(1.0, mju_norm(d_dense->qacc, m_dense->nv));
+  for (int i = 0; i < m_newton->nv; i++) {
+    EXPECT_NEAR(d_sparse->qacc[i], d_dense->qacc[i], MjTol(1e-7, 1e-2) * nrm)
+        << "dof=" << i;
+  }
 }
 
 }  // namespace

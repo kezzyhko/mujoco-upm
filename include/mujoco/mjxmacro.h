@@ -492,6 +492,8 @@
     X   ( int,     flex_selfcollide,      nflex,         1                    ) \
     X   ( int,     flex_activelayers,     nflex,         1                    ) \
     X   ( int,     flex_passive,          nflex,         1                    ) \
+    X   ( mjtNum,  flex_adhesion,         nflex,         1                    ) \
+    X   ( int,     flex_adhesionside,     nflex,         1                    ) \
     X   ( int,     flex_dim,              nflex,         1                    ) \
     X   ( int,     flex_matid,            nflexelem,     1                    ) \
     X   ( int,     flex_group,            nflex,         1                    ) \
@@ -529,7 +531,7 @@
     X   ( int,     flex_elemtexcoord,     nflexelemdata, 1                    ) \
     X   ( int,     flex_elemedge,         nflexelemedge, 1                    ) \
     X   ( int,     flex_elemlayer,        nflexelem,     1                    ) \
-    X   ( int,     flex_shell,            nflexshelldata,1                    ) \
+    X   ( int,     flex_shell,            nflexshelldata, 1                   ) \
     X   ( mjtNum,  flex_vert,             nflexvert,     3                    ) \
     X   ( mjtNum,  flex_vert0,            nflexvert,     3                    ) \
     X   ( mjtNum,  flex_node,             nflexnode,     3                    ) \
@@ -1265,8 +1267,8 @@
     X  ( mjtNum,  iefc_force,        MJ_D(nefc),     1 ) \
     X  ( mjtNum,  ifrc_constraint,   MJ_D(nidof),    1 )
 
-// array fields of mjData that live in d->arena
-#define MJDATA_ARENA_POINTERS_EFM                        \
+// array fields of mjData for the effective metric in d->arena
+#define MJDATA_ARENA_POINTERS_EFM                            \
     X  ( mjtNum,   efm_c,             MJ_M(nv),          1 ) \
     X  ( mjtNum,   efm_diag,          MJ_M(nv),          1 ) \
     X  ( mjtNum,   efm_ck,            MJ_M(nv),          1 ) \
@@ -1298,17 +1300,17 @@
     MJDATA_ARENA_POINTERS_EFM
 
 
-// scalar fields of mjData
+// scalar fields of mjData (threadlock is intentionally omitted)
 #define MJDATA_SCALAR                  \
-    X( size_t,    narena             ) \
-    X( size_t,    nbuffer            ) \
+    X( mjtSize,   narena             ) \
+    X( mjtSize,   nbuffer            ) \
     X( int,       nplugin            ) \
     X( size_t,    pstack             ) \
     X( size_t,    pbase              ) \
     X( size_t,    parena             ) \
     X( uintptr_t, threadpool         ) \
-    X( size_t,    maxuse_stack       ) \
-    X( size_t,    maxuse_arena       ) \
+    X( mjtSize,   maxuse_stack       ) \
+    X( mjtSize,   maxuse_arena       ) \
     X( int,       maxuse_con         ) \
     X( int,       maxuse_efc         ) \
     X( int,       ncon               ) \

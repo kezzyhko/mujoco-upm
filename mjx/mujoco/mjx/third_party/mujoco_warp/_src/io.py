@@ -540,6 +540,8 @@ def _get_efm_data(
   mjm_tmp.opt.disableflags &= ~(
     int(mujoco.mjtDisableBit.mjDSBL_ISLAND) | int(mujoco.mjtDisableBit.mjDSBL_SPRING) | int(mujoco.mjtDisableBit.mjDSBL_DAMPER)
   )
+  # Skip collision and constraints; efm_K/efm_dofid/efm_L do not depend on them.
+  mjm_tmp.opt.disableflags |= int(mujoco.mjtDisableBit.mjDSBL_CONSTRAINT)
   mjm_tmp.flex_edgestiffness[:] = 0.0
   mjm_tmp.flex_edgedamping[:] = 0.0
   if not efm_general_csr:
@@ -559,6 +561,21 @@ def _get_efm_data(
         mjm_tmp.flex_rigid[f] = True
   d = mujoco.MjData(mjm_tmp)
   mujoco.mj_fwdPosition(mjm_tmp, d)
+  if (
+    not efm_general_csr
+    and mjm_tmp.nv > 0
+    and int(d.nefmdof) > 0
+    and (int(d.nefmL) <= 1 or float(d.efm_L[0]) not in (1.0, 2.0))
+  ):
+    active_stiff = [f for f in range(mjm_tmp.nflex) if not mjm_tmp.flex_rigid[f] and _eff_flex_stiff_possible(mjm_tmp, f)]
+    if active_stiff and all(
+      int(mjm_tmp.flex_dim[f]) == 1 and int(mjm_tmp.flex_interp[f]) == 0 and _flex_simple(mjm_tmp, f) for f in active_stiff
+    ):
+      mjm_tmp.opt.solver = mujoco.mjtSolver.mjSOL_CG
+      mjm_tmp.opt.iterations = max(1, int(mjm_tmp.opt.iterations))
+      mjm_tmp.opt.disableflags |= int(mujoco.mjtDisableBit.mjDSBL_WARMSTART) | int(mujoco.mjtDisableBit.mjDSBL_ACTUATION)
+      d.qfrc_applied[:] = 1.0
+      mujoco.mj_forwardSkip(mjm_tmp, d, mujoco.mjtStage.mjSTAGE_POS, 1)
   return d
 
 
@@ -1502,13 +1519,13 @@ def put_model(mjm: mujoco.MjModel, batch_sizes: dict[str, int] | None = None) ->
     )
   m.wrap_geom_lca = np.array(wrap_geom_lca, dtype=np.int32).reshape(-1, 3)
 
-  # pulley scaling
-  m.wrap_pulley_scale = np.ones(mjm.nwrap, dtype=float)
+  # pulley wrap address
+  m.wrap_pulley_adr = np.full(mjm.nwrap, -1, dtype=int)
   pulley_adr = np.nonzero(mjm.wrap_type == mujoco.mjtWrap.mjWRAP_PULLEY)[0]
   for tadr, tnum in zip(mjm.tendon_adr, mjm.tendon_num):
     for padr in pulley_adr:
       if tadr <= padr < tadr + tnum:
-        m.wrap_pulley_scale[padr : tadr + tnum] = 1.0 / mjm.wrap_prm[padr]
+        m.wrap_pulley_adr[padr : tadr + tnum] = padr
 
   m.actuator_trntype_body_adr = np.nonzero(mjm.actuator_trntype == mujoco.mjtTrn.mjTRN_BODY)[0]
 
@@ -3195,7 +3212,7 @@ def put_data(
     mjd: The data object containing current state and output arrays (host).
     nworld: The number of worlds.
     nconmax: Number of contacts to allocate per world.  Contacts exist in large
-             heterogenous arrays: one world may have more than nconmax contacts.
+             heterogeneous arrays: one world may have more than nconmax contacts.
     nccdmax: Number of CCD contacts to allocate per world. Same semantics as nconmax.
     njmax: Number of constraints to allocate per world.  Constraint arrays are
            batched by world: no world may have more than njmax constraints.
@@ -3570,7 +3587,7 @@ def get_data_into(
     efc_idx = np.array(np.arange(nefc_raw))
     contact_efc_address_ordered = np.empty(0)
 
-  efc_idx = efc_idx[:nefc_raw]  # dont emit indices for overflow constraints
+  efc_idx = efc_idx[:nefc_raw]  # don't emit indices for overflow constraints
   nefc = len(efc_idx)
   ne = min(ne, nefc)
   nf = min(nf, nefc - ne)

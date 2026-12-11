@@ -976,6 +976,78 @@ TEST_F(SolverTest, NewtonFallsBackToCGOnArenaExhaustion) {
   }
 }
 
+// primalTryReorder must reserve ctx->L_super (the second nv ints matching
+// MakeHessian) so tight arenas decline reordering instead of permuting and then
+// failing with mjWARN_CNSTRFULL.
+TEST_F(SolverTest, PrimalTryReorderAccountsForLSuper) {
+  static constexpr char xml[] = R"(
+  <mujoco>
+    <option integrator="Euler" solver="Newton" jacobian="sparse">
+      <flag island="disable"/>
+    </option>
+    <worldbody>
+      <flexcomp name="cloth" type="grid" dim="2" count="20 20 1"
+                spacing=".02 .02 .02" pos="0 0 1" euler="15 25 35"
+                radius=".002" mass="1">
+        <contact selfcollide="none"/>
+        <edge equality="true"/>
+        <pin id="0"/>
+      </flexcomp>
+    </worldbody>
+  </mujoco>
+  )";
+  char error[1024] = {0};
+  MjModelPtr model = LoadModelFromString(xml, error, sizeof(error));
+  ASSERT_THAT(model.get(), NotNull()) << error;
+
+  MjDataPtr probe = MakeData(model);
+  mj_forward(model.get(), probe.get());
+  ASSERT_EQ(probe->warning[mjWARN_CNSTRFULL].number, 0);
+  const mjtSize orig_narena = probe->narena;
+  const mjtSize full_max = probe->maxuse_arena;
+
+  auto run_with_narena = [&](mjtSize narena) {
+    probe->narena = orig_narena;
+    mj_forward(model.get(), probe.get());
+    probe->warning[mjWARN_CNSTRFULL].number = 0;
+    probe->narena = narena;
+    probe->maxuse_arena = 0;
+    probe->maxuse_stack = 0;
+    mj_fwdConstraint(model.get(), probe.get());
+  };
+
+  // Find the smallest narena for which MakeHessian succeeds without warning.
+  mock_warning_handler.ExpectWarnings("Insufficient arena memory");
+  mjtSize lo = full_max / 2;
+  const mjtSize hi_init = std::min(orig_narena, full_max + 256 * model->nv);
+  mjtSize hi = hi_init;
+  while (lo < hi) {
+    mjtSize mid = lo + (hi - lo) / 2;
+    run_with_narena(mid);
+    if (probe->warning[mjWARN_CNSTRFULL].number == 0) {
+      hi = mid;
+    } else {
+      lo = mid + 1;
+    }
+  }
+  const mjtSize min_ok = lo;
+  ASSERT_LT(min_ok, hi_init);
+
+  // Just below min_ok (inside the nv * sizeof(int) margin for ctx->L_super),
+  // primalTryReorder must decline permutation instead of allocating permuted
+  // scratch before MakeHessian fails.
+  const mjtSize slack = (model->nv * sizeof(int)) / 2;
+  run_with_narena((min_ok - slack) & ~mjtSize{63});
+  const mjtSize stack_just_below = probe->maxuse_stack;
+
+  // Well below min_ok (outside that margin), reordering is declined regardless.
+  run_with_narena((min_ok - 4 * model->nv * sizeof(int)) & ~mjtSize{63});
+  const mjtSize stack_well_below = probe->maxuse_stack;
+
+  EXPECT_EQ(stack_just_below, stack_well_below)
+      << "min_ok=" << min_ok << " full_max=" << full_max;
+}
+
 // Elliptic cone Hessian and PrimalEval remain finite when the initial iterate
 // has a tangential residual T > 0 small enough that T^3 underflows to zero.
 TEST_F(SolverTest, EllipticConeSmallTangentNoNaN) {
@@ -1173,7 +1245,10 @@ TEST_F(SolverTest, Discrete2DFlexNewtonSparseMatchesDense) {
       mj_forward(model.get(), data_sparse.get());
 
       ASSERT_GT(data_sparse->nefc, 0);
-      EXPECT_GT(data_sparse->nefmL, 0);
+      // Constrained discrete Newton skips qacc_smooth, so effChol is not
+      // reserved eagerly (efm_L holds island lists or is empty when
+      // monolithic).
+      EXPECT_TRUE(data_sparse->nefmL == 0 || data_sparse->efm_L[0] < 0);
       EXPECT_EQ(data_sparse->warning[mjWARN_INERTIA].number, 0);
       EXPECT_EQ(data_sparse->warning[mjWARN_BADQACC].number, 0);
       EXPECT_EQ(data_sparse->warning[mjWARN_CNSTRFULL].number, 0);
@@ -1300,12 +1375,14 @@ TEST_F(SolverTest, Discrete2DFlexNewtonThreadPool) {
   MjDataPtr data_threaded = MakeData(model);
   mju_threadpool(data_threaded.get(), 4);
 
-  // Zero-RHS step (bn == 0 <= mjMINVAL): mj_effSolve still pre-factors efm_L
-  // when d->threadpool is bound, before the 2 islands dispatch in parallel.
+  // Zero-RHS step (bn == 0 <= mjMINVAL): the rigid-tail per-island skip leaves
+  // effChol unreserved during mj_forward because the only unconstrained body
+  // is a free rigid sphere. Explicit mj_fwdAcceleration still reserves and
+  // pre-factors efm_L when d->threadpool is bound.
   mj_forward(model.get(), data_single.get());
   mj_forward(model.get(), data_threaded.get());
   ASSERT_EQ(data_threaded->nisland, 2);
-  EXPECT_EQ(data_threaded->efm_L[0], 1);
+  EXPECT_TRUE(data_threaded->nefmL == 0 || data_threaded->efm_L[0] < 0);
   // Both 8x8 islands (nv = 192 each, offset after 6 freejoint DOFs) adopt
   // nontrivial perm and have solver_nnz well below natural-order fill (~17.5k)
   for (int isl = 0; isl < 2; isl++) {
@@ -1315,6 +1392,9 @@ TEST_F(SolverTest, Discrete2DFlexNewtonThreadPool) {
   for (int i = 0; i < model->nv; i++) {
     EXPECT_MJTNUM_EQ(data_threaded->qacc[i], data_single->qacc[i]);
   }
+  mj_fwdAcceleration(model.get(), data_threaded.get());
+  ASSERT_GT(data_threaded->nefmL, 0);
+  EXPECT_EQ(data_threaded->efm_L[0], 1);
 
   // Nonzero gravity step: single-threaded, multi-threaded, no-island, and dense
   // Newton all match.

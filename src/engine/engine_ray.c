@@ -11,7 +11,6 @@
 // WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 // See the License for the specific language governing permissions and
 // limitations under the License.
-//---------------------------------//
 
 #include "engine/engine_ray.h"
 
@@ -23,8 +22,10 @@
 #include <mujoco/mjmacro.h>
 #include <mujoco/mjmodel.h>
 #include <mujoco/mjsan.h>  // IWYU pragma: keep
+#include <mujoco/mjtype.h>
 #include <mujoco/mjvisualize.h>
 #include "engine/engine_collision_sdf.h"
+#include "engine/engine_inline.h"
 #include "engine/engine_memory.h"
 #include "engine/engine_simd.h"
 #include "engine/engine_sort.h"
@@ -32,6 +33,13 @@
 #include "engine/engine_util_errmem.h"
 #include "engine/engine_util_misc.h"
 #include "engine/engine_util_spatial.h"
+
+// tolerance (~1e3 * machine epsilon) for rounding in projection, cone threshold, and distance
+#ifdef mjUSESINGLE
+  #define mjRAY_BOUNDEPS 1e-4f
+#else
+  #define mjRAY_BOUNDEPS 1e-12
+#endif
 
 
 
@@ -55,8 +63,25 @@ static void ray_map(const mjtNum pos[3], const mjtNum mat[9],
 }
 
 
+// construct orthonormal basis vectors of plane perpendicular to vec (vec2 = dot(vec, vec))
+static void ray_basis(mjtNum b0[3], mjtNum b1[3], const mjtNum vec[3], mjtNum vec2) {
+  b0[0] = b0[1] = b0[2] = 1;
+  if (mju_abs(vec[0]) >= mju_abs(vec[1]) && mju_abs(vec[0]) >= mju_abs(vec[2])) {
+    b0[0] = 0;
+  } else if (mju_abs(vec[1]) >= mju_abs(vec[2])) {
+    b0[1] = 0;
+  } else {
+    b0[2] = 0;
+  }
+  mju_addScl3(b1, b0, vec, -mju_dot3(vec, b0)/vec2);
+  mju_normalize3(b1);
+  mju_cross(b0, b1, vec);
+  mju_normalize3(b0);
+}
+
+
 // eliminate geom
-static int ray_eliminate(const mjModel* m, const mjData* d, int geomid,
+static int ray_eliminate(const mjModel* m, int geomid,
                          const mjtByte* geomgroup, mjtBool flg_static, int bodyexclude) {
   // body exclusion
   if (m->geom_bodyid[geomid] == bodyexclude) {
@@ -99,16 +124,10 @@ static int ray_cull(const mjModel* m, const mjData* d, int geomid, const mjtNum 
     return 0;
   }
 
-  // tolerance (~1e3 * machine epsilon) for rounding in projection and distance
-#ifdef mjUSESINGLE
-  const mjtNum bound_eps = 1e-4f;
-#else
-  const mjtNum bound_eps = 1e-12;
-#endif
   mjtNum dif[3];
   mju_sub3(dif, d->geom_xpos+3*geomid, pnt);
   mjtNum proj = mju_dot3(dif, dir);
-  mjtNum rpad = rbound + bound_eps*(mju_abs(proj) + rbound);
+  mjtNum rpad = rbound + mjRAY_BOUNDEPS*(mju_abs(proj) + rbound);
 
   // behind origin
   if (proj + rpad < 0) {
@@ -127,7 +146,8 @@ static int ray_cull(const mjModel* m, const mjData* d, int geomid, const mjtNum 
 }
 
 
-// compute both real solutions of a*x^2 + 2*b*x + c = 0, return smallest non-negative solution if any
+// compute both real solutions of a*x^2 + 2*b*x + c = 0,
+// return smallest non-negative solution if any
 static mjtNum ray_quad(mjtNum a, mjtNum b, mjtNum c, mjtNum x[2]) {
   // compute determinant
   mjtNum det = b*b - a*c;
@@ -277,9 +297,9 @@ static mjtNum ray_plane(const mjtNum pos[3], const mjtNum mat[9], const mjtNum s
 
 
 // sphere
-static mjtNum ray_sphere(const mjtNum pos[3], const mjtNum mat[9], mjtNum dist_sqr,
+static mjtNum ray_sphere(const mjtNum pos[3], mjtNum dist_sqr,
                          const mjtNum pnt[3], const mjtNum vec[3], mjtNum normal[3]) {
-  // (x*vec+pnt-pos)'*(x*vec+pnt-pos) = size[0]*size[0]
+  // (x*vec+pnt-pos)'*(x*vec+pnt-pos) = dist_sqr
   mjtNum dif[3] = {pnt[0]-pos[0], pnt[1]-pos[1], pnt[2]-pos[2]};
   mjtNum a = vec[0]*vec[0] + vec[1]*vec[1] + vec[2]*vec[2];
   mjtNum b = vec[0]*dif[0] + vec[1]*dif[1] + vec[2]*dif[2];
@@ -311,7 +331,7 @@ static mjtNum ray_capsule(const mjtNum pos[3], const mjtNum mat[9], const mjtNum
                           const mjtNum pnt[3], const mjtNum vec[3], mjtNum normal[3]) {
   // bounding sphere test
   mjtNum ssz = size[0] + size[1];
-  if (ray_sphere(pos, NULL, ssz * ssz, pnt, vec, NULL) < 0) {
+  if (ray_sphere(pos, ssz * ssz, pnt, vec, NULL) < 0) {
     if (normal) mju_zero3(normal);
     return -1;
   }
@@ -334,10 +354,8 @@ static mjtNum ray_capsule(const mjtNum pos[3], const mjtNum mat[9], const mjtNum
 
   // make sure round solution is between flat sides
   if (sol >= 0 && mju_abs(lpnt[2]+sol*lvec[2]) <= size[1]) {
-    if (x < 0 || sol < x) {
-      x = sol;
-      type = 0;
-    }
+    x = sol;
+    type = 0;
   }
 
   // top cap
@@ -440,7 +458,7 @@ static mjtNum ray_cylinder(const mjtNum pos[3], const mjtNum mat[9], const mjtNu
                            const mjtNum pnt[3], const mjtNum vec[3], mjtNum normal[3]) {
   // bounding sphere test
   mjtNum ssz = size[0]*size[0] + size[1]*size[1];
-  if (ray_sphere(pos, NULL, ssz, pnt, vec, NULL) < 0) {
+  if (ray_sphere(pos, ssz, pnt, vec, NULL) < 0) {
     if (normal) mju_zero3(normal);
     return -1;
   }
@@ -533,7 +551,7 @@ static mjtNum ray_box(const mjtNum pos[3], const mjtNum mat[9], const mjtNum siz
 
   // bounding sphere test
   mjtNum ssz = size[0]*size[0] + size[1]*size[1] + size[2]*size[2];
-  if (ray_sphere(pos, NULL, ssz, pnt, vec, NULL) < 0) {
+  if (ray_sphere(pos, ssz, pnt, vec, NULL) < 0) {
     return -1;
   }
 
@@ -790,7 +808,7 @@ mjtNum mj_rayHfield(const mjModel* m, const mjData* d, int geomid,
   const mjtNum* xpos = d->geom_xpos + 3*geomid;
 
   // compute size and pos of base box
-  mjtNum base_size[3] = {size[0], size[1], size[3]*(mjtNum)0.5};
+  mjtNum base_size[3] = {size[0], size[1], size[3]/2};
   mjtNum base_pos[3] = {
     xpos[0] - xmat[2]*base_size[2],
     xpos[1] - xmat[5]*base_size[2],
@@ -798,7 +816,7 @@ mjtNum mj_rayHfield(const mjModel* m, const mjData* d, int geomid,
   };
 
   // compute size and pos of top box
-  mjtNum top_size[3] = {size[0], size[1], size[2]*(mjtNum)0.5};
+  mjtNum top_size[3] = {size[0], size[1], size[2]/2};
   mjtNum top_pos[3] = {
     xpos[0] + xmat[2]*top_size[2],
     xpos[1] + xmat[5]*top_size[2],
@@ -913,19 +931,8 @@ mjtNum mj_rayHfield(const mjModel* m, const mjData* d, int geomid,
   // walk heightfield cells intersected by [t_start, t_bound]
   if (t_start <= t_bound) {
     // construct basis vectors of normal plane
-    mjtNum b0[3] = {1, 1, 1}, b1[3];
-    if (mju_abs(lvec[0]) >= mju_abs(lvec[1]) &&
-        mju_abs(lvec[0]) >= mju_abs(lvec[2])) {
-      b0[0] = 0;
-    } else if (mju_abs(lvec[1]) >= mju_abs(lvec[2])) {
-      b0[1] = 0;
-    } else {
-      b0[2] = 0;
-    }
-    mju_addScl3(b1, b0, lvec, -mju_dot3(lvec, b0)/mju_dot3(lvec, lvec));
-    mju_normalize3(b1);
-    mju_cross(b0, b1, lvec);
-    mju_normalize3(b0);
+    mjtNum b0[3], b1[3];
+    ray_basis(b0, b1, lvec, mju_dot3(lvec, lvec));
 
     mjtNum px0 = lpnt[0] + t_start*lvec[0];
     mjtNum px1 = lpnt[0] + t_bound*lvec[0];
@@ -1017,22 +1024,6 @@ static inline int raySlabDist(const mjtNum aabb[6], const mjtNum src_near[3],
 }
 
 
-// ray vs axis-aligned bounding box using slab method
-// see Ericson, Real-time Collision Detection section 5.3.3.
-int mju_raySlab(const mjtNum aabb[6], const mjtNum xpos[3],
-                const mjtNum xmat[9], const mjtNum pnt[3], const mjtNum vec[3]) {
-  // compute ray in local coordinates
-  mjtNum src[3], dir[3];
-  ray_map(xpos, xmat, pnt, vec, src, dir);
-
-  // check intersections
-  mjtNum invdir[3] = {1 / dir[0], 1 / dir[1], 1 / dir[2]};
-  int neg[3] = {invdir[0] < 0, invdir[1] < 0, invdir[2] < 0};
-  mjtNum tmin;
-  return raySlabDist(aabb, src, src, invdir, neg, INFINITY, &tmin);
-}
-
-
 // ray vs tree intersection, mesh meshid posed at (pos, mat)
 static mjtNum ray_meshTree(const mjModel* m, const mjData* d, int meshid, const mjtNum pos[3],
                            const mjtNum mat[9], const mjtNum pnt[3], const mjtNum vec[3],
@@ -1093,18 +1084,8 @@ static mjtNum ray_meshTree(const mjModel* m, const mjData* d, int meshid, const 
   }
 
   // construct basis vectors of normal plane
-  mjtNum b0[3] = {1, 1, 1}, b1[3];
-  if (mju_abs(lvec[0]) >= mju_abs(lvec[1]) && mju_abs(lvec[0]) >= mju_abs(lvec[2])) {
-    b0[0] = 0;
-  } else if (mju_abs(lvec[1]) >= mju_abs(lvec[2])) {
-    b0[1] = 0;
-  } else {
-    b0[2] = 0;
-  }
-  mju_addScl3(b1, b0, lvec, -mju_dot3(lvec, b0)/lvec2);
-  mju_normalize3(b1);
-  mju_cross(b0, b1, lvec);
-  mju_normalize3(b0);
+  mjtNum b0[3], b1[3];
+  ray_basis(b0, b1, lvec, lvec2);
 
   // init traversal stack (deferred nodes paired with entry distance for lazy pruning)
   int stack_node[mjMAXTREEDEPTH];
@@ -1146,12 +1127,12 @@ static mjtNum ray_meshTree(const mjModel* m, const mjData* d, int meshid, const 
           x = sol;
           max_t = x*slab_pad + mjMINVAL;
           if (normal) mju_copy3(normal, normal_local);
-          if (mark_active) d->bvh_active[node + bvhadr] = true;
+          if (mark_active) d->bvh_active[node+bvhadr] = true;
         }
       } else {
         // used for rendering
         if (mark_active) {
-          d->bvh_active[node + bvhadr] = true;
+          d->bvh_active[node+bvhadr] = true;
         }
 
         // test both children, push far child and descend into near child first
@@ -1209,8 +1190,8 @@ static mjtNum ray_meshTree(const mjModel* m, const mjData* d, int meshid, const 
 
 
 // ray vs tree intersection
-mjtNum mju_rayTree(const mjModel* m, const mjData* d, int id, const mjtNum pnt[3],
-                   const mjtNum vec[3], mjtNum normal[3]) {
+static mjtNum mju_rayTree(const mjModel* m, const mjData* d, int id, const mjtNum pnt[3],
+                          const mjtNum vec[3], mjtNum normal[3]) {
   const int meshid = m->geom_dataid[id];
   if (meshid == -1) {
     mjERROR("mesh id of geom %d is -1", id);  // SHOULD NOT OCCUR
@@ -1230,7 +1211,7 @@ mjtNum mj_raySiteMesh(const mjModel* m, const mjData* d, int siteid, const mjtNu
   // compose site frame with canonical mesh frame
   mjtNum pos[3], mat[9], meshmat[9];
   mju_quat2Mat(meshmat, m->mesh_quat+4*meshid);
-  mju_mulMatMat3(mat, d->site_xmat+9*siteid, meshmat);
+  mji_mulMatMat3(mat, d->site_xmat+9*siteid, meshmat);
   mju_mulMatVec3(pos, d->site_xmat+9*siteid, m->mesh_pos+3*meshid);
   mju_addTo3(pos, d->site_xpos+3*siteid);
 
@@ -1239,8 +1220,8 @@ mjtNum mj_raySiteMesh(const mjModel* m, const mjData* d, int siteid, const mjtNu
 
 
 // intersect ray with signed distance field, compute normal if given
-static mjtNum mj_raySdf(const mjModel* m, const mjData* d, int g,
-                        const mjtNum pnt[3], const mjtNum vec[3], mjtNum normal[3]) {
+static mjtNum ray_sdf(const mjModel* m, const mjData* d, int g,
+                      const mjtNum pnt[3], const mjtNum vec[3], mjtNum normal[3]) {
   if (normal) mju_zero3(normal);
 
   mjtNum distance_total = 0;
@@ -1253,17 +1234,11 @@ static mjtNum mj_raySdf(const mjModel* m, const mjData* d, int g,
   }
 
   // get sdf plugin
-  int instance = m->geom_plugin[g];
-  const mjpPlugin* sdf_ptr = instance == -1 ? NULL : mjc_getSDF(m, g);
-  instance = instance == -1 ? m->geom_dataid[g] : instance;
-  mjtGeom geomtype = mjGEOM_SDF;
-
-  // construct sdf struct
+  int instance;
+  const mjpPlugin* sdf_ptr;
+  mjtGeom geomtype;
   mjSDF sdf;
-  sdf.id = &instance;
-  sdf.type = mjSDFTYPE_SINGLE;
-  sdf.plugin = &sdf_ptr;
-  sdf.geomtype = &geomtype;
+  mjc_initSingleSDF(&sdf, &instance, &sdf_ptr, &geomtype, m, g);
 
   // reset counter
   if (sdf_ptr) {
@@ -1288,7 +1263,7 @@ static mjtNum mj_raySdf(const mjModel* m, const mjData* d, int g,
     mju_addScl3(p, lpnt, lvec, distance_total);
     mjtNum distance = mju_abs(mjc_distance(m, d, &sdf, p));
     distance_total += distance;
-    if (mju_abs(distance) < kMinDist) {
+    if (distance < kMinDist) {
       if (normal) {
         mju_addScl3(p, lpnt, lvec, distance_total);
         mjc_gradient(m, d, &sdf, normal, p);
@@ -1297,7 +1272,7 @@ static mjtNum mj_raySdf(const mjModel* m, const mjData* d, int g,
       }
       return distance_total / norm;
     }
-    if (distance > 1e6) {
+    if (distance > 1000000) {
       // no intersection
       break;
     }
@@ -1310,6 +1285,7 @@ static mjtNum mj_raySdf(const mjModel* m, const mjData* d, int g,
 
   return -1;
 }
+
 
 // intersect ray with mesh, compute normal if given
 mjtNum mj_rayMesh(const mjModel* m, const mjData* d, int id, const mjtNum pnt[3],
@@ -1332,7 +1308,7 @@ mjtNum mju_rayGeom(const mjtNum pos[3], const mjtNum mat[9], const mjtNum size[3
     return ray_plane(pos, mat, size, pnt, vec, normal);
 
   case mjGEOM_SPHERE:
-    return ray_sphere(pos, mat, size[0] * size[0], pnt, vec, normal);
+    return ray_sphere(pos, size[0] * size[0], pnt, vec, normal);
 
   case mjGEOM_CAPSULE:
     return ray_capsule(pos, mat, size, pnt, vec, normal);
@@ -1391,8 +1367,8 @@ mjtNum mj_rayFlex(const mjModel* m, const mjData* d, int flex_layer,
   // construct box geom
   mjtNum pos[3], size[3], mat[9] = {1, 0, 0, 0, 1, 0, 0, 0, 1};
   for (int j=0; j < 3; j++) {
-    pos[j] = 0.5*(box[j][0]+box[j][1]);
-    size[j] = 0.5*(box[j][1]-box[j][0]);
+    pos[j] = (box[j][0]+box[j][1])/2;
+    size[j] = (box[j][1]-box[j][0])/2;
   }
 
   // apply bounding-box filter
@@ -1401,18 +1377,8 @@ mjtNum mj_rayFlex(const mjModel* m, const mjData* d, int flex_layer,
   }
 
   // construct basis vectors of normal plane
-  mjtNum b0[3] = {1, 1, 1}, b1[3];
-  if (mju_abs(vec[0]) >= mju_abs(vec[1]) && mju_abs(vec[0]) >= mju_abs(vec[2])) {
-    b0[0] = 0;
-  } else if (mju_abs(vec[1]) >= mju_abs(vec[2])) {
-    b0[1] = 0;
-  } else {
-    b0[2] = 0;
-  }
-  mju_addScl3(b1, b0, vec, -mju_dot3(vec, b0)/mju_dot3(vec, vec));
-  mju_normalize3(b1);
-  mju_cross(b0, b1, vec);
-  mju_normalize3(b0);
+  mjtNum b0[3], b1[3];
+  ray_basis(b0, b1, vec, mju_dot3(vec, vec));
 
   // init solution
   mjtNum x = -1;
@@ -1431,7 +1397,7 @@ mjtNum mj_rayFlex(const mjModel* m, const mjData* d, int flex_layer,
       mju_scl3(pos, pos, 0.5);
       mjtNum dif[3] = {v2[0]-v1[0], v2[1]-v1[1], v2[2]-v1[2]};
       size[0] = radius;
-      size[1] = 0.5*mju_normalize3(dif);
+      size[1] = mju_normalize3(dif)/2;
       mjtNum quat[4];
       mju_quatZ2Vec(quat, dif);
       mju_quat2Mat(mat, quat);
@@ -1543,6 +1509,7 @@ mjtNum mj_rayFlex(const mjModel* m, const mjData* d, int flex_layer,
   return x;
 }
 
+
 // intersect ray with skin, return nearest vertex id
 mjtNum mju_raySkin(int nface, int nvert, const int* face, const float* vert,
                    const mjtNum pnt[3], const mjtNum vec[3], int vertid[1]) {
@@ -1568,8 +1535,8 @@ mjtNum mju_raySkin(int nface, int nvert, const int* face, const float* vert,
   // construct box geom
   mjtNum pos[3], size[3], mat[9] = {1, 0, 0, 0, 1, 0, 0, 0, 1};
   for (int j=0; j < 3; j++) {
-    pos[j] = 0.5*(box[j][0]+box[j][1]);
-    size[j] = 0.5*(box[j][1]-box[j][0]);
+    pos[j] = (box[j][0]+box[j][1])/2;
+    size[j] = (box[j][1]-box[j][0])/2;
   }
 
   // apply bounding-box filter
@@ -1578,18 +1545,8 @@ mjtNum mju_raySkin(int nface, int nvert, const int* face, const float* vert,
   }
 
   // construct basis vectors of normal plane
-  mjtNum b0[3] = {1, 1, 1}, b1[3];
-  if (mju_abs(vec[0]) >= mju_abs(vec[1]) && mju_abs(vec[0]) >= mju_abs(vec[2])) {
-    b0[0] = 0;
-  } else if (mju_abs(vec[1]) >= mju_abs(vec[2])) {
-    b0[1] = 0;
-  } else {
-    b0[2] = 0;
-  }
-  mju_addScl3(b1, b0, vec, -mju_dot3(vec, b0)/mju_dot3(vec, vec));
-  mju_normalize3(b1);
-  mju_cross(b0, b1, vec);
-  mju_normalize3(b0);
+  mjtNum b0[3], b1[3];
+  ray_basis(b0, b1, vec, mju_dot3(vec, vec));
 
   // init solution
   mjtNum x = -1;
@@ -1638,6 +1595,23 @@ mjtNum mju_raySkin(int nface, int nvert, const int* face, const float* vert,
 }
 
 
+// intersect ray (pnt, vec) with a single geom g
+static inline mjtNum ray_geom(const mjModel* m, const mjData* d, int g,
+                              const mjtNum pnt[3], const mjtNum vec[3], mjtNum normal[3]) {
+  int type = m->geom_type[g];
+  if (type == mjGEOM_MESH) {
+    return mj_rayMesh(m, d, g, pnt, vec, normal);
+  } else if (type == mjGEOM_HFIELD) {
+    return mj_rayHfield(m, d, g, pnt, vec, normal);
+  } else if (type == mjGEOM_SDF) {
+    return ray_sdf(m, d, g, pnt, vec, normal);
+  } else {
+    return mju_rayGeom(d->geom_xpos+3*g, d->geom_xmat+9*g,
+                       m->geom_size+3*g, pnt, vec, type, normal);
+  }
+}
+
+
 //---------------------------- main entry point ----------------------------------------------------
 
 // intersect ray (pnt+x*vec, x>=0) with visible geoms, except geoms on bodyexclude
@@ -1668,23 +1642,13 @@ mjtNum mj_ray(const mjModel* m, const mjData* d, const mjtNum pnt[3], const mjtN
 
   // loop over geoms not eliminated by mask and bodyexclude
   for (int i=0; i < ngeom; i++) {
-    if (!ray_eliminate(m, d, i, geomgroup, flg_static, bodyexclude)) {
+    if (!ray_eliminate(m, i, geomgroup, flg_static, bodyexclude)) {
       // cull by bounding sphere
       if (ray_cull(m, d, i, pnt, dir, vec_len, dist)) {
         continue;
       }
 
-      int type = m->geom_type[i];
-      if (type == mjGEOM_MESH) {
-        newdist = mj_rayMesh(m, d, i, pnt, vec, p_normal);
-      } else if (type == mjGEOM_HFIELD) {
-        newdist = mj_rayHfield(m, d, i, pnt, vec, p_normal);
-      } else if (type == mjGEOM_SDF) {
-        newdist = mj_raySdf(m, d, i, pnt, vec, p_normal);
-      } else {
-        newdist = mju_rayGeom(d->geom_xpos+3*i, d->geom_xmat+9*i,
-                                    m->geom_size+3*i, pnt, vec, type, p_normal);
-      }
+      newdist = ray_geom(m, d, i, pnt, vec, p_normal);
 
       // update if closer intersection found
       if (newdist >= 0 && (newdist < dist || dist < 0)) {
@@ -1728,18 +1692,7 @@ static inline void ray_updateGeom(const mjModel* m, const mjData* d, int g,
                                   mjtNum* rd, mjtNum* best_w, int* best_gid, mjtNum* n_out) {
   mjtNum normal_local[3];
   mjtNum* p_normal = n_out ? normal_local : NULL;
-  int type = m->geom_type[g];
-  mjtNum newdist;
-  if (type == mjGEOM_MESH) {
-    newdist = mj_rayMesh(m, d, g, pnt, rvec, p_normal);
-  } else if (type == mjGEOM_HFIELD) {
-    newdist = mj_rayHfield(m, d, g, pnt, rvec, p_normal);
-  } else if (type == mjGEOM_SDF) {
-    newdist = mj_raySdf(m, d, g, pnt, rvec, p_normal);
-  } else {
-    newdist = mju_rayGeom(d->geom_xpos+3*g, d->geom_xmat+9*g,
-                          m->geom_size+3*g, pnt, rvec, type, p_normal);
-  }
+  mjtNum newdist = ray_geom(m, d, g, pnt, rvec, p_normal);
   if (newdist >= 0 && (*rd < 0 || newdist < *rd || (newdist == *rd && g < *best_gid))) {
     *rd = newdist;
     *best_gid = g;
@@ -1767,13 +1720,6 @@ void mj_multiRay(const mjModel* m, mjData* d, const mjtNum pnt[3], const mjtNum*
     return;
   }
 
-  // tolerance (~1e3 * machine epsilon) for rounding in projection, cone threshold, and distance
-#ifdef mjUSESINGLE
-  const mjtNum bound_eps = 1e-4f;
-#else
-  const mjtNum bound_eps = 1e-12;
-#endif
-
   mj_markStack(d);
 
   // collect visible unbounded geoms and visible bounded geoms within cutoff
@@ -1783,7 +1729,7 @@ void mj_multiRay(const mjModel* m, mjData* d, const mjtNum pnt[3], const mjtNum*
   int nbnd = 0;
 
   for (int g=0; g < ngeom; g++) {
-    if (ray_eliminate(m, d, g, geomgroup, flg_static, bodyexclude)) {
+    if (ray_eliminate(m, g, geomgroup, flg_static, bodyexclude)) {
       continue;
     }
     mjtNum rbound = m->geom_rbound[g];
@@ -1802,7 +1748,7 @@ void mj_multiRay(const mjModel* m, mjData* d, const mjtNum pnt[3], const mjtNum*
       continue;
     }
 
-    mjtNum rpad = rbound + bound_eps*(clen + rbound);
+    mjtNum rpad = rbound + mjRAY_BOUNDEPS*(clen + rbound);
     order[nbnd].dmin = clen > rpad ? clen - rpad : 0;
     order[nbnd].clen = clen;
     order[nbnd].rpad = rpad;
@@ -1852,7 +1798,7 @@ void mj_multiRay(const mjModel* m, mjData* d, const mjtNum pnt[3], const mjtNum*
       // unit ray hits sphere (c, rpad) iff dot(dir, c) >= sqrt(clen^2 - rpad^2)
       if (clen > rpad) {
         mjtNum ratio = rpad / clen;
-        thresh[k] = clen*mju_sqrt((1 - ratio)*(1 + ratio)) - bound_eps*clen;
+        thresh[k] = clen*mju_sqrt((1 - ratio)*(1 + ratio)) - mjRAY_BOUNDEPS*clen;
       } else {
         thresh[k] = -INFINITY;
       }
@@ -1889,7 +1835,7 @@ void mj_multiRay(const mjModel* m, mjData* d, const mjtNum pnt[3], const mjtNum*
 
     mjtNum rd = -1;
     mjtNum best_w = INFINITY;
-    mjtNum len_pad = vec_len*(1 + bound_eps);
+    mjtNum len_pad = vec_len*(1 + mjRAY_BOUNDEPS);
     int best_gid = -1;
     mjtNum* n_out = normal ? normal + 3*i : NULL;
     if (n_out) mju_zero3(n_out);

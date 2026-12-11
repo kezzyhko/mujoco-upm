@@ -84,6 +84,8 @@ set(MUJOCO_ENGINE_SRCS
     engine_solver.c
     engine_solver.h
     engine_sort.h
+    engine_step.c
+    engine_step.h
     engine_support.c
     engine_support.h
     engine_thread.cc
@@ -100,6 +102,8 @@ set(MUJOCO_ENGINE_SRCS
     engine_util_sparse.h
     engine_util_spatial.c
     engine_util_spatial.h
+    engine_vis_camera.c
+    engine_vis_camera.h
     engine_vis_init.c
     engine_vis_init.h
     engine_vis_interact.c
