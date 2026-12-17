@@ -292,6 +292,12 @@ def model_residual(
     # handle all resampling, etc.
     if modify_residual is not None:
       params.update_from_vector(models_x[i])
+      # Keep callbacks without a sensor_weights argument working by default.
+      weight_kwargs = (
+          {"sensor_weights": sensor_weights}
+          if sensor_weights is not None
+          else {}
+      )
       res, pred_sensordata, measured_sensordata = modify_residual(
           params,
           pred_sensordata,
@@ -299,6 +305,7 @@ def model_residual(
           model,
           return_pred_all,
           state=pred_state,
+          **weight_kwargs,
       )
 
     # If the user does not pass a residual function, resample
@@ -355,7 +362,8 @@ def model_residual(
   if initial_ndim == 1:
     res_array = res_array.ravel()
   else:
-    res_array = res_array.reshape(res_array.shape[0], -1)
+    # Each candidate contains the residuals from all of its trajectory chunks.
+    res_array = res_array.reshape(n_fd, -1)
 
   return res_array.T, pred_sensordatas, measured_sensordatas
 
@@ -377,12 +385,7 @@ def build_residual_fn(**captured_kwargs):
   """
 
   def built_residual_fn(x, params, **kwargs):
-    return residual(
-        x,
-        params,
-        **captured_kwargs,
-        **kwargs,
-    )
+    return residual(x, params, **(captured_kwargs | kwargs))
 
   return built_residual_fn
 

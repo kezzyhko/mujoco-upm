@@ -238,14 +238,14 @@ void RescaleDock(float ratio) {
   }
 }
 
-ImVec4 ConfigureDockingLayout(bool show_toolbar, bool show_status_bar) {
+ImVec4 ConfigureDockingLayout(bool show_toolbar, float status_bar_height) {
   ImGuiViewport* viewport = ImGui::GetMainViewport();
   const float scale = ImGui::GetWindowDpiScale();
   const float font_scale = ImGui::GetIO().FontGlobalScale;
 
   const float kPropertiesRelHeight = 0.3f;
   const float kToolsBarHeight = show_toolbar ? 36.f * scale * font_scale : 0.0f;
-  const float status_bar_height = show_status_bar ? kStatusBarHeight * scale * font_scale : 0.0f;
+  const float reserved_bottom = std::max(0.0f, status_bar_height);
 
   // Lay out from the absolute viewport origin with an explicitly computed
   // menu bar height, NOT from WorkPos/WorkSize: the work area only reflects
@@ -257,7 +257,7 @@ ImVec4 ConfigureDockingLayout(bool show_toolbar, bool show_status_bar) {
   const ImVec2 toolbar_pos{viewport->Pos.x, viewport->Pos.y + menu_bar_height};
   const ImVec2 dockspace_pos{viewport->Pos.x, viewport->Pos.y + menu_bar_height + kToolsBarHeight};
   const ImVec2 dockspace_size{
-      viewport->Size.x, viewport->Size.y - menu_bar_height - kToolsBarHeight - status_bar_height};
+      viewport->Size.x, viewport->Size.y - menu_bar_height - kToolsBarHeight - reserved_bottom};
   // Apply DPI-scaled pixel floors only when the viewport can fit both panels
   // and the 3D scene (>= 720 dp leaves > 30% for the central viewport).
   constexpr float kMinOptionsWidth = 248.f;
@@ -276,6 +276,8 @@ ImVec4 ConfigureDockingLayout(bool show_toolbar, bool show_status_bar) {
 
   ImGuiID root = ImGui::GetID("Root");
   const bool first_time = (ImGui::DockBuilderGetNode(root) == nullptr);
+  DockNodes created_nodes;
+  created_nodes.root = root;
 
   const ImGuiID dpi_scale_key = ImHashStr("DockDpiScale");
   if (ImGuiWindow* dock_win = ImGui::FindWindowByName("Dockspace")) {
@@ -318,6 +320,13 @@ ImVec4 ConfigureDockingLayout(bool show_toolbar, bool show_status_bar) {
     ImGui::DockBuilderDockWindow("Console", console);
     ImGui::DockBuilderDockWindow("Profiler", profiler);
     ImGui::DockBuilderFinish(root);
+
+    created_nodes.main = main;
+    created_nodes.options = options;
+    created_nodes.inspector = inspector;
+    created_nodes.properties = properties;
+    created_nodes.console = console;
+    created_nodes.profiler = profiler;
   }
 
   // Create a dummy window filling the entire workspace in which we can perform
@@ -346,7 +355,18 @@ ImVec4 ConfigureDockingLayout(bool show_toolbar, bool show_status_bar) {
     const ImGuiDockNodeFlags kDockSpaceFlags =
         ImGuiDockNodeFlags_PassthruCentralNode | ImGuiDockNodeFlags_NoDockingOverCentralNode;
     ImGui::DockSpace(root, ImVec2(0.0f, 0.0f), kDockSpaceFlags);
-    ImGui::GetStateStorage()->SetFloat(dpi_scale_key, scale);
+    // Persist initial dock node IDs in Dockspace storage for GetDockNodes().
+    ImGuiStorage* storage = ImGui::GetStateStorage();
+    storage->SetFloat(dpi_scale_key, scale);
+    storage->SetInt(ImHashStr("DockNodeRoot"), static_cast<int>(root));
+    if (first_time) {
+      storage->SetInt(ImHashStr("DockNodeMain"), static_cast<int>(created_nodes.main));
+      storage->SetInt(ImHashStr("DockNodeOptions"), static_cast<int>(created_nodes.options));
+      storage->SetInt(ImHashStr("DockNodeInspector"), static_cast<int>(created_nodes.inspector));
+      storage->SetInt(ImHashStr("DockNodeProperties"), static_cast<int>(created_nodes.properties));
+      storage->SetInt(ImHashStr("DockNodeConsole"), static_cast<int>(created_nodes.console));
+      storage->SetInt(ImHashStr("DockNodeProfiler"), static_cast<int>(created_nodes.profiler));
+    }
     ImGui::End();
   }
 
@@ -365,18 +385,6 @@ ImVec4 ConfigureDockingLayout(bool show_toolbar, bool show_status_bar) {
     ImGui::End();
   }
 
-  // StatusBar is fixed at the bottom.
-  if (show_status_bar) {
-    ScopedStyle style;
-    style.Var(ImGuiStyleVar_WindowBorderSize, 1.0f);
-    style.Var(ImGuiStyleVar_WindowRounding, 0.0f);
-    style.Var(ImGuiStyleVar_WindowMinSize, ImVec2(1, 1));
-    ImGui::SetNextWindowPos(ImVec2(0, viewport->Size.y - status_bar_height), ImGuiCond_Always);
-    ImGui::SetNextWindowSize(ImVec2(viewport->Size.x, status_bar_height), ImGuiCond_Always);
-    ImGui::Begin("StatusBar", nullptr, kFixedFlags);
-    ImGui::End();
-  }
-
   ImGuiDockNode* central = ImGui::DockBuilderGetCentralNode(root);
   if (central) {
     return ImVec4(central->Pos.x, central->Pos.y, central->Size.x, central->Size.y);
@@ -388,6 +396,50 @@ ImVec4 ConfigureDockingLayout(bool show_toolbar, bool show_status_bar) {
   const float workspace_w = dockspace_size.x - settings_width - inspector_width;
   const float workspace_h = dockspace_size.y;
   return ImVec4(workspace_x, workspace_y, workspace_w, workspace_h);
+}
+
+DockNodes GetDockNodes() {
+  DockNodes nodes;
+  if (ImGui::GetCurrentContext() == nullptr) return nodes;
+
+  ImGuiWindow* dock_win = ImGui::FindWindowByName("Dockspace");
+
+  // Look up a live dock node ID stored during initial layout creation.
+  auto stored_node = [&](const char* key) -> ImGuiID {
+    if (dock_win == nullptr) return 0;
+    const ImGuiID id = static_cast<ImGuiID>(dock_win->StateStorage.GetInt(ImHashStr(key), 0));
+    return (id != 0 && ImGui::DockBuilderGetNode(id) != nullptr) ? id : 0;
+  };
+
+  // Prefer the live window or INI-restored dock ID, falling back to storage.
+  auto pane_node = [&](const char* window_name, const char* storage_key) -> ImGuiID {
+    if (ImGuiWindow* win = ImGui::FindWindowByName(window_name);
+        win != nullptr && win->DockId != 0 && ImGui::DockBuilderGetNode(win->DockId) != nullptr) {
+      return win->DockId;
+    }
+    if (ImGuiWindowSettings* s = ImGui::FindWindowSettingsByID(ImHashStr(window_name));
+        s != nullptr && s->DockId != 0 && ImGui::DockBuilderGetNode(s->DockId) != nullptr) {
+      return s->DockId;
+    }
+    return stored_node(storage_key);
+  };
+
+  // Resolve root and central viewport nodes, then each built-in pane.
+  nodes.root = stored_node("DockNodeRoot");
+  if (nodes.root != 0) {
+    if (ImGuiDockNode* central = ImGui::DockBuilderGetCentralNode(nodes.root)) {
+      nodes.main = central->ID;
+    }
+  }
+  if (nodes.main == 0) {
+    nodes.main = stored_node("DockNodeMain");
+  }
+  nodes.options = pane_node("Options", "DockNodeOptions");
+  nodes.inspector = pane_node("Inspector", "DockNodeInspector");
+  nodes.properties = pane_node("Properties", "DockNodeProperties");
+  nodes.console = pane_node("Console", "DockNodeConsole");
+  nodes.profiler = pane_node("Profiler", "DockNodeProfiler");
+  return nodes;
 }
 
 void StepControlGui(StepControl* step_control, int& speed_index) {
@@ -1589,8 +1641,7 @@ void PhysicsGui(mjModel* model, mjSpec* spec, float min_width) {
     ImGui_LogStepper("CCD Tol", &opt.ccd_tolerance, {.min = 0.0, .max = 1.0, .zero_below = 1e-8});
     ImGui_LogStepper("Sleep Tol", &opt.sleep_tolerance,
                      {.min = 0.0, .max = 1.0, .zero_below = 1e-6});
-    ImGui_Input("SDF Iter", &opt.sdf_iterations, {1, 20, 1, 10});
-    ImGui_Input("SDF Init", &opt.sdf_initpoints, {1, 100, 1, 10});
+    ImGui_Input("SDF Iter", &opt.sdf_iterations, {0, 3, 1, 1});
     ImGui::TreePop();
   }
 

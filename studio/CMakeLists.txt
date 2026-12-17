@@ -129,6 +129,7 @@ target_link_libraries(${MUJOCO_STUDIO_PLATFORM_TARGET_NAME}
     dear_imgui_stdlib
     implot
     mujoco::filament
+    mujoco::filament_imgui_bridge
     SDL2::SDL2-static
 )
 
@@ -144,12 +145,11 @@ if(NOT TARGET mujoco_studio_assets)
                 "${CMAKE_BINARY_DIR}/_deps/atkinson_hyperlegible_mono-src/fonts/ttf/AtkinsonHyperlegibleMono-Regular.ttf"
                 "${STUDIO_ASSETS_STAGE_DIR}"
         COMMENT "Staging Studio fonts into ${STUDIO_ASSETS_STAGE_DIR}")
-    if(MUJOCO_USE_FILAMENT)
-        add_custom_command(TARGET mujoco_studio_assets POST_BUILD
-            COMMAND ${CMAKE_COMMAND} -E copy_directory
-                    ${CMAKE_RUNTIME_OUTPUT_DIRECTORY}/../src/render/filament/assets
-                    "${STUDIO_ASSETS_STAGE_DIR}")
-        add_dependencies(mujoco_studio_assets mujoco_filament_assets)
+    # On macOS framework builds, Filament shaders and IBL already live inside
+    # mujoco.framework/Versions/A/Resources/assets, so only Studio fonts need to
+    # be copied into MuJoCoStudio.app/Contents/Resources/assets.
+    if(MUJOCO_USE_FILAMENT AND NOT (APPLE AND MUJOCO_BUILD_MACOS_FRAMEWORKS))
+        add_dependencies(mujoco_studio_assets mujoco_filament_runtime_assets)
     endif()
 endif()
 

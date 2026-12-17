@@ -78,7 +78,25 @@ void RescaleDock(float ratio);
 //
 // Returns the size and position of the remaining workspace area which can then
 // be used to place additional elements (e.g. floating charts).
-ImVec4 ConfigureDockingLayout(bool show_toolbar = true, bool show_status_bar = false);
+// Reserves `status_bar_height` logical pixels below the dockspace (0 when no
+// status bar is shown). Creating and positioning the "StatusBar" window is
+// owned by BeginStatusBarWindow().
+ImVec4 ConfigureDockingLayout(bool show_toolbar = true, float status_bar_height = 0.0f);
+
+// Dock node IDs created by ConfigureDockingLayout(). Fields are 0 when no
+// corresponding dock node exists in the current ImGui context.
+struct DockNodes {
+  ImGuiID root = 0;
+  ImGuiID main = 0;
+  ImGuiID options = 0;
+  ImGuiID inspector = 0;
+  ImGuiID properties = 0;
+  ImGuiID console = 0;
+  ImGuiID profiler = 0;
+};
+
+// Returns the dock node IDs from the standard Studio docking layout.
+DockNodes GetDockNodes();
 
 // logarithmically spaced real-time slow-down coefficients (percent)
 // clang-format off
