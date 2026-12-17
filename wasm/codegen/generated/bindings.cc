@@ -2174,6 +2174,14 @@ std::optional<MjsFlex> mjs_addFlex_wrapper(MjSpec& s) {
   return MjsFlex(result);
 }
 
+std::optional<MjsFlex> mjs_addFlexDefault_wrapper(MjSpec& s, const MjsDefault& def) {
+  mjsFlex* result = mjs_addFlexDefault(s.get(), def.get());
+  if (result == nullptr) {
+    return std::nullopt;
+  }
+  return MjsFlex(result);
+}
+
 std::optional<MjsFrame> mjs_addFrame_wrapper(MjsBody& body, MjsFrame& parentframe) {
   mjsFrame* result = mjs_addFrame(body.get(), parentframe.get());
   if (result == nullptr) {
@@ -2845,6 +2853,22 @@ std::optional<MjsFlex> mjs_makeFlex_wrapper(MjsBody& body, const String& name, c
   UNPACK_NULLABLE_ARRAY(double, quat);
   UNPACK_NULLABLE_ARRAY(double, origin);
   mjsFlex* result = mjs_makeFlex(body.get(), name.as<const std::string>().data(), type.as<const std::string>().data(), dim, dof.as<const std::string>().data(), count_.data(), cellcount_.data(), spacing_.data(), scale_.data(), radius, mass, inertiabox, equality, rigid, flatskin, elastic2d, pos_.data(), quat_.data(), origin_.data(), file.as<const std::string>().data(), vfs.get());
+  if (result == nullptr) {
+    return std::nullopt;
+  }
+  return MjsFlex(result);
+}
+
+std::optional<MjsFlex> mjs_makeFlexDefault_wrapper(MjsBody& body, const String& name, const StringOrNull& type, int dim, const StringOrNull& dof, const NumberArray& count, const NumberArray& cellcount, const NumberArray& spacing, const NumberArray& scale, double radius, double mass, double inertiabox, int equality, int rigid, int flatskin, int elastic2d, const NumberArray& pos, const NumberArray& quat, const NumberArray& origin, const StringOrNull& file, const MjVFS& vfs, const MjsDefault& def) {
+  CHECK_VAL(name);
+  UNPACK_NULLABLE_ARRAY(int, count);
+  UNPACK_NULLABLE_ARRAY(int, cellcount);
+  UNPACK_NULLABLE_ARRAY(double, spacing);
+  UNPACK_NULLABLE_ARRAY(double, scale);
+  UNPACK_NULLABLE_ARRAY(double, pos);
+  UNPACK_NULLABLE_ARRAY(double, quat);
+  UNPACK_NULLABLE_ARRAY(double, origin);
+  mjsFlex* result = mjs_makeFlexDefault(body.get(), name.as<const std::string>().data(), type.as<const std::string>().data(), dim, dof.as<const std::string>().data(), count_.data(), cellcount_.data(), spacing_.data(), scale_.data(), radius, mass, inertiabox, equality, rigid, flatskin, elastic2d, pos_.data(), quat_.data(), origin_.data(), file.as<const std::string>().data(), vfs.get(), def.get());
   if (result == nullptr) {
     return std::nullopt;
   }
@@ -4022,7 +4046,8 @@ EMSCRIPTEN_BINDINGS(mujoco_bindings) {
     .value("mjCNSTR_LIMIT_TENDON", mjCNSTR_LIMIT_TENDON)
     .value("mjCNSTR_CONTACT_FRICTIONLESS", mjCNSTR_CONTACT_FRICTIONLESS)
     .value("mjCNSTR_CONTACT_PYRAMIDAL", mjCNSTR_CONTACT_PYRAMIDAL)
-    .value("mjCNSTR_CONTACT_ELLIPTIC", mjCNSTR_CONTACT_ELLIPTIC);
+    .value("mjCNSTR_CONTACT_ELLIPTIC", mjCNSTR_CONTACT_ELLIPTIC)
+    .value("mjCNSTR_FRICTION_CAPSTAN", mjCNSTR_FRICTION_CAPSTAN);
   enum_<mjtConstraintState>("mjtConstraintState")
     .value("mjCNSTRSTATE_SATISFIED", mjCNSTRSTATE_SATISFIED)
     .value("mjCNSTRSTATE_QUADRATIC", mjCNSTRSTATE_QUADRATIC)
@@ -4501,6 +4526,10 @@ EMSCRIPTEN_BINDINGS(mujoco_bindings) {
   enum_<mjtTendon>("mjtTendon")
     .value("mjTENDON_FIXED", mjTENDON_FIXED)
     .value("mjTENDON_SPATIAL", mjTENDON_SPATIAL);
+  enum_<mjtTendonRef>("mjtTendonRef")
+    .value("mjTENREF_MEAN", mjTENREF_MEAN)
+    .value("mjTENREF_FIRST", mjTENREF_FIRST)
+    .value("mjTENREF_LAST", mjTENREF_LAST);
   enum_<mjtTexture>("mjtTexture")
     .value("mjTEXTURE_2D", mjTEXTURE_2D)
     .value("mjTEXTURE_CUBE", mjTEXTURE_CUBE)
@@ -4672,6 +4701,8 @@ EMSCRIPTEN_BINDINGS(mujoco_bindings) {
     .property("cacc", &MjData::cacc)
     .property("cam_xmat", &MjData::cam_xmat)
     .property("cam_xpos", &MjData::cam_xpos)
+    .property("cap_beta", &MjData::cap_beta)
+    .property("cap_weight", &MjData::cap_weight)
     .property("cdof", &MjData::cdof)
     .property("cdof_dot", &MjData::cdof_dot)
     .property("cfrc_ext", &MjData::cfrc_ext)
@@ -4859,7 +4890,9 @@ EMSCRIPTEN_BINDINGS(mujoco_bindings) {
     .property("subtree_com", &MjData::subtree_com)
     .property("subtree_linvel", &MjData::subtree_linvel)
     .property("ten_J", &MjData::ten_J)
+    .property("ten_Jslip", &MjData::ten_Jslip)
     .property("ten_length", &MjData::ten_length)
+    .property("ten_tref", &MjData::ten_tref)
     .property("ten_velocity", &MjData::ten_velocity)
     .property("ten_wrapadr", &MjData::ten_wrapadr)
     .property("ten_wrapnum", &MjData::ten_wrapnum)
@@ -5028,6 +5061,7 @@ EMSCRIPTEN_BINDINGS(mujoco_bindings) {
     .property("cam_sensorsize", &MjModel::cam_sensorsize)
     .property("cam_targetbodyid", &MjModel::cam_targetbodyid)
     .property("cam_user", &MjModel::cam_user)
+    .property("cap_tendonid", &MjModel::cap_tendonid)
     .property("dof_M0", &MjModel::dof_M0)
     .property("dof_Madr", &MjModel::dof_Madr)
     .property("dof_armature", &MjModel::dof_armature)
@@ -5091,6 +5125,7 @@ EMSCRIPTEN_BINDINGS(mujoco_bindings) {
     .property("flex_gap", &MjModel::flex_gap)
     .property("flex_group", &MjModel::flex_group)
     .property("flex_interp", &MjModel::flex_interp)
+    .property("flex_ipc", &MjModel::flex_ipc)
     .property("flex_margin", &MjModel::flex_margin)
     .property("flex_matid", &MjModel::flex_matid)
     .property("flex_node", &MjModel::flex_node)
@@ -5098,7 +5133,6 @@ EMSCRIPTEN_BINDINGS(mujoco_bindings) {
     .property("flex_nodeadr", &MjModel::flex_nodeadr)
     .property("flex_nodebodyid", &MjModel::flex_nodebodyid)
     .property("flex_nodenum", &MjModel::flex_nodenum)
-    .property("flex_passive", &MjModel::flex_passive)
     .property("flex_plasticadr", &MjModel::flex_plasticadr)
     .property("flex_plasticmode", &MjModel::flex_plasticmode)
     .property("flex_priority", &MjModel::flex_priority)
@@ -5277,6 +5311,7 @@ EMSCRIPTEN_BINDINGS(mujoco_bindings) {
     .property("nJfe", &MjModel::nJfe, &MjModel::set_nJfe)
     .property("nJmom", &MjModel::nJmom, &MjModel::set_nJmom)
     .property("nJten", &MjModel::nJten, &MjModel::set_nJten)
+    .property("nJtenslip", &MjModel::nJtenslip, &MjModel::set_nJtenslip)
     .property("nM", &MjModel::nM, &MjModel::set_nM)
     .property("na", &MjModel::na, &MjModel::set_na)
     .property("nactuator", &MjModel::nactuator, &MjModel::set_nactuator)
@@ -5312,6 +5347,7 @@ EMSCRIPTEN_BINDINGS(mujoco_bindings) {
     .property("nbvhdynamic", &MjModel::nbvhdynamic, &MjModel::set_nbvhdynamic)
     .property("nbvhstatic", &MjModel::nbvhstatic, &MjModel::set_nbvhstatic)
     .property("ncam", &MjModel::ncam, &MjModel::set_ncam)
+    .property("ncap", &MjModel::ncap, &MjModel::set_ncap)
     .property("nconmax", &MjModel::nconmax, &MjModel::set_nconmax)
     .property("nefmCvert", &MjModel::nefmCvert, &MjModel::set_nefmCvert)
     .property("nemax", &MjModel::nemax, &MjModel::set_nemax)
@@ -5484,6 +5520,8 @@ EMSCRIPTEN_BINDINGS(mujoco_bindings) {
     .property("tendon_actuatorid", &MjModel::tendon_actuatorid)
     .property("tendon_adr", &MjModel::tendon_adr)
     .property("tendon_armature", &MjModel::tendon_armature)
+    .property("tendon_capadr", &MjModel::tendon_capadr)
+    .property("tendon_capnum", &MjModel::tendon_capnum)
     .property("tendon_damping", &MjModel::tendon_damping)
     .property("tendon_dampingpoly", &MjModel::tendon_dampingpoly)
     .property("tendon_frictionloss", &MjModel::tendon_frictionloss)
@@ -5498,6 +5536,7 @@ EMSCRIPTEN_BINDINGS(mujoco_bindings) {
     .property("tendon_plasticadr", &MjModel::tendon_plasticadr)
     .property("tendon_range", &MjModel::tendon_range)
     .property("tendon_rgba", &MjModel::tendon_rgba)
+    .property("tendon_slipadr", &MjModel::tendon_slipadr)
     .property("tendon_solimp_fri", &MjModel::tendon_solimp_fri)
     .property("tendon_solimp_lim", &MjModel::tendon_solimp_lim)
     .property("tendon_solref_fri", &MjModel::tendon_solref_fri)
@@ -5505,6 +5544,7 @@ EMSCRIPTEN_BINDINGS(mujoco_bindings) {
     .property("tendon_springyield", &MjModel::tendon_springyield)
     .property("tendon_stiffness", &MjModel::tendon_stiffness)
     .property("tendon_stiffnesspoly", &MjModel::tendon_stiffnesspoly)
+    .property("tendon_tensionref", &MjModel::tendon_tensionref)
     .property("tendon_treeid", &MjModel::tendon_treeid)
     .property("tendon_treenum", &MjModel::tendon_treenum)
     .property("tendon_type", &MjModel::tendon_type)
@@ -5533,6 +5573,7 @@ EMSCRIPTEN_BINDINGS(mujoco_bindings) {
     .property("tuple_objtype", &MjModel::tuple_objtype)
     .property("tuple_size", &MjModel::tuple_size)
     .property("vis", &MjModel::vis, reference())
+    .property("wrap_capstan", &MjModel::wrap_capstan)
     .property("wrap_objid", &MjModel::wrap_objid)
     .property("wrap_prm", &MjModel::wrap_prm)
     .property("wrap_type", &MjModel::wrap_type);
@@ -5908,12 +5949,12 @@ EMSCRIPTEN_BINDINGS(mujoco_bindings) {
     .property("gap", &MjsFlex::gap, &MjsFlex::set_gap)
     .property("group", &MjsFlex::group, &MjsFlex::set_group)
     .property("info", &MjsFlex::info, &MjsFlex::set_info, reference())
+    .property("ipc", &MjsFlex::ipc, &MjsFlex::set_ipc)
     .property("margin", &MjsFlex::margin, &MjsFlex::set_margin)
     .property("material", &MjsFlex::material, reference())
     .property("node", &MjsFlex::node, reference())
     .property("nodebody", &MjsFlex::nodebody, reference())
     .property("order", &MjsFlex::order, &MjsFlex::set_order)
-    .property("passive", &MjsFlex::passive, &MjsFlex::set_passive)
     .property("poisson", &MjsFlex::poisson, &MjsFlex::set_poisson)
     .property("priority", &MjsFlex::priority, &MjsFlex::set_priority)
     .property("radius", &MjsFlex::radius, &MjsFlex::set_radius)
@@ -5983,6 +6024,7 @@ EMSCRIPTEN_BINDINGS(mujoco_bindings) {
     .property("ncol", &MjsHField::ncol, &MjsHField::set_ncol)
     .property("nrow", &MjsHField::nrow, &MjsHField::set_nrow)
     .property("size", &MjsHField::size)
+    .property("texture", &MjsHField::texture, &MjsHField::set_texture, reference())
     .property("userdata", &MjsHField::userdata, reference());
   emscripten::class_<MjsJoint>("MjsJoint")
     .property("actfrclimited", &MjsJoint::actfrclimited, &MjsJoint::set_actfrclimited)
@@ -6181,6 +6223,7 @@ EMSCRIPTEN_BINDINGS(mujoco_bindings) {
     .property("springlength", &MjsTendon::springlength)
     .property("springyield", &MjsTendon::springyield, &MjsTendon::set_springyield)
     .property("stiffness", &MjsTendon::stiffness)
+    .property("tensionref", &MjsTendon::tensionref, &MjsTendon::set_tensionref)
     .property("userdata", &MjsTendon::userdata, reference())
     .property("width", &MjsTendon::width, &MjsTendon::set_width);
   emscripten::class_<MjsText>("MjsText")
@@ -6217,6 +6260,7 @@ EMSCRIPTEN_BINDINGS(mujoco_bindings) {
     .property("objprm", &MjsTuple::objprm, reference())
     .property("objtype", &MjsTuple::objtype, reference());
   emscripten::class_<MjsWrap>("MjsWrap")
+    .property("capstan", &MjsWrap::capstan, &MjsWrap::set_capstan)
     .property("element", &MjsWrap::element, reference())
     .property("info", &MjsWrap::info, &MjsWrap::set_info, reference())
     .property("turns", &MjsWrap::turns, &MjsWrap::set_turns)
@@ -6569,6 +6613,7 @@ EMSCRIPTEN_BINDINGS(mujoco_bindings) {
   function("mjs_addEquality", &mjs_addEquality_wrapper);
   function("mjs_addExclude", &mjs_addExclude_wrapper);
   function("mjs_addFlex", &mjs_addFlex_wrapper);
+  function("mjs_addFlexDefault", &mjs_addFlexDefault_wrapper);
   function("mjs_addFrame", &mjs_addFrame_wrapper);
   function("mjs_addFreeJoint", &mjs_addFreeJoint_wrapper);
   function("mjs_addGeom", &mjs_addGeom_wrapper);
@@ -6671,6 +6716,7 @@ EMSCRIPTEN_BINDINGS(mujoco_bindings) {
   function("mjs_getWrapTarget", &mjs_getWrapTarget_wrapper);
   function("mjs_isWarning", &mjs_isWarning_wrapper);
   function("mjs_makeFlex", &mjs_makeFlex_wrapper);
+  function("mjs_makeFlexDefault", &mjs_makeFlexDefault_wrapper);
   function("mjs_makeMesh", &mjs_makeMesh_wrapper);
   function("mjs_nextChild", &mjs_nextChild_wrapper);
   function("mjs_nextElement", &mjs_nextElement_wrapper);

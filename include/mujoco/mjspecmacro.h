@@ -291,12 +291,12 @@
     X   ( double,         gap,           1      ) \
     X   ( double,         adhesion,      1      ) \
     X   ( int,            adhesionside,  1      ) \
+    X   ( mjtBool,        ipc,           1      ) \
     X   ( int,            dim,           1      ) \
     X   ( double,         radius,        1      ) \
     XVEC( double,         size,          3      ) \
     X   ( mjtBool,        flatskin,      1      ) \
     X   ( mjtFlexSelf,    selfcollide,   1      ) \
-    X   ( int,            passive,       1      ) \
     X   ( int,            activelayers,  1      ) \
     X   ( int,            group,         1      ) \
     X   ( double,         edgestiffness, 1      ) \
@@ -359,6 +359,7 @@
     X   ( mjsElement*,  element,      1 ) \
     X   ( mjString*,    content_type, 1 ) \
     X   ( mjString*,    file,         1 ) \
+    X   ( mjString*,    texture,      1 ) \
     XVEC( double,       size,         4 ) \
     X   ( int,          nrow,         1 ) \
     X   ( int,          ncol,         1 ) \
@@ -480,6 +481,7 @@
     X   ( double,        springyield,     1         ) \
     XVEC( double,        damping,         mjNPOLY+1 ) \
     X   ( double,        frictionloss,    1         ) \
+    X   ( mjtTendonRef,  tensionref,      1         ) \
     XVEC( mjtNum,        solref_friction, mjNREF    ) \
     XVEC( mjtNum,        solimp_friction, mjNIMP    ) \
     X   ( double,        armature,        1         ) \
@@ -504,6 +506,7 @@
     X( mjsElement*, element, 1 ) \
     X( mjtWrap,     type,    1 ) \
     X( double,      turns,   1 ) \
+    X( double,      capstan, 1 ) \
     X( mjString*,   info,    1 )
 
 

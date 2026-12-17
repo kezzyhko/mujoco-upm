@@ -12,14 +12,16 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+#include "user/user_init.h"
+
 #include <string.h>
+
 #include <mujoco/mjmodel.h>
 #include <mujoco/mjtype.h>
 #include <mujoco/mjvisualize.h>
 #include <mujoco/mjspec.h>
 #include "engine/engine_init.h"
 #include "engine/engine_io.h"
-#include "user/user_api.h"
 
 
 // default model attributes
@@ -231,6 +233,7 @@ void mjs_defaultFlex(mjsFlex* flex) {
   flex->friction[1] = 0.005;
   flex->friction[2] = 0.0001;
   mj_defaultSolRefImp(flex->solref, flex->solimp);
+  flex->ipc         = 0;
 
   // set other defaults
   flex->dim          = 2;

@@ -26,7 +26,6 @@
 #include "engine/engine_crossplatform.h"
 #include "engine/engine_inline.h"
 #include "engine/engine_memory.h"
-#include "engine/engine_metric.h"
 #include "engine/engine_plugin.h"
 #include "engine/engine_sleep.h"
 #include "engine/engine_support.h"
@@ -1014,33 +1013,6 @@ static int mj_fluid(const mjModel* m, mjData* d) {
 }
 
 
-// passive contact forces
-static int mj_contactPassive(const mjModel* m, mjData* d) {
-  if (mjDISABLED(mjDSBL_CONTACT) || d->ncon == 0 || m->nv == 0) {
-    return 0;
-  }
-
-  // the force rides on the rows the metric build published at the position stage, so the force,
-  // the operator and the velocity shift see one contact set. Without an active metric there are
-  // no rows: a model that wants passive flex contact gets an error rather than a silent zero
-  if (!d->efm_active) {
-    for (int f=0; f < m->nflex; f++) {
-      if (mj_effFlexContactPossible(m, f)) {
-        mjERROR("passive flex contact needs the effective metric: run the position stage "
-                "(mj_forward, or mj_fwdPosition) before mj_passive");
-      }
-    }
-    return 0;
-  }
-  if (!d->nefmcon) {
-    return 0;
-  }
-
-  mj_effContactPassive(m, d);
-  return 1;
-}
-
-
 // adhesion forces: constant attraction along the normals of adhesive contacts
 static int mj_adhesion(const mjModel* m, mjData* d) {
   int ncon = d->ncon, issparse = mj_isSparse(m);
@@ -1114,12 +1086,12 @@ void mj_passive(const mjModel* m, mjData* d) {
 
   // clear passive force vectors for awake dofs
   if (sleep_filter) {
-    mju_zeroInd(d->qfrc_spring,   nv, dof_awake_ind);
-    mju_zeroInd(d->qfrc_damper,   nv, dof_awake_ind);
-    mju_zeroInd(d->qfrc_gravcomp, nv, dof_awake_ind);
-    mju_zeroInd(d->qfrc_fluid,    nv, dof_awake_ind);
-    mju_zeroInd(d->qfrc_adhesion, nv, dof_awake_ind);
-    mju_zeroInd(d->qfrc_passive,  nv, dof_awake_ind);
+    mju_zeroInd(d->qfrc_spring,   dof_awake_ind, nv);
+    mju_zeroInd(d->qfrc_damper,   dof_awake_ind, nv);
+    mju_zeroInd(d->qfrc_gravcomp, dof_awake_ind, nv);
+    mju_zeroInd(d->qfrc_fluid,    dof_awake_ind, nv);
+    mju_zeroInd(d->qfrc_adhesion, dof_awake_ind, nv);
+    mju_zeroInd(d->qfrc_passive,  dof_awake_ind, nv);
   } else {
     mju_zero(d->qfrc_spring,   nv);
     mju_zero(d->qfrc_damper,   nv);
@@ -1142,9 +1114,6 @@ void mj_passive(const mjModel* m, mjData* d) {
 
   // fluid forces
   int has_fluid = mj_fluid(m, d);
-
-  // contact forces
-  mj_contactPassive(m, d);
 
   // adhesion forces
   int has_adhesion = mj_adhesion(m, d);

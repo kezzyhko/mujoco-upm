@@ -39,6 +39,19 @@ MJAPI int mj_isSparse(const mjModel* m);
 // determine type of solver
 MJAPI int mj_isDual(const mjModel* m);
 
+// return 1 if body is the root of a free rigid subtree: a free joint with fixed descendants
+mjtBool mj_isFreeBody(const mjModel* m, int body);
+
+// return 1 if the 3 translational cdof axes starting at dof da form the 3x3 identity matrix
+static inline int mju_cdofSlideIsEye(const mjtNum* cdof, int da) {
+  const mjtNum* c0 = cdof + 6*(da+0) + 3;
+  const mjtNum* c1 = cdof + 6*(da+1) + 3;
+  const mjtNum* c2 = cdof + 6*(da+2) + 3;
+  return c0[0] == 1 && c0[1] == 0 && c0[2] == 0 &&
+         c1[0] == 0 && c1[1] == 1 && c1[2] == 0 &&
+         c2[0] == 0 && c2[1] == 0 && c2[2] == 1;
+}
+
 
 //-------------------------- Jacobian-related ------------------------------------------------------
 
@@ -121,6 +134,10 @@ int mj_jacDisjointBodies(const mjModel* m, int n, const int* body, const mjtNum*
 MJAPI int mj_jacSum(const mjModel* m, mjData* d, int* chain,
                     int n, const int* body, const mjtNum* weight,
                     const mjtNum point[3], mjtNum* jacp, mjtNum* jacr, int flg_rot);
+
+// compute element vertices and barycentric weights for a contact point, return #vertices
+int mj_elemVertWeight(const mjModel* m, const mjData* d, int f, int e, int v,
+                      const mjtNum point[3], int* vertid, mjtNum* weight);
 
 // compute bodies and weights of one side of a contact, return number of bodies
 //   the weights interpolate the side at the contact point; weight can be NULL
@@ -205,6 +222,9 @@ MJAPI int mj_flexInterpWeights(const mjModel* m, int f, const mjtNum coord[3],
 MJAPI int mj_flexVertWeights(const mjModel* m, int f, int v, int* node, mjtNum* weight);
 
 
+// get a representative body from a flex contact side
+int mj_flexBody(const mjModel* m, const mjContact* con, int side);
+
 // extract 6D force:torque for one contact, in contact frame
 MJAPI void mj_contactForce(const mjModel* m, const mjData* d, int id, mjtNum result[6]);
 
@@ -249,6 +269,9 @@ MJAPI void mj_warning(mjData* d, int warning, int info);
 // the selected integrator performs the constraint solve in the effective metric
 int mj_isMetric(const mjModel* m);
 
+// IPC flex contact mode is active (per-flex ipc="true" or deprecated flag ipc)
+MJAPI int mj_isIPC(const mjModel* m);
+
 // does the active metric step populate the qH backbone factor (efm_diag or nefmK)
 int mj_effUseQH(const mjData* d);
 
@@ -266,16 +289,13 @@ int mj_tendonHasDamping(const mjModel* m, int i);
 // any cell counts (empty cells carry an all-zero block)
 int mj_flexHasStiffness(const mjModel* m, int f);
 
-// does flex f use the passive contact path (metric-carried contacts)
-MJAPI int mj_effFlexContactPossible(const mjModel* m, int f);
-
 // does flex f contribute elastic stiffness to the metric
 int mj_effFlexStiffPossible(const mjModel* m, int f);
 
-// does flex f need the implicit metric treatment: elastic stiffness or passive contact
+// does flex f need the implicit metric treatment: elastic stiffness
 MJAPI int mj_effFlexPossible(const mjModel* m, int f);
 
-// does any flex need the implicit metric treatment: elastic stiffness or passive contact
+// does any flex need the implicit metric treatment: elastic stiffness
 int mj_effFlexAny(const mjModel* m);
 
 // damping of flex f in the metric: flex_damping clamped at 0

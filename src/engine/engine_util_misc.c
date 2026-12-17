@@ -381,16 +381,21 @@ static mjtNum wrap_inside(mjtNum pnt[4], const mjtNum end[4], mjtNum radius) {
 }
 
 
-// wrap tendons around spheres and cylinders
+// wrap tendons around spheres and cylinders; if theta != NULL, writes geodesic turning angle
 //  input:  x0, x1: pair of 3D endpoints
 //          xpos, xmat, radius: position, orientation and radius of geom
 //          type: wrap type (mjtWrap)
 //          side: 3D position of sidesite
 //  output: return wrap length, -1 if no wrap
 //          wpnt: pair of 3D wrap points
-mjtNum mju_wrap(mjtNum wpnt[6], const mjtNum x0[3], const mjtNum x1[3],
-                const mjtNum xpos[3], const mjtNum xmat[9], mjtNum radius,
-                int type, const mjtNum side[3]) {
+//          theta: turning angle delta_phi*cos(pitch) when positive wrap, 0 otherwise
+mjtNum mju_wrapGeom(mjtNum wpnt[6], mjtNum* theta, const mjtNum x0[3], const mjtNum x1[3],
+                    const mjtNum xpos[3], const mjtNum xmat[9], mjtNum radius,
+                    int type, const mjtNum side[3]) {
+  if (theta) {
+    *theta = 0;
+  }
+
   // check object type;  SHOULD NOT OCCUR
   if (type != mjWRAP_SPHERE && type != mjWRAP_CYLINDER) {
     mjERROR("unknown wrapping object type %d", type);
@@ -514,9 +519,27 @@ mjtNum mju_wrap(mjtNum wpnt[6], const mjtNum x0[3], const mjtNum x1[3],
     res[2] = p[0][2] + (p[1][2] - p[0][2])*L0 / (L0+wlen+L1);
     res[5] = p[0][2] + (p[1][2] - p[0][2])*(L0+wlen) / (L0+wlen+L1);
 
+    // geodesic turning angle delta_phi * cos(pitch) from local planar lengths
+    if (theta && wlen > 0 && radius > mjMINVAL) {
+      mjtNum tot = L0 + wlen + L1;
+      mjtNum dz = p[1][2] - p[0][2];
+      mjtNum adz = mju_abs(dz);
+      mjtNum cosg;
+      if (adz <= tot) {
+        mjtNum slope = dz / tot;
+        cosg = 1 / mju_sqrt(1 + slope*slope);
+      } else {
+        mjtNum ratio = tot / adz;
+        cosg = ratio / mju_sqrt(1 + ratio*ratio);
+      }
+      *theta = (wlen / radius) * cosg;
+    }
+
     // correct wlen for height
     mjtNum height = mju_abs(res[5] - res[2]);
     wlen = mju_sqrt(wlen*wlen + height*height);
+  } else if (theta && wlen > 0 && radius > mjMINVAL) {
+    *theta = wlen / radius;
   }
 
   // map back to global frame: wpnt
@@ -526,6 +549,14 @@ mjtNum mju_wrap(mjtNum wpnt[6], const mjtNum x0[3], const mjtNum x1[3],
   mju_addTo3(wpnt+3, xpos);
 
   return wlen;
+}
+
+
+// wrap tendons around spheres and cylinders
+mjtNum mju_wrap(mjtNum wpnt[6], const mjtNum x0[3], const mjtNum x1[3],
+                const mjtNum xpos[3], const mjtNum xmat[9], mjtNum radius,
+                int type, const mjtNum side[3]) {
+  return mju_wrapGeom(wpnt, NULL, x0, x1, xpos, xmat, radius, type, side);
 }
 
 
@@ -2593,93 +2624,6 @@ void mju_scatterInt(int* restrict res, const int* restrict vec, const int* restr
 }
 
 
-// build gather indices mapping src to res, assumes pattern(res) \subseteq pattern(src)
-void mju_sparseMap(int* map, int nr,
-                   const int* res_rowadr, const int* res_rownnz, const int* res_colind,
-                   const int* src_rowadr, const int* src_rownnz, const int* src_colind) {
-  for (int i = 0; i < nr; i++) {
-    int res_cursor = res_rowadr[i];
-    int res_end    = res_cursor + res_rownnz[i];
-    int src_cursor = src_rowadr[i];
-    int src_end    = src_cursor + src_rownnz[i];
-
-    while (res_cursor < res_end) {
-      int res_col = res_colind[res_cursor];
-      while (src_cursor < src_end && src_colind[src_cursor] < res_col) {
-        src_cursor++;
-      }
-
-      // found match, set index and advance cursors
-      map[res_cursor++] = src_cursor++;
-    }
-  }
-}
-
-
-// build masked-gather map to copy a lower-triangular src into symmetric res
-//  `cursor` is a preallocated buffer of size `nr`
-void mju_lower2SymMap(int* map, int nr,
-                      const int* res_rowadr, const int* res_rownnz, const int* res_colind,
-                      const int* src_rowadr, const int* src_rownnz, const int* src_colind,
-                      int* cursor) {
-  if (!nr) return;
-
-  // default all map entries to "no source"
-  int nnz = res_rowadr[nr-1] + res_rownnz[nr-1];
-  mju_fillInt(map, -1, nnz);
-
-  // initialize per-row cursor
-  for (int i = 0; i < nr; i++) {
-    cursor[i] = res_rowadr[i];
-  }
-
-  // sweep src rows; for each lower (i,j) set res(i,j) and res(j,i)
-  for (int i = 0; i < nr; i++) {
-    int src_start = src_rowadr[i];
-    int src_end   = src_start + src_rownnz[i];
-
-    // sweep src row
-    for (int k = src_start; k < src_end; k++) {
-      int j = src_colind[k];
-      if (j > i) break;  // use only lower triangle of src
-
-      // --- lower triangle: res(i, j)
-      int res_start = res_rowadr[i];
-      int res_end   = res_start + res_rownnz[i];
-      int c         = cursor[i];
-
-      // increment c until there is a match
-      while (c < res_end && res_colind[c] < j) c++;
-
-      // found match, set index, advance and save cursor
-      if (c < res_end && res_colind[c] == j) {
-        map[c] = k;
-        c++;
-      }
-      cursor[i] = c;
-
-
-      // --- upper mirror: res(j, i)
-      if (j != i) {
-        res_start = res_rowadr[j];
-        res_end   = res_start + res_rownnz[j];
-        c         = cursor[j];
-
-        // increment c until there is a match
-        while (c < res_end && res_colind[c] < i) c++;
-
-        // found match, set index and advance and save cursor
-        if (c < res_end && res_colind[c] == i) {
-          map[c] = k;
-          c++;
-        }
-        cursor[j] = c;
-      }
-    }
-  }
-}
-
-
 // insertion sort, increasing order
 void mju_insertionSort(mjtNum* list, int n) {
   for (int i=1; i < n; i++) {
@@ -2864,8 +2808,31 @@ void mjc_triWeights(mjtNum w[3], const mjtNum p[3], const mjtNum a[3], const mjt
 
   // face region ABC
   mjtNum denom = va + vb + vc;
-  if (denom <= 0) {
-    w[0] = 1, w[1] = 0, w[2] = 0;
+
+  // collapsed or needle triangle: the areas are rounding noise, project onto the longest edge
+#ifdef mjUSESINGLE
+  const mjtNum pareps = 1e-5f;
+#else
+  const mjtNum pareps = 1e-11;
+#endif
+  mjtNum nrm[3];
+  mji_cross(nrm, ab, ac);
+  mjtNum bc[3] = {c[0] - b[0], c[1] - b[1], c[2] - b[2]};
+  mjtNum ab2 = mju_dot3(ab, ab), ac2 = mju_dot3(ac, ac), bc2 = mju_dot3(bc, bc);
+  mjtNum lmax2 = mjMAX(ab2, ac2);
+  lmax2 = mjMAX(lmax2, bc2);
+  if (denom <= 0 || mju_dot3(nrm, nrm) <= pareps * lmax2 * lmax2) {
+    w[0] = 0, w[1] = 0, w[2] = 0;
+    if (ab2 >= ac2 && ab2 >= bc2) {
+      mjtNum s = ab2 > 0 ? mju_clip(dot1 / ab2, 0, 1) : 0;
+      w[0] = 1 - s, w[1] = s;
+    } else if (ac2 >= bc2) {
+      mjtNum s = mju_clip(dot2 / ac2, 0, 1);
+      w[0] = 1 - s, w[2] = s;
+    } else {
+      mjtNum s = mju_clip(d43 / bc2, 0, 1);
+      w[1] = 1 - s, w[2] = s;
+    }
     return;
   }
   mjtNum d = 1 / denom, t = vb * d, u = vc * d;

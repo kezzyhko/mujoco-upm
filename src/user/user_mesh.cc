@@ -766,6 +766,14 @@ void mjCMesh::ProcessVertices(const std::vector<float>& vert, bool remove_repeat
     }
   }
 
+  // check that face vertices exist: they are looked up below and by the flexcomp before the
+  // flex is compiled
+  for (int i = 0; i < face_.size(); ++i) {
+    if (face_[i] < 0 || face_[i] >= nvert / 3) {
+      throw mjCError(this, "in face %d, vertex index %d does not exist", nullptr, i / 3, face_[i]);
+    }
+  }
+
   // no repeated vertices (just copy vertex data)
   if (3 * index == nvert) {
     vert_.reserve(nvert);
@@ -3296,6 +3304,10 @@ bool MeshPolygonKey(std::pair<double, double>& angles,
   // rounded azimuthal and polar angles
   rtheta = std::round(std::atan2(normal[1], normal[0]) / angle_tol);
   rphi   = std::round(std::acos(normal[2]) / angle_tol);
+
+  // merge the bins on either side of the atan2 branch cut at +-pi
+  double rpole = std::round(mjPI / angle_tol);
+  if (rtheta == -rpole) rtheta = rpole;
   angles = std::make_pair(rtheta, rphi);
   return true;
 }

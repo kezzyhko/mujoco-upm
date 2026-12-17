@@ -96,6 +96,20 @@ int mj_isPyramidal(const mjModel* m) {
 }
 
 
+// return 1 if body is the root of a free rigid subtree (single free joint, fixed descendants)
+mjtBool mj_isFreeBody(const mjModel* m, int body) {
+  // must have exactly one joint, of free type
+  if (m->body_jntnum[body] != 1 || m->jnt_type[m->body_jntadr[body]] != mjJNT_FREE) {
+    return false;
+  }
+
+  int adr = m->jnt_dofadr[m->body_jntadr[body]];
+
+  // descendants must not add degrees of freedom
+  return m->tree_dofnum[m->dof_treeid[adr]] == 6;
+}
+
+
 // determine type of solver
 int mj_isDual(const mjModel* m) {
   if (m->opt.solver == mjSOL_PGS ||
@@ -1349,8 +1363,8 @@ int mj_flexVertWeights(const mjModel* m, int f, int v, int* node, mjtNum* weight
 // compute element vertices and weights for given contact point, return #vertices
 //   weights are the barycentric coordinates of the point on the element closest to the contact
 //   if v is one of the element vertices, reduce element to fragment
-static int mj_elemVertWeight(const mjModel* m, const mjData* d, int f, int e, int v,
-                             const mjtNum point[3], int* vertid, mjtNum* weight) {
+int mj_elemVertWeight(const mjModel* m, const mjData* d, int f, int e, int v,
+                      const mjtNum point[3], int* vertid, mjtNum* weight) {
   // get flex info
   int dim = m->flex_dim[f];
   const int* edata = m->flex_elem + m->flex_elemdataadr[f] + e*(dim+1);
@@ -2107,6 +2121,42 @@ void mj_contactForce(const mjModel* m, const mjData* d, int id, mjtNum result[6]
 }
 
 
+// get a representative body from a flex contact side
+int mj_flexBody(const mjModel* m, const mjContact* con, int side) {
+  int f = con->flex[side];
+
+  // flex vertex contact (non-interpolated)
+  if (con->vert[side] >= 0 && m->flex_interp[f] == 0) {
+    return m->flex_vertbodyid[m->flex_vertadr[f] + con->vert[side]];
+  }
+
+  // flex element contact (non-interpolated): return first dynamic vertex body if any
+  if (con->elem[side] >= 0 && m->flex_interp[f] == 0) {
+    int dim = m->flex_dim[f];
+    const int* edata = m->flex_elem + m->flex_elemdataadr[f] + con->elem[side]*(dim+1);
+    const int* vertbodyid = m->flex_vertbodyid + m->flex_vertadr[f];
+    for (int j = 0; j <= dim; j++) {
+      int b = vertbodyid[edata[j]];
+      if (m->body_treeid[b] >= 0) {
+        return b;
+      }
+    }
+    return vertbodyid[edata[0]];
+  }
+
+  // interpolated flex: return the first dynamic node body if any, else first node body
+  int nodenum = m->flex_nodenum[f];
+  const int* nodebodyid = m->flex_nodebodyid + m->flex_nodeadr[f];
+  for (int j = 0; j < nodenum; j++) {
+    int b = nodebodyid[j];
+    if (m->body_treeid[b] >= 0) {
+      return b;
+    }
+  }
+  return nodebodyid[0];
+}
+
+
 // count the number of length limit violations for tendon i (0, 1 or 2)
 int mj_tendonLimit(const mjModel* m, const mjtNum* ten_length, int i) {
   if (!m->tendon_limited[i]) {
@@ -2490,15 +2540,6 @@ int mj_flexHasStiffness(const mjModel* m, int f) {
 }
 
 
-// does flex f use the penalty form of passive contact: a deformable flex of dim >= 2
-// that asks for it, and not under the ipc flag, which solves the same law for every supported
-// flex itself (running both would apply each pair's force twice)
-int mj_effFlexContactPossible(const mjModel* m, int f) {
-  return m->flex_passive[f] && !m->flex_rigid[f] && m->flex_dim[f] >= 2 &&
-         !mjENABLED(mjENBL_IPC);
-}
-
-
 // does flex f contribute elastic stiffness to the metric. Unlike the assembler gate
 // mjd_flexStiff_active (engine_derivative.c), interpolated flexes are included: their
 // stiffness is carried matrix-free
@@ -2544,13 +2585,13 @@ int mj_effFlexStiffPossible(const mjModel* m, int f) {
 }
 
 
-// does flex f need the implicit metric treatment: elastic stiffness or passive contact
+// does flex f need the implicit metric treatment: elastic stiffness
 int mj_effFlexPossible(const mjModel* m, int f) {
-  return mj_effFlexStiffPossible(m, f) || mj_effFlexContactPossible(m, f);
+  return mj_effFlexStiffPossible(m, f);
 }
 
 
-// does any flex need the implicit metric treatment: elastic stiffness or passive contact
+// does any flex need the implicit metric treatment: elastic stiffness
 int mj_effFlexAny(const mjModel* m) {
   for (int f=0; f < m->nflex; f++) {
     if (mj_effFlexPossible(m, f)) {
@@ -2592,42 +2633,54 @@ int mj_effActuatorPossible(const mjModel* m, int i) {
 }
 
 
+// return 1 if IPC flex contact mode is active (per-flex ipc="true" or deprecated flag ipc)
+int mj_isIPC(const mjModel* m) {
+  if (mjENABLED(mjENBL_IPC)) {
+    return 1;
+  }
+  for (int f = 0; f < m->nflex; f++) {
+    if (m->flex_ipc[f]) {
+      return 1;
+    }
+  }
+  return 0;
+}
+
+
 // runtime option validation for the discrete integrator
 void mj_checkDiscrete(const mjModel* m) {
+  int ipc = mj_isIPC(m);
+
   // the IPC contact mode is a mode of the discrete integrator: its inner solves are the
   // discrete solve, so no other integrator can host it
-  if (mjENABLED(mjENBL_IPC) && m->opt.integrator != mjINT_DISCRETE) {
-    mjERROR("flag ipc requires integrator='discrete'");
+  if (ipc && m->opt.integrator != mjINT_DISCRETE) {
+    mjERROR("IPC flex contact requires integrator='discrete'");
   }
 
   // the inner solves use a primal solver (Newton or CG) over the monolithic problem
-  if (mjENABLED(mjENBL_IPC) && m->opt.solver != mjSOL_NEWTON && m->opt.solver != mjSOL_CG) {
-    mjERROR("flag ipc requires solver='Newton' or 'CG'");
+  if (ipc && m->opt.solver != mjSOL_NEWTON && m->opt.solver != mjSOL_CG) {
+    mjERROR("IPC flex contact requires solver='Newton' or 'CG'");
   }
 
-  // inverse dynamics is not supported under the flag (discreteAcc), and this option runs it
+  // inverse dynamics is not supported under IPC (discreteAcc), and this option runs it
   // on every step
-  if (mjENABLED(mjENBL_IPC) && mjENABLED(mjENBL_FWDINV)) {
-    mjERROR("flag ipc does not support flag fwdinv: inverse dynamics is not available");
+  if (ipc && mjENABLED(mjENBL_FWDINV)) {
+    mjERROR("IPC flex contact does not support flag fwdinv: inverse dynamics is not available");
   }
 
   // the IPC step appends every articulated tree to its solve and writes the result back, with no
   // notion of a sleeping tree; sleeping bodies are also invisible to its flex broad phase
-  if (mjENABLED(mjENBL_IPC) && mjENABLED(mjENBL_SLEEP)) {
-    mjERROR("flag ipc does not support flag sleep");
+  if (ipc && mjENABLED(mjENBL_SLEEP)) {
+    mjERROR("IPC flex contact does not support flag sleep");
   }
 
-  // SNH and passive flex contact require the discrete integrator's effective metric
+  // SNH elasticity requires the discrete integrator's effective metric
   if (!mj_isMetric(m)) {
     for (int f=0; f < m->nflex; f++) {
       int stiffnessadr = m->flex_stiffnessadr[f];
       if (!m->flex_interp[f] && m->flex_dim[f] == 3 && stiffnessadr >= 0 &&
           m->flex_stiffness[stiffnessadr+21] != 0) {
         mjERROR("stable Neo-Hookean elasticity requires integrator='discrete'");
-      }
-      if (mj_effFlexContactPossible(m, f)) {
-        mjERROR("passive flex contact requires an integrator with the effective metric: "
-                "set integrator='discrete'");
       }
     }
 
@@ -3670,10 +3723,14 @@ void mj_rodPairWeights(mjtNum g[4], mjtNum Wk[16], mjtNum Wd[16],
 
 // nominal pose of body b at qpos0 (slide/hinge joints at 0)
 static void rodBodyPose0(const mjModel* m, int b, mjtNum pos[3], mjtNum quat[4]) {
-  mju_zero3(pos);
-  quat[0] = 1;
-  quat[1] = quat[2] = quat[3] = 0;
-  for (int cur = b; cur > 0; cur = m->body_parentid[cur]) {
+  if (b <= 0) {
+    mju_zero3(pos);
+    mju_unit4(quat);
+    return;
+  }
+  mju_copy3(pos, m->body_pos + 3*b);
+  mju_copy4(quat, m->body_quat + 4*b);
+  for (int cur = m->body_parentid[b]; cur > 0; cur = m->body_parentid[cur]) {
     mjtNum p[3], q[4];
     mju_rotVecQuat(p, pos, m->body_quat + 4*cur);
     mju_add3(pos, p, m->body_pos + 3*cur);
@@ -3687,9 +3744,12 @@ static void rodBodyPose0(const mjModel* m, int b, mjtNum pos[3], mjtNum quat[4])
 static void rodVertPos0(const mjModel* m, int gv, mjtNum xpos0[3], mjtNum xquat0[4]) {
   int b = m->flex_vertbodyid[gv];
   rodBodyPose0(m, b, xpos0, xquat0);
-  mjtNum off[3];
-  mju_rotVecQuat(off, m->flex_vert + 3*gv, xquat0);
-  mju_addTo3(xpos0, off);
+  const mjtNum* v = m->flex_vert + 3*gv;
+  if (v[0] || v[1] || v[2]) {
+    mjtNum off[3];
+    mju_rotVecQuat(off, v, xquat0);
+    mju_addTo3(xpos0, off);
+  }
 }
 
 

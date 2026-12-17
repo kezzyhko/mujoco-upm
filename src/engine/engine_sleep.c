@@ -364,7 +364,7 @@ int mj_wake(const mjModel* m, mjData* d) {
     return ntree - d->ntree_awake;
   }
 
-  // wake sleeping passive flexes if integrator is non-metric
+  // wake sleeping elastic flexes if integrator is non-metric
   if (d->ntree_awake < ntree) {
     nwoke += wakeNonMetricFlex(m, d, /*flg_wake=*/1);
   }
@@ -385,42 +385,6 @@ int mj_wake(const mjModel* m, mjData* d) {
   }
 
   return nwoke;
-}
-
-
-// get a representative body from a flex contact side
-int mj_flexBody(const mjModel* m, const mjContact* con, int side) {
-  int f = con->flex[side];
-
-  // flex vertex contact (non-interpolated)
-  if (con->vert[side] >= 0 && m->flex_interp[f] == 0) {
-    return m->flex_vertbodyid[m->flex_vertadr[f] + con->vert[side]];
-  }
-
-  // flex element contact (non-interpolated): return first dynamic vertex body if any
-  if (con->elem[side] >= 0 && m->flex_interp[f] == 0) {
-    int dim = m->flex_dim[f];
-    const int* edata = m->flex_elem + m->flex_elemdataadr[f] + con->elem[side]*(dim+1);
-    const int* vertbodyid = m->flex_vertbodyid + m->flex_vertadr[f];
-    for (int j = 0; j <= dim; j++) {
-      int b = vertbodyid[edata[j]];
-      if (m->body_treeid[b] >= 0) {
-        return b;
-      }
-    }
-    return vertbodyid[edata[0]];
-  }
-
-  // interpolated flex: return the first dynamic node body if any, else first node body
-  int nodenum = m->flex_nodenum[f];
-  const int* nodebodyid = m->flex_nodebodyid + m->flex_nodeadr[f];
-  for (int j = 0; j < nodenum; j++) {
-    int b = nodebodyid[j];
-    if (m->body_treeid[b] >= 0) {
-      return b;
-    }
-  }
-  return nodebodyid[0];
 }
 
 
@@ -476,6 +440,25 @@ int mj_wakeCollision(const mjModel* m, mjData* d) {
 }
 
 
+// return 1 if two-tree tendon i has an active capstan bend bridging awake and sleeping trees
+static mjNOINLINE int tendonHasActiveCapstan(const mjModel* m, const mjData* d, int i) {
+  int capnum = m->tendon_capnum[i];
+  if (capnum <= 0 ||
+      d->tree_awake[m->tendon_treeid[2*i]] == d->tree_awake[m->tendon_treeid[2*i+1]]) {
+    return 0;
+  }
+  int capadr = m->tendon_capadr[i];
+  int slipadr = m->tendon_slipadr[i], nnz = m->ten_J_rownnz[i];
+  for (int b=0; b < capnum; b++) {
+    if (d->cap_beta[capadr+b] > 0 && nnz > 0 &&
+        !mju_isZero(d->ten_Jslip + slipadr + b*nnz, nnz)) {
+      return 1;
+    }
+  }
+  return 0;
+}
+
+
 // wake sleeping trees with a constrained or metric tendon to a waking tree
 // return number of woke trees
 int mj_wakeTendon(const mjModel* m, mjData* d) {
@@ -496,8 +479,13 @@ int mj_wakeTendon(const mjModel* m, mjData* d) {
     // skip tendons that are not constrained or do not affect the discrete metric
     int has_limit = !mjDISABLED(mjDSBL_CONSTRAINT) && !mjDISABLED(mjDSBL_LIMIT) &&
                     (treenum == 2) && mj_tendonLimit(m, d->ten_length, i);
+    int has_capstan = 0;
+    if (m->ncap > 0 && !mjDISABLED(mjDSBL_CONSTRAINT) && !mjDISABLED(mjDSBL_FRICTIONLOSS) &&
+        treenum == 2) {
+      has_capstan = tendonHasActiveCapstan(m, d, i);
+    }
     int has_friction = !mjDISABLED(mjDSBL_CONSTRAINT) && !mjDISABLED(mjDSBL_FRICTIONLOSS) &&
-                       (treenum == 2) && (m->tendon_frictionloss[i] > 0);
+                       (treenum == 2) && (m->tendon_frictionloss[i] > 0 || has_capstan);
     int is_constraint = has_limit || has_friction;
     int is_metric = mj_isMetric(m) && mj_effTendonPossible(m, i);
     if (!is_constraint && !is_metric) {
