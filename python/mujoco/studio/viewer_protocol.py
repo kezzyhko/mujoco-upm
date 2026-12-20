@@ -17,11 +17,11 @@ import abc
 import contextlib
 import copy
 import dataclasses
-import enum
 import logging
 from typing import Any
 
 import mujoco
+from mujoco import mjrf
 from mujoco.studio import batch
 from mujoco.studio import endpoints
 from mujoco.studio import hot_reload
@@ -126,7 +126,6 @@ class Viewer(abc.ABC):
       camera: mujoco.MjvCamera | None = None,
       vis_options: mujoco.MjvOption | None = None,
       perturb: mujoco.MjvPerturb | None = None,
-      render_flags: ux.RenderFlags | None = None,
       extra_geoms: list[mujoco.MjvGeom] | None = None,
   ) -> None:
     """Initializes the Viewer.
@@ -141,9 +140,10 @@ class Viewer(abc.ABC):
       camera: Camera parameters. Internal object is created if None.
       vis_options: Visualization options. Internal object is created if None.
       perturb: Perturbation parameters. Internal object is created if None.
-      render_flags: Render flags. Internal object is created if None.
       extra_geoms: List of extra geoms. Internal list is created if None.
     """
+    self.draw_mode = mjrf.DrawMode.DRAW_MODE_DEFAULT
+    self.render_opts = mjrf.RenderOpts()
     self.config = config
     self._endpoint = endpoint
     self._is_running = True
@@ -170,12 +170,6 @@ class Viewer(abc.ABC):
     self.extra_geoms = extra_geoms or []
     # The simulations of a batched simulation, if the sim side streams them.
     self.batch = batch.Batch()
-    if render_flags is not None:
-      self.render_flags = render_flags
-    else:
-      self.render_flags = ux.RenderFlags()
-      # Initted to match mujoco/src/engine/engine_vis_init.c
-      self.render_flags.flags = [1, 0, 1, 0, 1, 0, 1, 0, 0, 0, 1, 1]
 
     # Plugin infrastructure.
     all_plugins = [self] + list(plugins or [])
@@ -191,8 +185,9 @@ class Viewer(abc.ABC):
     self._hosted_gui_active_event: messages.HostGuiEvent | None = None
     self._hosted_gui_warned_duplicates: set[str] = set()
     if config.hot_reload:
-      # Process-wide; also covers the sim's plugins.
+      # Process-wide; also covers viewers constructed outside the launchers.
       hot_reload.enable(config.hot_reload)
+    hot_reload.register(self.plugins, self)
 
   def close(self) -> None:
     """Closes the viewer, sends an exit event and shuts down the endpoint."""
@@ -446,7 +441,7 @@ class Viewer(abc.ABC):
     }
     by_id = {id(sub.gui): sub for sub in submissions}
 
-    # Wrap callbacks on demand so hot-reloaded plugins stay isolated from hosts.
+    # A panel follows its own hot-reload setting, not its host's.
     def build_one(gui: messages.HostedGui) -> None:
       if self._hosted_gui_active_event is not host_event:
         raise RuntimeError(
@@ -505,6 +500,7 @@ class Viewer(abc.ABC):
     self.data = mujoco.MjData(self.model)
     assert id(self.model) != id(model)
     mujoco.mj_forward(self.model, self.data)
+    mjrf.model_render_opts(self.render_opts, self.model)
 
   @messages.handler(priority=messages.Priority.INTERNAL)
   def _on_model(self, event: messages.ModelEvent) -> None:

@@ -10,20 +10,163 @@ General
 - Enabled Clang IR profile-guided optimization (PGO) for pre-built Windows releases (~6% faster simulation, ~8%
   smaller ``mujoco.dll``).
 
+Engine
+^^^^^^
+- Added support for 0D particle flexes (``dim="0"`` on :ref:`flexcomp<body-flexcomp>` and :ref:`flex<deformable-flex>`),
+  providing sphere-cloud collision with primitives, meshes, SDFs, and other flexes, :math:`O(N)` spatial-hash self- and
+  cross-flex collision (honoring :ref:`margin<flex-contact-margin>` and :ref:`gap<flex-contact-gap>` in 0D
+  self-collision), Mohr--Coulomb contact adhesion via :ref:`adhesion<flex-contact-adhesion>` (in :math:`\text{N/m}^2`,
+  scaled by :math:`\pi r^2` per particle), sphere rendering in classic OpenGL and Filament, MJWarp parity, and the
+  `pour.xml <https://github.com/google-deepmind/mujoco/blob/main/model/flex/pour.xml>`__ and
+  `sand_castle.xml <https://github.com/google-deepmind/mujoco/blob/main/model/flex/sand_castle.xml>`__ example models.
+- Updated the :ref:`PGS solver<soPGS>` to take one plain sweep (:math:`\beta = 0`) after an adaptive Nesterov restart
+  instead of two (previously, resetting the counter to 0 skipped extrapolation for two sweeps), speeding up benchmarked
+  PGS scenes by ~1.8-2.5% in double precision; existing PGS trajectories can change slightly. Also documented PGS
+  Nesterov acceleration and cited `Mazhar et al. (2015) <https://doi.org/10.1145/2735627>`__ (APGD) as related work.
+- Added :ref:`mj_wake` to wake sleeping trees associated with an object (or ``mjOBJ_MODEL``) on the next timestep, or
+  reset their sleep countdown if already awake.
+
 Compiler
 ^^^^^^^^
 - Added :ref:`texture<asset-hfield-texture>` to :ref:`hfield<asset-hfield>` (``mjsHField.texture``), allowing height
   fields to source float32 elevation data directly from 2D :ref:`builtin textures<asset-texture>` before RGB
   colorization and marks, with optional :ref:`nrow<asset-hfield-nrow>` and :ref:`ncol<asset-hfield-ncol>` overrides
   (both at least 2) to evaluate the scalar field directly at a different resolution from the visual texture.
+- Added :ref:`colors<asset-texture-colors>` and :ref:`stops<asset-texture-stops>` (interpolated in Oklab) plus
+  ``mark="contour"`` (:ref:`mjMARK_CONTOUR<mjtMark>`) to procedural :ref:`textures<asset-texture>`
+  (``mjsTexture.colors``, ``mjsTexture.stops``), supporting multi-stop color ramps and iso-value contour lines across
+  2D, cube, and skybox builtins. See
+  `model/texture/ <https://github.com/google-deepmind/mujoco/tree/main/model/texture/>`__ for example models.
+
+  .. image:: https://www.gstatic.com/mujoco/model/texture/cube_ramps.png
+     :align: left
+     :width: 45%
+     :target: https://github.com/google-deepmind/mujoco/blob/main/model/texture/cube_ramps.xml
+
+  .. image:: https://www.gstatic.com/mujoco/model/texture/skybox_sunset.png
+     :align: right
+     :width: 45%
+     :target: https://github.com/google-deepmind/mujoco/blob/main/model/texture/skybox_sunset.xml
+
+  .. container:: custom-clear
+
+     .. raw:: html
+
+        <div style="clear: both;"></div>
+- Added twelve procedural :ref:`texture builtins<asset-texture-builtin>` (``perlin``, ``waves``, ``pyramid``, ``ramp``,
+  ``dome``, ``voronoi``, ``voronoiedge``, ``voronoicell``, ``dunes``, ``brick``, ``craters``, ``uniform``) and shared
+  pattern controls (:ref:`frequency<asset-texture-frequency>`, :ref:`seed<asset-texture-seed>`,
+  :ref:`warp<asset-texture-warp>`, :ref:`clip<asset-texture-clip>`, :ref:`power<asset-texture-power>`,
+  :ref:`levels<asset-texture-levels>`, :ref:`softness<asset-texture-softness>`, :ref:`invert<asset-texture-invert>`,
+  :ref:`params<asset-texture-params>`) on ``mjsTexture``; ``warp``, ``clip``, ``power``, ``levels``, ``softness``, and
+  ``invert`` also apply to existing ``gradient``, ``checker``, and ``flat`` builtins. When exported to
+  ``<hfield texture="...">``, repeating procedural builtins sample inclusively at
+  ``c / (ncol - 1)``, ``r / (nrow - 1)`` (while keeping their 2D textures half-open) so adjacent integer-frequency
+  tiles stitch without edge drift. See
+  `model/texture/ <https://github.com/google-deepmind/mujoco/tree/main/model/texture/>`__ for example models.
+
+  .. image:: https://www.gstatic.com/mujoco/model/texture/procedural_builtins_light.png
+     :width: 98%
+     :align: center
+     :class: only-light
+     :target: https://github.com/google-deepmind/mujoco/blob/main/model/texture/procedural_builtins.xml
+
+  .. image:: https://www.gstatic.com/mujoco/model/texture/procedural_builtins_dark.png
+     :width: 98%
+     :align: center
+     :class: only-dark
+     :target: https://github.com/google-deepmind/mujoco/blob/main/model/texture/procedural_builtins.xml
+
+Rendering
+^^^^^^^^^
+.. admonition:: Breaking API changes
+   :class: attention
+
+   - Replaced the individual rendering options on :ref:`mjrfRenderRequest` (``post_processing``, ``reflections``,
+     ``shadows``, ``skybox``, ``haze``, ``headlight``, ``headlight_color``, and ``headlight_intensity``) with an
+     embedded :ref:`mjrfRenderOpts` struct (``mjrf.RenderRequest.render_opts`` / ``mjrf.RenderOpts`` in Python). This
+     also removes ``mjrf_configureSceneFromModel`` (``Scene.configure_from_model``) and ``mjrf_setSceneMsaa``
+     (``Scene.set_msaa``), as all rendering options are now configured per-request rather than per-scene.
+
+     **Migration:** Replace ``mjrf_configureSceneFromModel`` with :ref:`mjrf_modelRenderOpts`
+     (``mjrf.model_render_opts`` in Python) to initialize ``request.render_opts`` on each :ref:`mjrfRenderRequest`
+     (``mjrf.RenderRequest``). Move per-request option overrides and MSAA settings previously passed to
+     ``mjrf_setSceneMsaa`` onto the corresponding fields of :ref:`mjrfRenderOpts` (for example
+     ``render_opts.antialiasing.msaa_samples``, ``render_opts.shadow.type``, ``render_opts.headlight.enable``, and
+     ``render_opts.headlight.intensity``).
+
+   - Renamed the unused ``mjVIS_SDFITER`` visualization flag to :ref:`mjVIS_SDF<mjtVisFlag>` (preserving the
+     ``mjtVisFlag`` slot; hidden in Simulate) and updated its :ref:`mjVISSTRING` label.
+
+     **Migration:** Rename as follows:
+     |br| ``mjVIS_SDFITER`` → :ref:`mjVIS_SDF<mjtVisFlag>`
+     |br| ``"SDF iters"`` → ``"SDF"``
+
+- Added ``pbr_cube``, ``pbr_cube_transparent``, and ``pbr_cube_reflect`` Filament materials so scalar PBR
+  (:ref:`metallic<asset-material-metallic>`, :ref:`roughness<asset-material-roughness>`) works with ``type="cube"``
+  base-color textures instead of silently dropping the cubemap texture.
+
+Studio
+^^^^^^
+- Unified INI settings persistence across C++ Studio and Python ``studio_app``, adding ``--ini_path`` and
+  ``--default_ini_path`` CLI flags (and matching ``App::Config``, ``LauncherConfig``, and ``studio_app.Config`` fields)
+  and renaming the default user config file from ``~/.mujoco.ini`` to ``~/.mujoco_studio.ini``. Passing an empty
+  ``ini_path`` now disables user-file reads and writes in both apps, ``default_ini_path`` provides a read-only fallback
+  layout loaded when no user file exists or after **View → Reset Config**, and both apps share window layout, theme,
+  thread count, plugin visibility, and collapsing-header state.
+
+  **Migration:** Move ``~/.mujoco.ini`` to ``~/.mujoco_studio.ini`` to carry over an existing saved Studio layout and
+  theme.
+- Added textured SDF cross-section visualization to Studio (toggled via ``SDF`` in Visualization Flags, with axis,
+  plane position, and opacity controls in the Visualization panel), supporting both ``mjGEOM_SDF`` geoms and
+  octree-compiled meshes, and added ``sdf_axis``, ``sdf_position``, and ``sdf_opacity`` to :ref:`mjvOption`.
+
+System Identification
+^^^^^^^^^^^^^^^^^^^^^
+
+.. admonition:: Breaking API changes
+   :class: attention
+
+   - ``mujoco.sysid`` body-inertia helpers now raise ``ValueError`` when
+     :ref:`inertiafromgeom<compiler-inertiafromgeom>` is ``"true"`` instead of silently switching the caller's spec
+     to ``"auto"``, and ``body_inertia_param`` raises ``ValueError`` when applying its nominal parameter does not match
+     the compiled model (for example, scaled frames or posed ``<inertial>`` frames with ``InertiaType.Pseudo``).
+
+     **Migration:** Set ``inertiafromgeom="auto"`` (or ``"false"`` with an explicit ``<inertial>``) when identifying
+     body inertia.
+
+   - Changed the default ``target`` in ``mujoco.sysid.SignalTransform.gain`` and ``mujoco.sysid.SignalTransform.bias``
+     from ``"both"`` to ``"predicted"``.
+
+     **Migration:** Pass ``target="both"`` explicitly to preserve the previous behavior.
+
+- Fixed ``mujoco.sysid.apply_param_modifiers_spec`` mutating the caller's ``MjSpec`` in place and
+  ``mujoco.sysid.save_results`` writing the initial spec instead of the identified parameters.
+- Fixed ``mujoco.sysid.SignalTransform`` aligning signals and ``sensor_weights`` by index instead of by sensor name.
+- Fixed ``mujoco.sysid.calculate_intervals`` on ill-conditioned, rank-deficient, zero-residual, and low-DOF problems;
+  previously, it could return inaccurate or negative covariance and ``NaN`` confidence intervals.
+- Fixed ``mujoco.sysid.optimize`` ignoring ``verbose`` for backend output and falsely warning that parameters with
+  infinite bounds start at a bound. It now raises ``ValueError`` on a non-finite initial residual (previously,
+  ``optimizer="mujoco"`` ran on silently), and ``optimizer="mujoco"`` now also returns ``fun`` and a 1-D ``grad``
+  (previously ``(n, 1)``).
 
 Bug fixes
 ^^^^^^^^^
-- Fixed ``mujoco.sysid.apply_param_modifiers_spec`` mutating the caller's ``MjSpec`` in place and
-  ``mujoco.sysid.save_results`` writing the initial spec instead of the identified parameters.
+- Fixed precision loss in capsule--capsule and sphere--capsule collisions under large common translations in MuJoCo
+  (especially ``mjUSESINGLE``) and MuJoCo Warp. Previously, closest points and segment endpoints were constructed in
+  world coordinates, which could round away small gaps or overlaps and flip contact detection; closest points are now
+  solved in centered local coordinates (`mujoco_warp#2169 <https://github.com/google-deepmind/mujoco_warp/pull/2169>`__,
+  thanks to :github:user:`M-Colley`).
+- Fixed :ref:`mj_camlight` freezing ``trackcom`` and ``targetbodycom`` cameras and lights on or targeting static bodies
+  when sleep is enabled (and updated their sleep state tracking, also in MuJoCo Warp).
 - Stopped mapping ``newton:contactAdhesion`` (a distance) to and from :ref:`geom/adhesion<body-geom-adhesion>` (a
   force) in the OpenUSD decoder and exporter; previously, authored values were copied directly despite incompatible
   units (:issue:`3472`, reported by :github:user:`andrewkaufman`).
+- Fixed an ``ImportError`` when importing ``mujoco.rendering.filament.renderer`` on Python 3.11. Previously, the module
+  imported ``collections.abc.Buffer``, which only exists in Python 3.12 and later (:issue:`3726`, reported by
+  :github:user:`wpumacay`). Based on a fix by :github:user:`guptaishaan`.
+- Fixed contact subsampling for heightfield and flex pairs exceeding 50 contacts (``mjMAXCONPAIR``). Previously,
+  floating-point rounding noise on flat contact patches could flip selected contacts under sub-nanometer perturbations.
 
 Version 4.2.0 (December 16, 2026)
 ---------------------------------
@@ -1676,7 +1819,7 @@ Filament Rendering
 
    35. :commit:`e71e9f6db` Removed the ``filament.msaa.enabled`` custom flag; multi-sample anti-aliasing is now
        controlled by :ref:`visual/quality/offsamples<visual-quality-offsamples>` (``<= 1`` disables MSAA) and can be
-       changed at runtime with :ref:`mjrf_setSceneMsaa`.
+       changed at runtime with ``mjrf_setSceneMsaa``.
 
    36. :commit:`6c2137fe0` Removed ``mjrf_DEBUG_drawImguiEditor`` from the public API; the ImGui scene editor is an
        internal debugging aid for MuJoCo Studio.

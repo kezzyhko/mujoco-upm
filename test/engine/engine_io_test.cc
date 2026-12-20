@@ -2518,7 +2518,7 @@ TEST_F(ValidateReferencesTest, LocalIndices) {
   int vertnum = model->flex_vertnum[0];
   EXPECT_INVALID(flex_condim[0], 2, "flex_condim");
   EXPECT_INVALID(flex_condim[0], 0, "flex_condim");
-  EXPECT_INVALID(flex_dim[0], 0, "flex_dim");
+  EXPECT_INVALID(flex_dim[0], -1, "flex_dim");
   EXPECT_INVALID(flex_dim[0], 4, "flex_dim");
   EXPECT_INVALID(flex_interp[0], 3, "Invalid model");
   EXPECT_INVALID(flex_elem[0], vertnum, "flex_elem");
@@ -3325,6 +3325,103 @@ TEST_F(EngineIoTest, CapstanMjbRoundTripAfterZeroing) {
   model->wrap_capstan[3] = 0;  // zero site bend
   model->wrap_capstan[4] = 0;  // zero remaining sphere bend
   check_roundtrip(0);
+}
+
+TEST_F(EngineIoTest, FlexDim0SaveLoadAndValidate) {
+  static constexpr char kXml[] = R"(
+  <mujoco>
+    <worldbody>
+      <geom type="plane" size="1 1 0.01"/>
+      <flexcomp name="pts" type="grid" dim="0" count="2 2 2"
+                spacing="0.03 0.03 0.03" radius="0.01" pos="0 0 0.1"/>
+    </worldbody>
+  </mujoco>
+  )";
+  std::array<char, 1024> error;
+  MjModelPtr model = LoadModelFromString(kXml, error.data(), error.size());
+  ASSERT_THAT(model.get(), NotNull()) << error.data();
+  ASSERT_THAT(mj_validateReferences(model.get()), IsNull());
+  EXPECT_EQ(model->nflex, 1);
+  EXPECT_EQ(model->flex_dim[0], 0);
+  EXPECT_EQ(model->flex_edgenum[0], 0);
+  EXPECT_EQ(model->flex_shellnum[0], 0);
+  EXPECT_EQ(model->flex_elemedgeadr[0], -1);
+
+  // Binary MJB save/load round-trip.
+  std::vector<char> mjb(mj_sizeModel(model.get()));
+  mj_saveModel(model.get(), nullptr, mjb.data(), mjb.size());
+  MjModelPtr loaded(mj_loadModelBuffer(mjb.data(), mjb.size()));
+  ASSERT_THAT(loaded.get(), NotNull());
+  EXPECT_THAT(mj_validateReferences(loaded.get()), IsNull());
+  EXPECT_EQ(loaded->flex_dim[0], 0);
+  EXPECT_EQ(loaded->flex_elemnum[0], 8);
+
+  // Invalid mutations on a dim=0 flex are rejected.
+  loaded->flex_shellnum[0] = 1;
+  EXPECT_THAT(mj_validateReferences(loaded.get()), HasSubstr("dim=0"));
+  loaded->flex_shellnum[0] = 0;
+
+  loaded->flex_interp[0] = 1;
+  EXPECT_THAT(mj_validateReferences(loaded.get()), HasSubstr("Invalid model:"));
+  loaded->flex_interp[0] = 0;
+
+  EXPECT_THAT(mj_validateReferences(loaded.get()), IsNull());
+}
+
+TEST_F(EngineIoTest, FlexDim0ViscositySaveLoadAndValidate) {
+  static constexpr char kXml[] = R"(
+  <mujoco>
+    <worldbody>
+      <flexcomp name="pts" type="grid" dim="0" count="2 2 2"
+                spacing="0.03 0.03 0.03" radius="0.01" pos="0 0 0.1"/>
+      <flexcomp name="sheet" type="grid" dim="2" count="2 2 1"
+                spacing="0.05 0.05 0.05" radius="0.005" pos="0.5 0 0.1"/>
+    </worldbody>
+  </mujoco>
+  )";
+  std::array<char, 1024> error;
+  mjSpec* spec = mj_parseXMLString(kXml, nullptr, error.data(), error.size());
+  ASSERT_THAT(spec, NotNull()) << error.data();
+  mjsFlex* flex = mjs_asFlex(mjs_findElement(spec, mjOBJ_FLEX, "pts"));
+  ASSERT_THAT(flex, NotNull());
+  flex->viscosity = 0.35;
+  MjModelPtr model(mj_compile(spec, nullptr));
+  mj_deleteSpec(spec);
+  ASSERT_THAT(model.get(), NotNull());
+  ASSERT_THAT(mj_validateReferences(model.get()), IsNull());
+  EXPECT_MJTNUM_EQ(model->flex_viscosity[0], 0.35);
+  EXPECT_MJTNUM_EQ(model->flex_viscosity[1], 0.0);
+
+  // Binary MJB save/load round-trip.
+  std::vector<char> mjb(mj_sizeModel(model.get()));
+  mj_saveModel(model.get(), nullptr, mjb.data(), mjb.size());
+  MjModelPtr loaded(mj_loadModelBuffer(mjb.data(), mjb.size()));
+  ASSERT_THAT(loaded.get(), NotNull());
+  EXPECT_THAT(mj_validateReferences(loaded.get()), IsNull());
+  EXPECT_MJTNUM_EQ(loaded->flex_viscosity[0], 0.35);
+  EXPECT_MJTNUM_EQ(loaded->flex_viscosity[1], 0.0);
+
+  // Negative and non-finite viscosity are rejected.
+  for (mjtNum bad : {mjtNum{-0.1}, std::numeric_limits<mjtNum>::quiet_NaN(),
+                     std::numeric_limits<mjtNum>::infinity(),
+                     -std::numeric_limits<mjtNum>::infinity()}) {
+    loaded->flex_viscosity[0] = bad;
+    EXPECT_THAT(mj_validateReferences(loaded.get()),
+                HasSubstr("flex_viscosity"));
+  }
+  loaded->flex_viscosity[0] = 0.35;
+
+  // Nonzero viscosity on rigid dim=0 flex is rejected.
+  loaded->flex_rigid[0] = 1;
+  EXPECT_THAT(mj_validateReferences(loaded.get()), HasSubstr("flex_viscosity"));
+  loaded->flex_rigid[0] = 0;
+
+  // Nonzero viscosity on dim!=0 flex is rejected.
+  loaded->flex_viscosity[1] = 0.2;
+  EXPECT_THAT(mj_validateReferences(loaded.get()), HasSubstr("flex_viscosity"));
+  loaded->flex_viscosity[1] = 0.0;
+
+  EXPECT_THAT(mj_validateReferences(loaded.get()), IsNull());
 }
 
 }  // namespace

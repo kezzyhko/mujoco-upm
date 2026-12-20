@@ -2214,6 +2214,24 @@ struct MjvOption {
   emscripten::val offset() const {
     return emscripten::val(emscripten::typed_memory_view(3, ptr_->offset));
   }
+  int sdf_axis() const {
+    return ptr_->sdf_axis;
+  }
+  void set_sdf_axis(int value) {
+    ptr_->sdf_axis = value;
+  }
+  float sdf_position() const {
+    return ptr_->sdf_position;
+  }
+  void set_sdf_position(float value) {
+    ptr_->sdf_position = value;
+  }
+  float sdf_opacity() const {
+    return ptr_->sdf_opacity;
+  }
+  void set_sdf_opacity(float value) {
+    ptr_->sdf_opacity = value;
+  }
 
  private:
   mjvOption* ptr_;
@@ -2700,6 +2718,12 @@ struct MjsFlex {
   }
   void set_damping(double value) {
     ptr_->damping = value;
+  }
+  double viscosity() const {
+    return ptr_->viscosity;
+  }
+  void set_viscosity(double value) {
+    ptr_->viscosity = value;
   }
   double thickness() const {
     return ptr_->thickness;
@@ -3594,6 +3618,12 @@ struct MjsTexture {
   emscripten::val rgb2() const {
     return emscripten::val(emscripten::typed_memory_view(3, ptr_->rgb2));
   }
+  mjDoubleVec &colors() const {
+    return *(ptr_->colors);
+  }
+  mjDoubleVec &stops() const {
+    return *(ptr_->stops);
+  }
   emscripten::val markrgb() const {
     return emscripten::val(emscripten::typed_memory_view(3, ptr_->markrgb));
   }
@@ -3602,6 +3632,51 @@ struct MjsTexture {
   }
   void set_random(double value) {
     ptr_->random = value;
+  }
+  emscripten::val frequency() const {
+    return emscripten::val(emscripten::typed_memory_view(2, ptr_->frequency));
+  }
+  int seed() const {
+    return ptr_->seed;
+  }
+  void set_seed(int value) {
+    ptr_->seed = value;
+  }
+  double warp() const {
+    return ptr_->warp;
+  }
+  void set_warp(double value) {
+    ptr_->warp = value;
+  }
+  emscripten::val clip() const {
+    return emscripten::val(emscripten::typed_memory_view(2, ptr_->clip));
+  }
+  double power() const {
+    return ptr_->power;
+  }
+  void set_power(double value) {
+    ptr_->power = value;
+  }
+  int levels() const {
+    return ptr_->levels;
+  }
+  void set_levels(int value) {
+    ptr_->levels = value;
+  }
+  double softness() const {
+    return ptr_->softness;
+  }
+  void set_softness(double value) {
+    ptr_->softness = value;
+  }
+  mjtBool invert() const {
+    return ptr_->invert;
+  }
+  void set_invert(mjtBool value) {
+    ptr_->invert = value;
+  }
+  mjDoubleVec &params() const {
+    return *(ptr_->params);
   }
   int height() const {
     return ptr_->height;
@@ -5267,6 +5342,9 @@ struct MjModel {
   }
   emscripten::val flex_damping() const {
     return emscripten::val(emscripten::typed_memory_view(ptr_->nflex, ptr_->flex_damping));
+  }
+  emscripten::val flex_viscosity() const {
+    return emscripten::val(emscripten::typed_memory_view(ptr_->nflex, ptr_->flex_viscosity));
   }
   emscripten::val flex_yield() const {
     return emscripten::val(emscripten::typed_memory_view(ptr_->nflex * 2, ptr_->flex_yield));
@@ -7124,6 +7202,12 @@ struct MjData {
   void set_nefmconK(int value) {
     ptr_->nefmconK = value;
   }
+  int nefmvisc() const {
+    return ptr_->nefmvisc;
+  }
+  void set_nefmvisc(int value) {
+    ptr_->nefmvisc = value;
+  }
   int nefmT() const {
     return ptr_->nefmT;
   }
@@ -7757,6 +7841,12 @@ struct MjData {
   }
   emscripten::val efm_conK() const {
     return emscripten::val(emscripten::typed_memory_view(ptr_->nefmconK, ptr_->efm_conK));
+  }
+  emscripten::val efm_visc_ind() const {
+    return emscripten::val(emscripten::typed_memory_view(ptr_->nefmvisc, ptr_->efm_visc_ind));
+  }
+  emscripten::val efm_visc_val() const {
+    return emscripten::val(emscripten::typed_memory_view(ptr_->nefmvisc, ptr_->efm_visc_val));
   }
   emscripten::val efm_L() const {
     return emscripten::val(emscripten::typed_memory_view(ptr_->nefmL, ptr_->efm_L));

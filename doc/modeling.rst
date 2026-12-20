@@ -1810,8 +1810,9 @@ specifies everything needed at runtime, but is difficult to design at modeling t
 further introduced the element :ref:`flexcomp<body-flexcomp>` which automates the creation of the low-level flex.
 
 A flex is a collection of MuJoCo bodies that are connected with massless stretchable elements. These elements can be
-capsules (1D flex), triangles (2D flex), or tetrahedra (3D flex). In all cases we allow a radius, which makes the
-elements smooth and also volumetric in 1D and 2D. The primitive elements are illustrated below:
+spheres (0D particle flex), capsules (1D flex), triangles (2D flex), or tetrahedra (3D flex). In all cases we allow a
+radius, which makes the elements smooth and also volumetric in 0D, 1D and 2D. The primitive elements are illustrated
+below:
 
 .. image:: images/modeling/flexelem.png
    :width: 600px
@@ -1841,6 +1842,37 @@ coupling of deformation modes (e.g. shear and volumetric) is averaged in a singl
 instead to specify shear and volumetric stiffnesses separately using the `Poisson's ratio
 <https://en.wikipedia.org/wiki/Poisson%27s_ratio>`__ of the material. For more details, see the `Saint Venant-Kirchhoff
 <https://en.wikipedia.org/wiki/Hyperelastic_material#Saint_Venant%E2%80%93Kirchhoff_model>`__ hyperelastic model.
+
+.. _CParticles:
+
+**Particles**.
+
+A 0D flex (``dim="0"`` on :ref:`flexcomp<body-flexcomp>` or :ref:`flex<deformable-flex>`) models an edgeless cloud of
+spherical particles with positive :ref:`radius<body-flexcomp-radius>` (as in `pour.xml
+<https://github.com/google-deepmind/mujoco/blob/main/model/flex/pour.xml>`__). Each unpinned particle is compiled as a
+body with 3 translational slide joints (no rotational DOFs), and the total :ref:`mass<body-flexcomp-mass>` is split
+evenly across particles. Because free particles do not rotate, torsional and rolling friction components
+(``condim="4"`` / ``condim="6"``) have no rotational DOFs to couple into on particle-particle contacts; use
+``condim="3"`` for sliding friction, or :ref:`replicate<replicate>` with free bodies when individual grain spin and
+rolling resistance are important.
+
+Unlike higher-dimensional flexes, 0D particles have no mesh adjacency, so self-collision honors both
+:ref:`margin<flex-contact-margin>` and :ref:`gap<flex-contact-gap>` (matching cross-flex and geom contacts). Setting
+:ref:`adhesion<flex-contact-adhesion>` (in :math:`\text{N/m}^2`) adds a per-particle contact adhesive force of
+:math:`\text{adhesion} \cdot \pi r^2` (in N) through MuJoCo's translated friction cone (Mohr--Coulomb cohesion, matching
+:ref:`geom/adhesion<body-geom-adhesion>` priority and summation rules, as in `sand_castle.xml
+<https://github.com/google-deepmind/mujoco/blob/main/model/flex/sand_castle.xml>`__); in-gap adhesive pairs remain
+active as normal-only (``condim="1"``) tensile bridges. Because bulk cohesive stress scales with :math:`\rho g H`
+independently of grain radius :math:`r`, values around :math:`\rho g H` hold a cohesive mound of height :math:`H`.
+``selfcollide="auto"`` uses an :math:`O(N)` uniform spatial hash for both self- and cross-flex 0D
+collisions. Setting ``rigid="true"`` binds all particles to a single parent body as a rigid sphere-cloud collider.
+Because 0D flexes have no edges or continua, interpolated :ref:`dof<body-flexcomp-dof>`,
+:ref:`elasticity<flex-elasticity>`, :ref:`edge<flex-edge>` stiffness/damping/equality, ``yield``, ``pingrid`` /
+``pingridrange``, ``<equality><flex>``, and non-identity ``element`` indices (``elem[i] != i``) are rejected at compile
+time. For 0D flexes created via :el:`flexcomp`, :ref:`inertiabox<body-flexcomp-inertiabox>` defaults to ``radius``
+unless explicitly specified, so MuJoCo's ambient medium fluid model (:ref:`option/density<option-density>`,
+:ref:`option/viscosity<option-viscosity>`, :ref:`option/wind<option-wind>`) applies drag using the particle diameter
+``2 * radius`` (matching Stokes drag :math:`-6\pi r \mu v`).
 
 .. _CRod:
 
@@ -2613,12 +2645,14 @@ Deformables
    ``Euler`` integrates it explicitly and needs sub-millisecond timesteps; with ``discrete``, ``1–4 ms`` is typical.
    ``Newton`` (the default) uses direct Cholesky factorization for both the unconstrained smooth solve
    (``qacc_smooth``) and the constraint solve, making it the best choice under ``discrete`` for stiff rods, shells,
-   cloth, articulated or interpolated flexes, and :ref:`ipc <option-flag-ipc>` contact -- typically with
+   moderate cloth, articulated or interpolated flexes, and most :ref:`ipc <option-flag-ipc>` contact -- typically with
    :at:`tolerance` ``1e-6``. Prefer ``CG`` (which uses iterative matrix-free / block-SGS preconditioned CG for both
-   the smooth and constraint solves, typically with :at:`tolerance` ``1e-5``--``1e-6``) in two cases: multi-cell
-   ``equality="strain"`` grids (whose dense per-cell constraint blocks cause heavy Cholesky fill-in) and large but
-   relatively soft 3D tetrahedral meshes (where ``CG`` converges in a few cheap iterative sweeps without paying for 3D
-   Cholesky fill-in). ``PGS`` and :at:`noslip_iterations` are not supported with flex; see
+   the smooth and constraint solves, typically with :at:`tolerance` ``1e-5``--``1e-6``) in three cases: multi-cell
+   ``equality="strain"`` grids (whose dense per-cell constraint blocks cause heavy Cholesky fill-in), large but
+   relatively soft 3D tetrahedral meshes, and large, high-fill-in 2D cloth (including :ref:`ipc <option-flag-ipc>`
+   cloth, raising :at:`iterations` as needed -- e.g. ``200``--``500`` -- when ``solver_niter`` stays below the cap),
+   where ``CG`` avoids Cholesky fill-in without needing tight force-gradient convergence. ``PGS`` and
+   :at:`noslip_iterations` are not supported with flex; see
    :ref:`Integrators <geIntegrators>` for current limitations.
 
 **Stiffness and damping** (:ref:`elasticity <flex-elasticity>`, :ref:`edge <flexcomp-edge-equality>`):

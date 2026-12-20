@@ -17,13 +17,14 @@ Matches MuJoCo C engine_ipc.c / engine_ipc.h.
 """
 
 import dataclasses
-from typing import Optional
+from typing import Literal, Optional
 
 import warp as wp
 
 from mujoco.mjx.third_party.mujoco_warp._src import derivative
 from mujoco.mjx.third_party.mujoco_warp._src import forward
 from mujoco.mjx.third_party.mujoco_warp._src import math
+from mujoco.mjx.third_party.mujoco_warp._src import passive
 from mujoco.mjx.third_party.mujoco_warp._src import sensor
 from mujoco.mjx.third_party.mujoco_warp._src import smooth
 from mujoco.mjx.third_party.mujoco_warp._src import solver
@@ -31,6 +32,7 @@ from mujoco.mjx.third_party.mujoco_warp._src.collision_continuous import FlexPai
 from mujoco.mjx.third_party.mujoco_warp._src.collision_continuous import eval_pair_gap
 from mujoco.mjx.third_party.mujoco_warp._src.collision_continuous import ipc_advance
 from mujoco.mjx.third_party.mujoco_warp._src.collision_continuous import ipc_discover_candidates
+from mujoco.mjx.third_party.mujoco_warp._src.collision_continuous import ipc_flex_active
 from mujoco.mjx.third_party.mujoco_warp._src.collision_continuous import ipc_init_geom_features_kernel
 from mujoco.mjx.third_party.mujoco_warp._src.collision_continuous import ipc_update_geom_features
 from mujoco.mjx.third_party.mujoco_warp._src.collision_continuous import pair_vert_range
@@ -43,6 +45,7 @@ from mujoco.mjx.third_party.mujoco_warp._src.types import DisableBit
 from mujoco.mjx.third_party.mujoco_warp._src.types import EnableBit
 from mujoco.mjx.third_party.mujoco_warp._src.types import IntegratorType
 from mujoco.mjx.third_party.mujoco_warp._src.types import JointType
+from mujoco.mjx.third_party.mujoco_warp._src.types import MJ_MAXVAL
 from mujoco.mjx.third_party.mujoco_warp._src.types import Model
 from mujoco.mjx.third_party.mujoco_warp._src.types import OverflowType
 from mujoco.mjx.third_party.mujoco_warp._src.types import SolverContext
@@ -81,6 +84,8 @@ class IpcWorkspace:
   ddw: wp.array2d  # (nworld, nv) float
   da: wp.array2d  # (nworld, nv) float
   M_da: wp.array2d  # (nworld, nv) float
+  merit_qacc0: wp.array2d  # (nworld, nv) float
+  merit_Ma0: wp.array2d  # (nworld, nv) float
   wn: wp.array2d  # (nworld, nv) float
 
   xold: wp.array2d  # (nworld, nfv) vec3
@@ -212,9 +217,14 @@ class IpcWorkspace:
   solver_ctx: SolverContext
 
 
+def is_ipc(m: Model) -> bool:
+  """Returns True if IPC flex contact mode is active (per-flex flex_ipc or global EnableBit.IPC)."""
+  return bool((m.opt.enableflags & EnableBit.IPC) or m.has_flex_ipc)
+
+
 def ipc_skip_constraint(m: Model) -> bool:
   """Returns True if the constraint stage should be skipped during forward dynamics."""
-  return bool((m.opt.enableflags & EnableBit.IPC) and m.opt.integrator == IntegratorType.DISCRETE and m.has_2d_flex)
+  return bool(is_ipc(m) and m.opt.integrator == IntegratorType.DISCRETE and m.has_2d_flex)
 
 
 @wp.func
@@ -580,6 +590,7 @@ def _ipc_count_body_verts_kernel(
 @wp.kernel
 def _ipc_init_verts_and_bodies_kernel(
   # Model:
+  opt_enableflags: int,
   body_jntnum: wp.array[int],
   body_jntadr: wp.array[int],
   body_dofadr: wp.array[int],
@@ -587,6 +598,7 @@ def _ipc_init_verts_and_bodies_kernel(
   body_subtreemass: wp.array2d[float],
   jnt_type: wp.array[int],
   dof_armature: wp.array2d[float],
+  flex_ipc: wp.array[bool],
   flex_dim: wp.array[int],
   flex_vertbodyid: wp.array[int],
   flex_vert: wp.array[wp.vec3],
@@ -609,7 +621,7 @@ def _ipc_init_verts_and_bodies_kernel(
   vg = wp.tid()
   f = flex_vertflexid[vg]
   bid = flex_vertbodyid[vg]
-  if flex_dim[f] != 2 or bid < 0:
+  if not ipc_flex_active(opt_enableflags, flex_ipc, flex_dim, f) or bid < 0:
     dofadr_out[vg] = -1
     fidx_out[vg] = -1
     for w in range(mass_out.shape[0]):
@@ -684,12 +696,14 @@ def _ipc_init_pins_kernel(warn_overflow: int):
   @wp.kernel(module="unique", enable_backward=False)
   def kernel(
     # Model:
+    opt_enableflags: int,
     body_parentid: wp.array[int],
     body_jntnum: wp.array[int],
     body_jntadr: wp.array[int],
     body_treeid: wp.array[int],
     jnt_type: wp.array[int],
     jnt_dofadr: wp.array[int],
+    flex_ipc: wp.array[bool],
     flex_dim: wp.array[int],
     flex_vertflexid: wp.array[int],
     # In:
@@ -711,7 +725,7 @@ def _ipc_init_pins_kernel(warn_overflow: int):
     """Extracts CSR slide joint chains for pinned 2D flex vertices on articulated bodies."""
     vg = wp.tid()
     f = flex_vertflexid[vg]
-    if flex_dim[f] != 2 or fidx[vg] >= 0:
+    if not ipc_flex_active(opt_enableflags, flex_ipc, flex_dim, f) or fidx[vg] >= 0:
       return
     b = pbody[vg]
     if b <= 0:
@@ -816,6 +830,8 @@ def _ipc_init_fric_meta_kernel(
 @wp.kernel
 def _ipc_init_edge_elem_kernel(
   # Model:
+  opt_enableflags: int,
+  flex_ipc: wp.array[bool],
   flex_dim: wp.array[int],
   flex_edgeadr: wp.array[int],
   flex_elemadr: wp.array[int],
@@ -828,7 +844,7 @@ def _ipc_init_edge_elem_kernel(
   """Records the minimum-index incident 2D flex triangle owning each flex edge."""
   elemid = wp.tid()
   f = flex_elemflexid[elemid]
-  if flex_dim[f] != 2:
+  if not ipc_flex_active(opt_enableflags, flex_ipc, flex_dim, f):
     return
   ee_adr = flex_elemedgeadr[f]
   if ee_adr < 0 or flex_elemedge.shape[0] == 0:
@@ -862,6 +878,7 @@ def _ipc_init_topology(m: Model, d: Data, ws: IpcWorkspace):
     _ipc_init_verts_and_bodies_kernel,
     dim=m.nflexvert,
     inputs=[
+      m.opt.enableflags,
       m.body_jntnum,
       m.body_jntadr,
       m.body_dofadr,
@@ -869,6 +886,7 @@ def _ipc_init_topology(m: Model, d: Data, ws: IpcWorkspace):
       m.body_subtreemass,
       m.jnt_type,
       m.dof_armature,
+      m.flex_ipc,
       m.flex_dim,
       m.flex_vertbodyid,
       m.flex_vert,
@@ -905,12 +923,14 @@ def _ipc_init_topology(m: Model, d: Data, ws: IpcWorkspace):
     _ipc_init_pins_kernel(int(m.opt.warn_overflow)),
     dim=m.nflexvert,
     inputs=[
+      m.opt.enableflags,
       m.body_parentid,
       m.body_jntnum,
       m.body_jntadr,
       m.body_treeid,
       m.jnt_type,
       m.jnt_dofadr,
+      m.flex_ipc,
       m.flex_dim,
       m.flex_vertflexid,
       ws.fidx,
@@ -987,6 +1007,8 @@ def _ipc_init_topology(m: Model, d: Data, ws: IpcWorkspace):
       _ipc_init_edge_elem_kernel,
       dim=m.nflexelem,
       inputs=[
+        m.opt.enableflags,
+        m.flex_ipc,
         m.flex_dim,
         m.flex_edgeadr,
         m.flex_elemadr,
@@ -1056,8 +1078,12 @@ def _get_ipc_workspace(m: Model, d: Data) -> IpcWorkspace:
     wfree=vec_nv(),
     wtil=vec_nv(),
     ddw=vec_nv(),
-    da=vec_nv(),
+    # zero-initialized (and zeroed on skipped worlds) because eff_mul_m takes a bool skip mask,
+    # whereas world_done and ls_done are int arrays
+    da=wp.zeros((d.nworld, nv), dtype=float, device=d.qacc.device),
     M_da=vec_nv(),
+    merit_qacc0=wp.zeros((d.nworld, nv), dtype=float, device=d.qacc.device),
+    merit_Ma0=wp.zeros((d.nworld, nv), dtype=float, device=d.qacc.device),
     wn=vec_nv(),
     xold=vec3_nfv(),
     x=vec3_nfv(),
@@ -2423,6 +2449,41 @@ def _ipc_init_step_kernel(
 
 
 @wp.kernel
+def _ipc_check_init_bad_kernel(
+  # Model:
+  nv: int,
+  # Data in:
+  qacc_smooth_in: wp.array2d[float],
+  # In:
+  nfv: int,
+  own: wp.array[bool],
+  fidx: wp.array[int],
+  pin_has_chain: wp.array[bool],
+  wtil: wp.array2d[float],
+  xtil: wp.array2d[wp.vec3],
+  # Data out:
+  overflow_out: wp.array[int],
+  # Out:
+  world_done_out: wp.array[int],
+):
+  """Aborts worlds with bad or non-finite free-flight predictors before broadphase."""
+  worldid, tid = wp.tid()
+  bad = False
+  if tid < nv and own[tid]:
+    qa = qacc_smooth_in[worldid, tid]
+    wt = wtil[worldid, tid]
+    if not wp.isfinite(qa) or wp.abs(qa) > MJ_MAXVAL or not wp.isfinite(wt) or wp.abs(wt) > MJ_MAXVAL:
+      bad = True
+  if tid < nfv and (fidx[tid] >= 0 or pin_has_chain[tid]):
+    xt = xtil[worldid, tid]
+    if not (wp.isfinite(xt[0]) and wp.isfinite(xt[1]) and wp.isfinite(xt[2])):
+      bad = True
+  if bad:
+    world_done_out[worldid] = 2
+    wp.atomic_or(overflow_out, worldid, int(OverflowType.BADQACC))  # kernel_analyzer: ignore[atomic]
+
+
+@wp.kernel
 def _ipc_free_flight_init_wx_kernel(
   # Model:
   nv: int,
@@ -2431,14 +2492,21 @@ def _ipc_free_flight_init_wx_kernel(
   isflexdof: wp.array[bool],
   fidx: wp.array[int],
   init_ncand: wp.array[int],
+  world_done: wp.array[int],
   wtil: wp.array2d[float],
   xtil: wp.array2d[wp.vec3],
+  # Data out:
+  flexvert_lambda_out: wp.array2d[float],
   # Out:
   w_out: wp.array2d[float],
   x_out: wp.array2d[wp.vec3],
 ):
   worldid, tid = wp.tid()
-  if init_ncand[worldid] != 0:
+  if world_done[worldid] == 2:
+    if tid < nfv:
+      flexvert_lambda_out[worldid, tid] = 0.0
+    return
+  if world_done[worldid] != 0 or init_ncand[worldid] != 0:
     return
   if tid < nv and isflexdof[tid]:
     w_out[worldid, tid] = wtil[worldid, tid]
@@ -2613,6 +2681,11 @@ def _ipc_check_convergence_kernel(
 
 @wp.kernel
 def _ipc_clear_flexvert_lambda_kernel(
+  # Model:
+  opt_enableflags: int,
+  flex_ipc: wp.array[bool],
+  flex_dim: wp.array[int],
+  flex_vertflexid: wp.array[int],
   # In:
   world_done: wp.array[int],
   # Data out:
@@ -2622,6 +2695,8 @@ def _ipc_clear_flexvert_lambda_kernel(
 ):
   worldid, v = wp.tid()
   if world_done[worldid] != 0:
+    return
+  if not ipc_flex_active(opt_enableflags, flex_ipc, flex_dim, flex_vertflexid[v]):
     return
   flexvert_lambda_out[worldid, v] = 0.0
   vert_loaded_out[worldid, v] = 0
@@ -2802,6 +2877,7 @@ def _ipc_tangent_da_kernel(
 ):
   worldid, dofid = wp.tid()
   if skip_world[worldid] != 0:
+    da_out[worldid, dofid] = 0.0
     return
   h = timestep[worldid % timestep.shape[0]]
   if own[dofid]:
@@ -2840,6 +2916,61 @@ def _ipc_eval_gauss_energy_kernel(
   val_sum = wp.tile_reduce(wp.add, val_tile)
   if tid == 0:
     merit_energy_out[worldid] = val_sum[0]
+
+
+@wp.kernel
+def _ipc_anchor_qacc_kernel(
+  # Data in:
+  qvel_in: wp.array2d[float],
+  qacc_smooth_in: wp.array2d[float],
+  # In:
+  own: wp.array[bool],
+  timestep: wp.array[float],
+  w: wp.array2d[float],
+  skip_world: wp.array[int],
+  # Out:
+  qacc0_out: wp.array2d[float],
+):
+  worldid, dofid = wp.tid()
+  if skip_world[worldid] != 0:
+    qacc0_out[worldid, dofid] = 0.0
+    return
+  h = timestep[worldid % timestep.shape[0]]
+  if own[dofid]:
+    qacc0_out[worldid, dofid] = (w[worldid, dofid] - qvel_in[worldid, dofid]) / h
+  else:
+    qacc0_out[worldid, dofid] = qacc_smooth_in[worldid, dofid]
+
+
+@wp.kernel(module="unique")
+def _ipc_eval_gauss_diff_kernel(
+  # Model:
+  nv: int,
+  # In:
+  timestep: wp.array[float],
+  da: wp.array2d[float],
+  M_a0: wp.array2d[float],
+  qfrc_smooth_eff: wp.array2d[float],
+  M_da: wp.array2d[float],
+  skip_world: wp.array[int],
+  # Out:
+  merit_energy_out: wp.array[float],
+):
+  """Evaluates anchored Gauss energy diff h^2 * da' * (M_hat*a0 - b + 0.5*M_hat*da)."""
+  worldid, tid = wp.tid()
+  if skip_world[worldid] != 0:
+    return
+  local_val = float(0.0)
+  BLOCK_DIM = wp.block_dim()
+  for dofid in range(tid, nv, BLOCK_DIM):
+    g0 = M_a0[worldid, dofid] - qfrc_smooth_eff[worldid, dofid]
+    local_val += da[worldid, dofid] * (g0 + 0.5 * M_da[worldid, dofid])
+
+  val_tile = wp.tile(local_val, preserve_type=True)
+  val_sum = wp.tile_reduce(wp.add, val_tile)
+  if tid == 0:
+    h = timestep[worldid % timestep.shape[0]]
+    merit_energy_out[worldid] = h * h * val_sum[0]
 
 
 @cache_kernel
@@ -3072,6 +3203,8 @@ def _ipc_add_qfrc_rows_kernel(
 @wp.kernel
 def _ipc_flexvert_age_step_kernel(
   # Model:
+  opt_enableflags: int,
+  flex_ipc: wp.array[bool],
   flex_dim: wp.array[int],
   flex_vertflexid: wp.array[int],
   # In:
@@ -3083,7 +3216,7 @@ def _ipc_flexvert_age_step_kernel(
   worldid, v = wp.tid()
   if world_done[worldid] != 0:
     return
-  if flex_dim[flex_vertflexid[v]] != 2:
+  if not ipc_flex_active(opt_enableflags, flex_ipc, flex_dim, flex_vertflexid[v]):
     return
   flexvert_conage_out[worldid, v] = _ipc_age_step(
     flexvert_conage_out[worldid, v],
@@ -3873,7 +4006,13 @@ def _flex_lam_update(m: Model, d: Data, ws: IpcWorkspace, max_aset: int):
   wp.launch(
     _ipc_clear_flexvert_lambda_kernel,
     dim=(d.nworld, m.nflexvert),
-    inputs=[ws.world_done],
+    inputs=[
+      m.opt.enableflags,
+      m.flex_ipc,
+      m.flex_dim,
+      m.flex_vertflexid,
+      ws.world_done,
+    ],
     outputs=[d.flexvert_lambda, ws.vert_nnew],
   )
   wp.launch(
@@ -3899,6 +4038,8 @@ def _flex_lam_update(m: Model, d: Data, ws: IpcWorkspace, max_aset: int):
     _ipc_flexvert_age_step_kernel,
     dim=(d.nworld, m.nflexvert),
     inputs=[
+      m.opt.enableflags,
+      m.flex_ipc,
       m.flex_dim,
       m.flex_vertflexid,
       ws.vert_nnew,
@@ -3975,6 +4116,7 @@ def _ipc_prepare_commit_kernel(warn_overflow: int):
     total_solver_niter: wp.array[int],
     beta: wp.array[float],
     stall: wp.array[int],
+    world_done: wp.array[int],
     # Data out:
     solver_niter_out: wp.array[int],
     qacc_out: wp.array2d[float],
@@ -3984,6 +4126,20 @@ def _ipc_prepare_commit_kernel(warn_overflow: int):
     qvel_new_out: wp.array2d[float],
   ):
     worldid, dofid = wp.tid()
+    if world_done[worldid] == 2:
+      if dofid == 0:
+        solver_niter_out[worldid] = 0
+      qa = qacc_smooth_in[worldid, dofid]
+      if own[dofid]:
+        wt = qvel_new_out[worldid, dofid]
+        qa_bad = not wp.isfinite(qa) or wp.abs(qa) > MJ_MAXVAL
+        wt_bad = not wp.isfinite(wt) or wp.abs(wt) > MJ_MAXVAL
+        qacc_out[worldid, dofid] = qa if qa_bad else (wt if wt_bad else qa)
+      else:
+        qacc_out[worldid, dofid] = qa
+      wfree_out[worldid, dofid] = 0.0
+      qvel_new_out[worldid, dofid] = qvel_in[worldid, dofid]
+      return
     h = timestep[worldid % timestep.shape[0]]
     if dofid == 0:
       solver_niter_out[worldid] = total_solver_niter[worldid]
@@ -4048,38 +4204,84 @@ def _eval_merit_energy(
   x_in: wp.array2d[wp.vec3],
   out_energy: wp.array[float],
   skip_world: wp.array[int],
+  gauss_mode: Literal["eager", "anchor", "diff"] = "eager",
 ):
-  """Evaluates total augmented-Lagrangian merit energy (Gauss + native EFC + contact)."""
+  """Evaluates augmented-Lagrangian merit energy (Gauss + native EFC + contact).
+
+  ``gauss_mode`` selects the Gauss term: ``"eager"`` evaluates it directly against
+  ``d.qacc_smooth``, ``"anchor"`` caches ``a0`` and ``M_hat * a0`` while omitting the canceling
+  base Gauss offset, and ``"diff"`` evaluates the anchored force-form Gauss difference relative to
+  ``a0`` without reading ``d.qacc_smooth``.
+  """
+  if gauss_mode not in ("eager", "anchor", "diff"):
+    raise ValueError(f"Unknown gauss_mode: {gauss_mode!r}")
   out_energy.zero_()
-  qacc_eval = ws.wtil
-  wp.launch(
-    _ipc_tangent_da_kernel,
-    dim=(d.nworld, m.nv),
-    inputs=[
-      d.qvel,
-      d.qacc_smooth,
-      ws.own,
-      m.opt.timestep,
-      w_in,
-      skip_world,
-    ],
-    outputs=[ws.da, qacc_eval],
-  )
-  derivative.eff_mul_m(
-    m,
-    d,
-    ws.M_da,
-    ws.da,
-    efm_con=ws.solver_ctx.efm_con,
-    flex_scratch=ws.solver_ctx.flex_scratch,
-  )
-  wp.launch_tiled(
-    _ipc_eval_gauss_energy_kernel,
-    dim=d.nworld,
-    inputs=[m.nv, m.opt.timestep, ws.da, ws.M_da, skip_world],
-    outputs=[out_energy],
-    block_dim=m.block_dim.ipc_merit,
-  )
+  if gauss_mode == "anchor":
+    qacc_eval = ws.merit_qacc0
+    wp.launch(
+      _ipc_anchor_qacc_kernel,
+      dim=(d.nworld, m.nv),
+      inputs=[d.qvel, d.qacc_smooth, ws.own, m.opt.timestep, w_in, skip_world],
+      outputs=[ws.merit_qacc0],
+    )
+    derivative.eff_mul_m(
+      m,
+      d,
+      ws.merit_Ma0,
+      ws.merit_qacc0,
+      efm_con=ws.solver_ctx.efm_con,
+      flex_scratch=ws.solver_ctx.flex_scratch,
+      visc_state=ws.solver_ctx.visc_state,
+    )
+  else:
+    qacc_eval = ws.wtil
+    qacc_ref = ws.merit_qacc0 if gauss_mode == "diff" else d.qacc_smooth
+    wp.launch(
+      _ipc_tangent_da_kernel,
+      dim=(d.nworld, m.nv),
+      inputs=[
+        d.qvel,
+        qacc_ref,
+        ws.own,
+        m.opt.timestep,
+        w_in,
+        skip_world,
+      ],
+      outputs=[ws.da, qacc_eval],
+    )
+    derivative.eff_mul_m(
+      m,
+      d,
+      ws.M_da,
+      ws.da,
+      efm_con=ws.solver_ctx.efm_con,
+      flex_scratch=ws.solver_ctx.flex_scratch,
+      visc_state=ws.solver_ctx.visc_state,
+    )
+    if gauss_mode == "diff":
+      wp.launch_tiled(
+        _ipc_eval_gauss_diff_kernel,
+        dim=d.nworld,
+        inputs=[
+          m.nv,
+          m.opt.timestep,
+          ws.da,
+          ws.merit_Ma0,
+          ws.solver_ctx.qfrc_smooth_eff,
+          ws.M_da,
+          skip_world,
+        ],
+        outputs=[out_energy],
+        block_dim=m.block_dim.ipc_merit,
+      )
+    else:
+      wp.launch_tiled(
+        _ipc_eval_gauss_energy_kernel,
+        dim=d.nworld,
+        inputs=[m.nv, m.opt.timestep, ws.da, ws.M_da, skip_world],
+        outputs=[out_energy],
+        block_dim=m.block_dim.ipc_merit,
+      )
   wp.launch_tiled(
     _ipc_eval_merit_native_efc_kernel(m.is_sparse),
     dim=d.nworld,
@@ -4131,7 +4333,12 @@ def _eval_merit_energy(
 
 
 @event_scope
-def ipc(m: Model, d: Data, ws: Optional[IpcWorkspace] = None):
+def ipc(
+  m: Model,
+  d: Data,
+  ws: Optional[IpcWorkspace] = None,
+  visc_state: Optional[passive.FlexViscState] = None,
+):
   """Executes the barrier-free augmented-Lagrangian IPC contact step across all worlds (mj_ipc)."""
   if m.ncap > 0:
     raise NotImplementedError("IPC is not supported with capstan friction.")
@@ -4147,6 +4354,10 @@ def ipc(m: Model, d: Data, ws: Optional[IpcWorkspace] = None):
   ipc_update_geom_features(m, d, ws)
 
   ctx = ws.solver_ctx
+  if visc_state is not None:
+    ctx.visc_state = visc_state
+  elif m.has_flex_viscosity and not (m.opt.disableflags & DisableBit.DAMPER):
+    ctx.visc_state = passive.flex_visc_refresh_state(m, d, ctx.visc_state)
 
   # Initialize step
   wp.launch(
@@ -4208,6 +4419,26 @@ def ipc(m: Model, d: Data, ws: Optional[IpcWorkspace] = None):
     ],
   )
 
+  # Abort worlds with bad/non-finite free-flight predictors before broadphase
+  wp.launch(
+    _ipc_check_init_bad_kernel,
+    dim=(d.nworld, max(m.nv, m.nflexvert)),
+    inputs=[
+      m.nv,
+      d.qacc_smooth,
+      m.nflexvert,
+      ws.own,
+      ws.fidx,
+      ws.pin_has_chain,
+      ws.wtil,
+      ws.xtil,
+    ],
+    outputs=[
+      d.overflow,
+      ws.world_done,
+    ],
+  )
+
   # Save existing nefc and JTDAJ block count
   wp.copy(ws.saved_nefc, d.nefc)
   wp.copy(ws.saved_jtdaj_nblock, d.efc.jtdaj_nblock)
@@ -4221,8 +4452,8 @@ def ipc(m: Model, d: Data, ws: Optional[IpcWorkspace] = None):
   wp.launch(
     _ipc_free_flight_init_wx_kernel,
     dim=(d.nworld, max(m.nv, m.nflexvert)),
-    inputs=[m.nv, m.nflexvert, ws.isflexdof, ws.fidx, ws.init_ncand, ws.wtil, ws.xtil],
-    outputs=[ws.w, ws.x],
+    inputs=[m.nv, m.nflexvert, ws.isflexdof, ws.fidx, ws.init_ncand, ws.world_done, ws.wtil, ws.xtil],
+    outputs=[d.flexvert_lambda, ws.w, ws.x],
   )
 
   def _eval_pairs():
@@ -4271,13 +4502,25 @@ def ipc(m: Model, d: Data, ws: Optional[IpcWorkspace] = None):
       ],
     )
 
+  # Defer the post-friction smooth solve when the inner solver starts from qacc_warmstart;
+  # _ipc_init_verts_and_bodies_kernel and _ipc_init_trees_kernel mark every DOF owned, so
+  # d.qacc_smooth is unread on tangent and commit projections (matching engine_ipc.c).
+  skip_fric_smooth = (
+    max_aset > 0
+    and m.opt.integrator == IntegratorType.DISCRETE
+    and not (m.opt.enableflags & EnableBit.SLEEP)
+    and smooth.skip_qacc_smooth(m, d, allow_ipc=True)
+    and ctx.qfrc_smooth_eff is not None
+  )
+
   # Linearize seeded pairs at xfree, partition flexvert_lambda across resting pairs, and publish
   # lagged Coulomb friction rows into the discrete effective metric before preparing smooth forces
   if max_aset > 0:
     _eval_pairs()
     _ipc_seed_lambda(m, d, ws, max_aset)
     wp.copy(ws.efm_c_saved, d.efm_c)
-    wp.copy(ws.qacc_smooth_saved, d.qacc_smooth)
+    if not skip_fric_smooth:
+      wp.copy(ws.qacc_smooth_saved, d.qacc_smooth)
     ws.fric_world_skip.fill_(True)
     wp.launch(
       _ipc_build_friction_kernel,
@@ -4346,17 +4589,20 @@ def ipc(m: Model, d: Data, ws: Optional[IpcWorkspace] = None):
       ws.fric_worldid,
       ws.fric_nworld,
     )
-    if solver.use_eff_solve_newton(m, d, has_efm_con=True):
-      solver.eff_solve_newton(m, d, d.qacc_smooth, efm_con=fric_efm_con, skip=ws.fric_world_skip, ctx=ctx)
-    else:
-      derivative.eff_solve(m, d, d.qacc_smooth, efm_con=fric_efm_con, skip=ws.fric_world_skip, tol_floor=1e-6)
-    wp.launch(
-      _ipc_update_wtil_friction_kernel,
-      dim=(d.nworld, m.nv),
-      inputs=[d.qvel, d.qacc_smooth, ws.own, m.opt.timestep, ws.fric_world_skip],
-      outputs=[ws.wtil],
-    )
-    _points(m, d, ws, ws.wtil, ws.xtil, ws.world_done)
+    if not skip_fric_smooth:
+      if solver.use_eff_solve_newton(m, d, has_efm_con=True):
+        solver.eff_solve_newton(m, d, d.qacc_smooth, efm_con=fric_efm_con, skip=ws.fric_world_skip, ctx=ctx)
+      else:
+        derivative.eff_solve(
+          m, d, d.qacc_smooth, efm_con=fric_efm_con, skip=ws.fric_world_skip, tol_floor=1e-6, visc_state=ctx.visc_state
+        )
+      wp.launch(
+        _ipc_update_wtil_friction_kernel,
+        dim=(d.nworld, m.nv),
+        inputs=[d.qvel, d.qacc_smooth, ws.own, m.opt.timestep, ws.fric_world_skip],
+        outputs=[ws.wtil],
+      )
+      _points(m, d, ws, ws.wtil, ws.xtil, ws.world_done)
     ctx.efm_con = fric_efm_con
   else:
     ctx.efm_con = None
@@ -4400,7 +4646,14 @@ def ipc(m: Model, d: Data, ws: Optional[IpcWorkspace] = None):
       _efc_publish(m, d, ws, max_aset)
 
       # Solve coupled subproblem on GPU across all worlds (includes discrete warmstart selection)
-      solver.solve(m, d, ctx=ctx, skip=ws.ws_done, qfrc_smooth_eff_ready=True)
+      solver.solve(
+        m,
+        d,
+        ctx=ctx,
+        skip=ws.ws_done,
+        qfrc_smooth_eff_ready=True,
+        qacc_smooth_valid=ws.fric_world_skip if skip_fric_smooth else None,
+      )
       forward.launch_discrete_free_gyro(m, d, d.qacc, d.qacc, False, skip=ws.ws_done)
       _efc_row_force(m, d, ws)
 
@@ -4471,7 +4724,9 @@ def ipc(m: Model, d: Data, ws: Optional[IpcWorkspace] = None):
     )
 
     # Base merit energy at current w
-    _eval_merit_energy(m, d, ws, ws.w, ws.x, ws.merit_energy, ws.world_done)
+    _eval_merit_energy(
+      m, d, ws, ws.w, ws.x, ws.merit_energy, ws.world_done, gauss_mode="anchor" if skip_fric_smooth else "eager"
+    )
 
     def _ipc_ls_round():
       wp.launch(
@@ -4481,7 +4736,9 @@ def ipc(m: Model, d: Data, ws: Optional[IpcWorkspace] = None):
         outputs=[ws.wn],
       )
       _points(m, d, ws, ws.wn, ws.xn, ws.ls_done)
-      _eval_merit_energy(m, d, ws, ws.wn, ws.xn, ws.merit_energy_trial, ws.ls_done)
+      _eval_merit_energy(
+        m, d, ws, ws.wn, ws.xn, ws.merit_energy_trial, ws.ls_done, gauss_mode="diff" if skip_fric_smooth else "eager"
+      )
 
       wp.launch(
         _ipc_linesearch_eval_trial_kernel(warn_overflow),
@@ -4603,6 +4860,7 @@ def ipc(m: Model, d: Data, ws: Optional[IpcWorkspace] = None):
       ws.total_solver_niter,
       ws.beta,
       ws.stall,
+      ws.world_done,
     ],
     outputs=[
       d.solver_niter,
@@ -4637,7 +4895,8 @@ def ipc(m: Model, d: Data, ws: Optional[IpcWorkspace] = None):
       outputs=[d.qfrc_constraint],
     )
     wp.copy(d.efm_c, ws.efm_c_saved)
-    wp.copy(d.qacc_smooth, ws.qacc_smooth_saved)
+    if not skip_fric_smooth:
+      wp.copy(d.qacc_smooth, ws.qacc_smooth_saved)
     ctx.efm_con = None
 
   # Acceleration sensors

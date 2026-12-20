@@ -15,7 +15,7 @@
 import dataclasses
 import enum
 import operator
-from typing import Callable, Optional
+from typing import Any, Callable, Optional
 
 import mujoco
 import numpy as np
@@ -1380,7 +1380,9 @@ class Callback:
   Attributes:
     passive: custom passive forces, writes to ``Data.qfrc_passive``
     control: custom control laws, writes to ``Data.ctrl``
-    act_dyn: custom actuator dynamics, writes to ``Data.act_dot``
+    act_dyn: custom actuator dynamics, writes to ``Data.act_dot``; runs once on a zeroed buffer
+      before built-in actuators are evaluated (only ``DynType.USER`` slots are preserved; writes
+      to built-in actuator slots are overwritten)
     act_gain: custom actuator gains, writes to ``Data.actuator_force``
     act_bias: custom actuator biases, writes to ``Data.actuator_force``
     sensor: custom sensors, writes to ``Data.sensordata``
@@ -1457,7 +1459,7 @@ class Model:
     nsensor: number of sensors
     nkey: number of keyframes
     nmocap: number of mocap bodies
-    nplugin: number of plugin instances
+    nplugin: number of geom plugin instances
     nplastic: number of plastic reference elements
     nJmom: number of non-zeros in actuator_moment
     npolygonmax: maximum number of verts per polygon
@@ -1603,7 +1605,9 @@ class Model:
     flex_gap: additional contact detection buffer            (nflex,)
     flex_selfcollide: self-collision mode                    (nflex,)
     flex_activelayers: active element layers                 (nflex,)
-    flex_dim: 1: lines, 2: triangles, 3: tetrahedra          (nflex,)
+    flex_adhesion: peak adhesive stress (N/m^2)              (nflex,)
+    flex_ipc: enable IPC for this flex (0:no, 1:yes)         (nflex,)
+    flex_dim: 0: points, 1: lines, 2: triangles, 3: tetrahedra  (nflex,)
     flex_interp: interpolation (0: vertex, >0: volume, <0: shell) (nflex,)
     flex_cellnum: cell count per dimension                   (nflex, 3)
     flex_celladr: first cell/quad address; -1: not interp    (nflex,)
@@ -1650,6 +1654,7 @@ class Model:
     flex_stiffness: finite element stiffness matrix          (nflexstiffness,)
     flex_bending: bending stiffness                          (nflexbending,)
     flex_damping: Rayleigh's damping coefficient             (nflex,)
+    flex_viscosity: SPH dynamic viscosity (dim=0 only)       (nflex,)
     flex_yield: plastic yield strain (stretch, bend; 0: elastic) (nflex, 2)
     flex_edgestiffness: edge stiffness                       (nflex,)
     flex_edgedamping: edge damping                           (nflex,)
@@ -1889,6 +1894,7 @@ class Model:
     has_flex_edge_stiff_damp: whether any non-rigid flex has edge stiffness or damping at put_model
     has_flex_elasticity: whether any non-interpolated flex has element stiffness at put_model
     has_flex_2d_bending: whether any non-interpolated 2D flex has bending data at put_model
+    has_flex_viscosity: whether any non-rigid dim=0 flex has positive SPH viscosity
     has_flex_stiff: whether any flex contributes elastic stiffness
     has_tendon_stiffness: whether any tendon has positive stiffness
     has_tendon_damping: whether any tendon has positive damping
@@ -1909,8 +1915,11 @@ class Model:
     has_ellipsoid_geom: whether the model contains ellipsoid geoms
     has_cylinder_geom: whether the model contains cylinder geoms
     has_plane_geom: whether the model contains plane geoms
+    has_0d_flex: whether the model contains 0D particle flexes
     has_1d_flex: whether the model contains 1D flexes
     has_2d_flex: whether the model contains 2D flexes
+    has_flex_ipc: whether any flex enables per-flex IPC contact
+    has_non_ipc_2d_flex: whether any 2D flex does not enable per-flex IPC contact
     has_3d_flex: whether the model contains 3D flexes
     has_reducible_flex: whether the model contains rigid or interpolated flexes
     has_reducible_flex_pair: whether a reducible flex-flex or self-collision pair can occur
@@ -2097,6 +2106,11 @@ class Model:
     flex_vert_rodelem: incident local element index per flex vertex         (nflexvert,)
     ncapblock: number of tendons with frictional bends
     capblock_tendonid: tendon id of capstan block                           (ncapblock,)
+    nflexviscdof: nv when viscous dim=0 flexes exist, else 0
+    nflexviscdofvert: entries in DOF -> viscous flex vertex CSR map
+    flex_visc_dof_vertadr: CSR start index per DOF into flex_visc_dof_vert  (nflexviscdof,)
+    flex_visc_dof_vertnum: number of viscous vertices affected by each DOF  (nflexviscdof,)
+    flex_visc_dof_vert: sorted viscous vertex ids affected by each DOF      (nflexviscdofvert,)
   """
 
   nq: int
@@ -2302,6 +2316,8 @@ class Model:
   flex_gap: array("nflex", float)
   flex_selfcollide: array("nflex", int)
   flex_activelayers: array("nflex", int)
+  flex_adhesion: array("nflex", float)
+  flex_ipc: array("nflex", bool)
   flex_dim: array("nflex", int)
   flex_interp: array("nflex", int)
   flex_cellnum: array("nflex", wp.vec3i)
@@ -2349,6 +2365,7 @@ class Model:
   flex_stiffness: array("nflexstiffness", float)
   flex_bending: array("nflexbending", float)
   flex_damping: array("nflex", float)
+  flex_viscosity: array("nflex", float)
   flex_yield: array("nflex", wp.vec2)
   flex_edgestiffness: array("nflex", float)
   flex_edgedamping: array("nflex", float)
@@ -2583,6 +2600,7 @@ class Model:
   has_flex_edge_stiff_damp: bool
   has_flex_elasticity: bool
   has_flex_2d_bending: bool
+  has_flex_viscosity: bool
   has_flex_stiff: bool
   has_tendon_stiffness: bool
   has_tendon_damping: bool
@@ -2603,8 +2621,11 @@ class Model:
   has_ellipsoid_geom: bool
   has_cylinder_geom: bool
   has_plane_geom: bool
+  has_0d_flex: bool
   has_1d_flex: bool
   has_2d_flex: bool
+  has_flex_ipc: bool
+  has_non_ipc_2d_flex: bool
   has_3d_flex: bool
   has_reducible_flex: bool
   has_reducible_flex_pair: bool
@@ -2776,6 +2797,11 @@ class Model:
   flex_vert_rodelem: array("nflexvert", int)
   ncapblock: int
   capblock_tendonid: array("ncapblock", int)
+  nflexviscdof: int
+  nflexviscdofvert: int
+  flex_visc_dof_vertadr: array("nflexviscdof", int)
+  flex_visc_dof_vertnum: array("nflexviscdof", int)
+  flex_visc_dof_vert: array("nflexviscdofvert", int)
 
 
 class ContactType(enum.IntFlag):
@@ -3364,6 +3390,7 @@ class InverseContext:
   # discrete integrator effective-metric scratch (see SolverContext)
   efm_con: Optional[tuple] = None
   flex_scratch: Optional[tuple] = None
+  visc_state: Optional[Any] = None
   tw_diag: Optional[wp.array] = None
 
 
@@ -3401,6 +3428,7 @@ class SolverContext:
   # inside wp.capture_while where memory cannot be allocated (None otherwise)
   efm_con: Optional[tuple] = None
   flex_scratch: Optional[tuple] = None
+  visc_state: Optional[Any] = None
   solve_ld_scratch: Optional[wp.array] = None
   tw_diag: Optional[wp.array] = None
   tree_blk_val: Optional[wp.array] = None
@@ -3452,7 +3480,11 @@ class OptixScene:
                            instances of analytic geoms scale to their bounds (0 if unused)
     instances: OptiX instance records (nworld, nenabled geom)
     ias: instance acceleration structure over all worlds (warp_optix.Accel)
-    extent: half-size of the region each world's bounded geometry and rays occupy
+    center: world-space center of each world's cell (from mjStatistic.center)
+    extent: minimum half-size of the region each world's bounded geometry and rays occupy
+    cell_extent: current shared half-size of each world's cell on device (1,); expands to the
+                 farthest visible bounded geom or flex vertex within the float32 grid bound, so a
+                 far outlier in one world widens spacing and reduces float32 precision for siblings
     planes: enabled plane geom ids, which cast_ray intersects without the IAS
     grid: worlds per axis of the cubic world grid
     write_instances: kernel writing `instances` from the current geom poses
@@ -3468,7 +3500,9 @@ class OptixScene:
   primitive_traversable: int
   instances: wp.array2d
   ias: object
+  center: wp.vec3
   extent: float
+  cell_extent: wp.array
   planes: tuple
   grid: int
   write_instances: wp.Kernel

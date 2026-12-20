@@ -1,11 +1,22 @@
 # Flexible objects (flexes)
 
 Example models demonstrating MuJoCo's [deformable objects](https://mujoco.readthedocs.io/en/latest/modeling.html#cdeformable)
-authored with [`<flexcomp>`](https://mujoco.readthedocs.io/en/latest/XMLreference.html#body-flexcomp) across 1D rods
-and cables, 2D cloths and shells, 3D continuum solids, interpolated reduced-DOF meshes, and contact modes including
+authored with [`<flexcomp>`](https://mujoco.readthedocs.io/en/latest/XMLreference.html#body-flexcomp) across 0D particles,
+1D rods and cables, 2D cloths and shells, 3D continuum solids, interpolated reduced-DOF meshes, and contact modes including
 standard constraint contact and [IPC contact](https://mujoco.readthedocs.io/en/latest/XMLreference.html#option-flag-ipc).
 
 Click any image to open the model in the browser viewer at [live.mujoco.org](https://live.mujoco.org).
+
+## 0D particles
+
+<p float="left">
+  <a href="https://live.mujoco.org/?model=github:google-deepmind/mujoco/main/model/flex/sand_castle.xml" title="Open sand_castle.xml in live.mujoco.org"><img src="https://www.gstatic.com/mujoco/model/flex/sand_castle.webp" width="32%"></a>
+</p>
+
+| Model | Contact | DOFs | Timestep | Description |
+| --- | --- | --- | --- | --- |
+| [`pour.xml`](pour.xml) | `dim="0"`, O(N) spatial hash (`selfcollide="auto"`) | 958 | 2 ms | 319 granular beads pouring from a tilting translucent beaker into a receiving glass beaker |
+| [`sand_castle.xml`](sand_castle.xml) | `dim="0"`, `selfcollide="auto"`, Mohr–Coulomb `adhesion` | 1944 | 4 ms | Three 6×6×6 particle cubes (`0`, `80`, `300 Pa`) dropped onto 28° ramps: dry avalanches, damp slumps, wet stands intact |
 
 ## 1D rods, cables, and knots
 
