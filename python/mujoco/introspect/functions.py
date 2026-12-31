@@ -584,6 +584,13 @@ FUNCTIONS: Mapping[str, FunctionDecl] = dict([
                  ),
              ),
              FunctionParameterDecl(
+                 name='nbytes',
+                 type=PointerType(
+                     inner_type=ValueType(name='mjtSize'),
+                 ),
+                 nullable=True,
+             ),
+             FunctionParameterDecl(
                  name='width',
                  type=PointerType(
                      inner_type=ValueType(name='int'),
@@ -616,7 +623,7 @@ FUNCTIONS: Mapping[str, FunctionDecl] = dict([
                  type=ValueType(name='int'),
              ),
          ),
-         doc='Decode texture id to raw bytes, exactly what compilation would store in tex_data, with tex_nchannel channels; embedded textures are copied from the model. The buffer is allocated with mju_malloc and freed by the caller; colorspace receives the resolved colorspace (mjtColorSpace). Return 0 on success.',  # pylint: disable=line-too-long
+         doc='Decode texture id to pixels (or raw bytes with width=height=0 for KTX), writing the allocated buffer size to nbytes; already-decoded embedded textures are copied from the model, while raw embedded and by-reference textures are decoded. The buffer is allocated with mju_malloc and freed by the caller; colorspace receives the resolved colorspace (mjtColorSpace). Return 0 on success.',  # pylint: disable=line-too-long
      )),
     ('mj_embedAssets',
      FunctionDecl(
@@ -5850,7 +5857,7 @@ FUNCTIONS: Mapping[str, FunctionDecl] = dict([
                  type=ValueType(name='int'),
              ),
          ),
-         doc='Upload texture to GPU, overwriting previous upload if any. A by-reference texture (tex_adr == -1) is decoded with mj_loadTexture.',  # pylint: disable=line-too-long
+         doc='Upload texture to GPU, overwriting previous upload if any. By-reference (tex_adr == -1) and raw embedded (tex_width == tex_height == 0) textures are decoded with mj_loadTexture.',  # pylint: disable=line-too-long
      )),
     ('mjr_uploadMesh',
      FunctionDecl(
@@ -11785,6 +11792,10 @@ FUNCTIONS: Mapping[str, FunctionDecl] = dict([
                  name='ctrlspec',
                  type=ValueType(name='int'),
              ),
+             FunctionParameterDecl(
+                 name='ironsat',
+                 type=ValueType(name='double'),
+             ),
          ),
          doc='Set actuator to DC motor; return error if any.',
      )),
@@ -11931,7 +11942,7 @@ FUNCTIONS: Mapping[str, FunctionDecl] = dict([
                  ),
              ),
          ),
-         doc='Get spec from element.',
+         doc='Get spec from element; return NULL if unattached or its spec has been deleted.',  # pylint: disable=line-too-long
      )),
     ('mjs_getOriginSpec',
      FunctionDecl(
@@ -12916,7 +12927,7 @@ FUNCTIONS: Mapping[str, FunctionDecl] = dict([
                  ),
              ),
          ),
-         doc='Set user payload, overriding the existing value for the specified key if present.',  # pylint: disable=line-too-long
+         doc='Set user payload, overriding the existing value for the specified key if present. Does nothing on NULL, model, or default elements.',  # pylint: disable=line-too-long
      )),
     ('mjs_getUserValue',
      FunctionDecl(

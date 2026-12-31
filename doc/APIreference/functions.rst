@@ -167,13 +167,12 @@ instances will be deleted; as in :ref:`mj_compile`, the compilation error can be
 
 .. mujoco-include:: mj_loadTexture
 
-Decode texture id to raw bytes, exactly what compilation would store in tex_data, with
-tex_nchannel channels; embedded textures are copied from the model. The buffer is allocated with
-mju_malloc and freed by the caller; colorspace receives the resolved colorspace (mjtColorSpace).
+Decode texture id to pixels (or raw bytes with width=height=0 for KTX), writing the allocated
+buffer size to nbytes; already-decoded embedded textures are copied from the model, while raw
+embedded and by-reference textures are decoded. The buffer is allocated with mju_malloc and freed
+by the caller; colorspace receives the resolved colorspace (mjtColorSpace). Return 0 on success.
 
-Return 0 on success.
-
-*Nullable:* ``width``, ``height``, ``colorspace``, ``error``
+*Nullable:* ``nbytes``, ``width``, ``height``, ``colorspace``, ``error``
 
 .. _mj_embedAssets:
 
@@ -269,9 +268,10 @@ while mj_inverse maps from acceleration to force. Mathematically these functions
 numerically this may not always be the case because the forward dynamics rely on a constraint optimization algorithm
 which is usually terminated early. The difference between the results of forward and inverse dynamics can be computed
 with the function :ref:`mj_compareFwdInv`, which can be thought of as another solver accuracy check (as well as a
-general sanity check). With actuator-driven tendons that have :ref:`capstan friction<CCapstan>`, :ref:`mj_inverse`
-reads ``mjData.actuator_force`` as given rather than computing actuation, so call :ref:`mj_fwdActuation` (or
-:ref:`mj_forward`) first.
+general sanity check). With actuator-driven tendons that have :ref:`capstan friction<CCapstan>`, or actuators with
+:ref:`efficiency<actuator-general-efficiency>` below 1, :ref:`mj_inverse` reads ``mjData.actuator_force`` as given
+rather than computing actuation, so call :ref:`mj_fwdActuation` (or :ref:`mj_forward`) first (with zero
+``mjData.actuator_force``, actuator efficiency sees only static friction loss).
 
 The skip version of :ref:`mj_forward` and :ref:`mj_inverse` are useful for example when qpos was unchanged but qvel was
 changed (usually in the context of finite differencing). Then there is no point repeating the computations that only
@@ -3032,8 +3032,8 @@ Resize offscreen buffers.
 
 .. mujoco-include:: mjr_uploadTexture
 
-Upload texture to GPU, overwriting previous upload if any. A by-reference texture (tex_adr == -1)
-is decoded with mj_loadTexture.
+Upload texture to GPU, overwriting previous upload if any. By-reference (tex_adr == -1) and raw
+embedded (tex_width == tex_height == 0) textures are decoded with mj_loadTexture.
 
 .. _mjr_uploadMesh:
 
@@ -3383,6 +3383,15 @@ Initializes the mjrfAntialiasingOpts to default values.
 .. mujoco-include:: mjrf_defaultAmbientOcclusionOpts
 
 Initializes the mjrfAmbientOcclusionOpts to default values.
+
+.. _mjrf_defaultWireframeOpts:
+
+`mjrf_defaultWireframeOpts <#mjrf_defaultWireframeOpts>`__
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+.. mujoco-include:: mjrf_defaultWireframeOpts
+
+Initializes the mjrfWireframeOpts to default values.
 
 .. _mjrf_defaultRenderOpts:
 
@@ -4176,7 +4185,7 @@ to the inputs. Below, :math:`\bar q` denotes the pre-modified quaternion:
       D_h &= \partial q / \partial h
    \end{aligned}
 
-Note that derivatives depend only on :math:`h` and :math:`v` (in fact, on :math:`s = h v`).
+Note that the derivatives are independent of :math:`\bar q` and depend only on :math:`h` and :math:`v`.
 All outputs are optional.
 
 *Nullable:* ``Dquat``, ``Dvel``, ``Dscale``
@@ -6459,7 +6468,7 @@ Find and get utilities
 
 .. mujoco-include:: mjs_getSpec
 
-Get spec from element.
+Get spec from element; return NULL if unattached or its spec has been deleted.
 
 .. _mjs_getOriginSpec:
 
@@ -6946,6 +6955,8 @@ Transform body into a frame.
 
 Set user payload, overriding the existing value for the specified key if present.
 
+Does nothing on NULL, model, or default elements.
+
 .. _mjs_setUserValueWithCleanup:
 
 `mjs_setUserValueWithCleanup <#mjs_setUserValueWithCleanup>`__
@@ -6956,6 +6967,8 @@ Set user payload, overriding the existing value for the specified key if present
 Set user payload, overriding the existing value for the specified key if
 present. This version differs from mjs_setUserValue in that it takes a
 cleanup function that will be called when the user payload is deleted.
+
+Does nothing on NULL, model, or default elements; cleanup is not called.
 
 .. _mjs_getUserValue:
 

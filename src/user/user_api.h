@@ -53,10 +53,11 @@ MJAPI mjModel* mj_compile(mjSpec* s, const mjVFS* vfs);
 // Recompile spec to model, preserving the state, return 0 on success.
 MJAPI int mj_recompile(mjSpec* s, const mjVFS* vfs, mjModel* m, mjData* d);
 
-// Decode texture id into pixels; return 0 on success.
+// Decode texture id into pixels (or raw bytes with width=height=0 for KTX); return 0 on success.
 MJAPI int mj_loadTexture(const mjModel* m,
                          int            id,
                          mjtByte**      data,
+                         mjtSize*       nbytes,
                          int*           width,
                          int*           height,
                          int*           colorspace,
@@ -316,7 +317,8 @@ MJAPI const char* mjs_setToDCMotor(mjsActuator* actuator,
                                    double       controller[6],
                                    double       thermal[6],
                                    double       lugre[5],
-                                   int          ctrlspec);
+                                   int          ctrlspec,
+                                   double       ironsat);
 
 
 //---------------------------------- Add assets ----------------------------------------------------
@@ -341,7 +343,7 @@ MJAPI int mjs_makeMesh(mjsMesh* mesh, mjtMeshBuiltin builtin, double* params, in
 
 //---------------------------------- Find/get utilities --------------------------------------------
 
-// Get spec from element.
+// Get spec from element; return NULL if unattached or its spec has been deleted.
 MJAPI mjSpec* mjs_getSpec(const mjsElement* element);
 
 // Get compiler options for an element.
@@ -583,10 +585,11 @@ MJAPI int mjs_adoptInertial(mjsBody* body, const mjVFS* vfs);
 // Transform body into a frame.
 MJAPI mjsFrame* mjs_bodyToFrame(mjsBody** body);
 
-// Set user payload.
+// Set user payload. Does nothing on NULL, model, or default elements.
 MJAPI void mjs_setUserValue(mjsElement* element, const char* key, const void* data);
 
-// Set user payload with a cleanup callback.
+// Set user payload with a cleanup callback. Does nothing on NULL, model, or
+// default elements; cleanup is not called.
 MJAPI void mjs_setUserValueWithCleanup(mjsElement* element,
                                        const char* key,
                                        const void* data,

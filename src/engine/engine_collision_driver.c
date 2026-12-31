@@ -79,6 +79,13 @@ static inline int isDefaultCollisionFunc(void) {
 }
 
 
+// invoke a collision callback from mjCOLLISIONFUNC (bypasses CFI/KCFI for foreign pointers)
+mjNO_SANITIZE_CFI int mj_callCollision(mjfCollision fn, const mjModel* m, mjData* d,
+                                       mjPreContact* con, int g1, int g2, mjtNum margin) {
+  return fn(m, d, con, g1, g2, margin);
+}
+
+
 
 //------------------------------------ utility functions ------------------------------------------
 
@@ -3329,7 +3336,7 @@ typedef struct {
   int* flexbuffer;          // buffer for flex vertex or element IDs
   int* nconbuffer;          // contact count for each collision pair
   char* epabuffer;          // buffer for nativeccd
-  int ccd_size;             // size of nativeccd buffer
+  size_t ccd_size;          // size of nativeccd buffer
   char* sdfbuffer;          // buffer for SDF narrowphase
   size_t sdf_size;          // size of SDF narrowphase buffer
   mjcPair* pairbuffer;      // collision pairs
@@ -3342,13 +3349,21 @@ typedef struct {
 
 
 // return the maximum number of contacts for a collision pair
-static inline int pairMaxContact(const mjModel* m, const mjcPair* pair) {
+static inline int pairMaxContact(const mjModel* m, const mjcPair* pair, int user_collider) {
   switch (pair->type) {
     case mjCPAIR_GEOM_GEOM: {
       int g1 = pair->geom_geom.g1;
       int g2 = pair->geom_geom.g2;
+      int type1 = m->geom_type[g1];
+      int type2 = m->geom_type[g2];
       if (pair->geom_geom.sub_g1 >= 0 || pair->geom_geom.sub_g2 >= 0) {
-        return mjc_maxContacts(m, m->geom_type[g1], m->geom_type[g2]);
+        return mjc_maxContacts(m, type1, type2);
+      }
+
+      // custom collision callbacks may return up to mjMAXCONPAIR contacts
+      if (user_collider &&
+          mjCOLLISIONFUNC[type1][type2] != mjDEFAULTCOLLISIONFUNC[type1][type2]) {
+        return mjMAXCONPAIR;
       }
       return mj_maxContact(m, g1, g2, /*has_margin=*/0);
     }
@@ -3521,7 +3536,7 @@ static void collisionTask(const mjModel* m, mjData* d, void* arg, int thread_id,
           ncon[i] = mjc_SubConvex(m, d, con, g1, sub_g1, g2, sub_g2, margin + gap);
         } else if (user_collider) {
           mjfCollision fn = mjCOLLISIONFUNC[type1][type2];
-          ncon[i] = fn ? fn(m, d, con, g1, g2, margin + gap) : 0;
+          ncon[i] = fn ? mj_callCollision(fn, m, d, con, g1, g2, margin + gap) : 0;
         } else {
           switch ((type1 << 4) | type2) {
 #define MJ_CELL(t1, t2, fn) \
@@ -4007,8 +4022,8 @@ static void dedupFlexPreContacts(const mjModel* m, mjData* d, mjContactArg* arg)
                  (type == mjGEOM_SPHERE || type == mjGEOM_CAPSULE || type == mjGEOM_BOX);
     }
     mjtNum rod_size0[2] = {0, 0}, rod_size1[2] = {0, 0};
-    int has_boxrod0 = analytic && m->flex_dim[fl0] == 1 && mj_rodBoxSize(m, fl0, rod_size0);
-    int has_boxrod1 = is_elem_elem && analytic && m->flex_dim[fl1] == 1 &&
+    int has_boxrod0 = m->flex_dim[fl0] == 1 && mj_rodBoxSize(m, fl0, rod_size0);
+    int has_boxrod1 = is_elem_elem && m->flex_dim[fl1] == 1 &&
                       mj_rodBoxSize(m, fl1, rod_size1);
     // GJK/EPA witnesses on curved surfaces converge tangentially as sqrt(ccd_tolerance)
     mjtNum eps = analytic ? kAnalyticFlexDedupEps
@@ -4747,31 +4762,39 @@ static void mj_narrowphase(const mjModel* m, mjData* d, int npair, size_t parena
   int has_flex = 0;
   int has_ccd = 0;
   int has_sdf = 0;
+  int has_spec_plane = 0;
+  int speculative = speculativeEnabled(m);
   int user_collider = !isDefaultCollisionFunc();
   for (int i = 0; i < npair; i++) {
     pairbuffer[i] = buffer[i];
     pairbuffer[i].conpos = maxcon;
-    maxcon += pairMaxContact(m, buffer + i);
+    maxcon += pairMaxContact(m, buffer + i, user_collider);
     if (buffer[i].type == mjCPAIR_GEOM_FLEX) {
       has_flex = 1;
       if (m->geom_type[buffer[i].geom_flex.g] == mjGEOM_SDF) {
         has_sdf = 1;
       }
-    } else if (buffer[i].type == mjCPAIR_GEOM_GEOM &&
-               m->geom_type[buffer[i].geom_geom.g2] == mjGEOM_SDF &&
-               m->geom_type[buffer[i].geom_geom.g1] != mjGEOM_PLANE &&
-               m->geom_type[buffer[i].geom_geom.g1] != mjGEOM_HFIELD) {
-      has_sdf = 1;
+    } else if (buffer[i].type == mjCPAIR_GEOM_GEOM) {
+      int type1 = m->geom_type[buffer[i].geom_geom.g1];
+      int type2 = m->geom_type[buffer[i].geom_geom.g2];
+      if (type2 == mjGEOM_SDF && type1 != mjGEOM_PLANE && type1 != mjGEOM_HFIELD) {
+        has_sdf = 1;
+      }
+      if (speculative && (type1 == mjGEOM_PLANE || type2 == mjGEOM_PLANE)) {
+        has_spec_plane = 1;
+      }
     }
     if (!has_ccd && pairNeedsCCD(m, buffer + i, user_collider, spec)) {
       has_ccd = 1;
     }
   }
 
-  int ccd_size = 0;
+  size_t ccd_size = 0;
   if (has_ccd) {
-    int npolygonmax = mjDISABLED(mjDSBL_MULTICCD) ? 0 : m->npolygonmax;
-    int nmeshdegmax = mjDISABLED(mjDSBL_MULTICCD) ? 0 : m->nmeshdegmax;
+    // speculative plane pairs always run multicontact even when multiccd is disabled
+    int need_multiccd = !mjDISABLED(mjDSBL_MULTICCD) || has_spec_plane;
+    int npolygonmax = need_multiccd ? m->npolygonmax : 0;
+    int nmeshdegmax = need_multiccd ? m->nmeshdegmax : 0;
     ccd_size = mjc_ccdSize(npolygonmax, nmeshdegmax, m->opt.ccd_iterations);
   }
   size_t sdf_size = has_sdf ? mjc_sdfBufferSize() : 0;
@@ -4797,7 +4820,7 @@ static void mj_narrowphase(const mjModel* m, mjData* d, int npair, size_t parena
   {
     mj_markStack(d);
     int nactive = (nchunk < 2) ? 1 : nthread;
-    arg.epabuffer = has_ccd ? mj_stackAllocByte(d, ccd_size * nactive, sizeof(mjtNum)) : NULL;
+    arg.epabuffer = has_ccd ? mj_stackAllocByte(d, ccd_size * nactive, mjCCD_ALIGN) : NULL;
     arg.sdfbuffer = has_sdf ? mj_stackAllocByte(d, sdf_size * nactive, sizeof(mjtNum)) : NULL;
     mju_dispatch(m, d, collisionTask, &arg, nchunk);
     mj_freeStack(d);

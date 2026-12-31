@@ -344,12 +344,15 @@ class DeterminismType(enum.IntFlag):
   ALL = CONTACTS | CONSTRAINT | ATOMICS
 
 
+FLEXCONTACT_OMEGA2 = 5e7
+IPC_ELASTIC_MU_SCALE = 20.0
+
 IPC_FLEX_ERRORS = (
   "",
   "IPC mode: flex has free vertices under a jointed body; pin them or attach the flex to a static body",
   "IPC mode: flex is pinned to a body whose chain moves on a joint that is not a slide; "
   "pin flexes to static bodies or to bodies on slide joints only",
-  "IPC mode: interpolated 2D flexes are not supported",
+  "IPC mode: shell-cage and quadratic interpolated flexes are not supported",
   "IPC mode: flex adhesion is not supported",
 )
 
@@ -1503,7 +1506,7 @@ class Model:
     jnt_qposadr: start addr in 'qpos' for joint's data       (njnt,)
     jnt_dofadr: start addr in 'qvel' for joint's data        (njnt,)
     jnt_bodyid: id of joint's body                           (njnt,)
-    jnt_actuatorid: actuator contributing damping/armature   (njnt,)
+    jnt_actuatorid: damping/armature/gravcomp/efficiency     (njnt,)
     jnt_plasticadr: start addr in plastic state (-1: none)   (njnt,)
     jnt_limited: does joint have limits                      (njnt,)
     jnt_actfrclimited: does joint have actuator force limits (njnt,)
@@ -1655,6 +1658,7 @@ class Model:
     flex_bending: bending stiffness                          (nflexbending,)
     flex_damping: Rayleigh's damping coefficient             (nflex,)
     flex_viscosity: SPH dynamic viscosity (dim=0 only)       (nflex,)
+    flex_restdensity: SPH rest density (dim=0 only)          (nflex,)
     flex_yield: plastic yield strain (stretch, bend; 0: elastic) (nflex, 2)
     flex_edgestiffness: edge stiffness                       (nflex,)
     flex_edgedamping: edge damping                           (nflex,)
@@ -1733,7 +1737,7 @@ class Model:
     tendon_capadr: start addr of frictional bends (-1: none) (ntendon,)
     tendon_capnum: number of frictional bends                (ntendon,)
     tendon_slipadr: start addr in ten_Jslip (-1: none)       (ntendon,)
-    tendon_actuatorid: actuator adding damping/armature      (ntendon,)
+    tendon_actuatorid: actuator w/ damping/armature/efficiency (ntendon,)
     tendon_plasticadr: start addr in plastic state (-1: none) (ntendon,)
     tendon_treenum: number of trees along tendon's path      (ntendon,)
     tendon_treeid: first two tree ids along tendon's path    (ntendon, 2)
@@ -1787,6 +1791,8 @@ class Model:
     actuator_damping: linear damping coefficient             (*, nactuator)
     actuator_dampingpoly: high-order damping coefficients    (*, nactuator, 2)
     actuator_armature: armature added to target              (*, nactuator)
+    actuator_gravcomp: apply joint gravcomp via actuator     (nactuator,)
+    actuator_efficiency: forward and backdrive efficiency    (*, nactuator, 2)
     actuator_group: group for visibility and disabling       (nactuator,)
     actuator_forcelimited: is force limited                  (nactuator,)
     actuator_forcerange: range of forces                     (*, nactuator, 2)
@@ -1878,16 +1884,29 @@ class Model:
     Minv_block_adr: offset of the dof's tree block in the packed inverse inertia (nv,)
     Minv_block_dofmax: number of dofs of the largest tree
     flg_adhesion: flag indicating if model has passive adhesion
+    flg_efficiency: whether any actuator has efficiency < 1
     flg_gravcomp: whether any body has non-zero gravcomp
     has_fluid: True if wind, density, or viscosity are non-zero at put_model time
     flg_surfacevel: whether model has non-zero surfacevel
     has_sdf_geom: whether the model contains SDF geoms
     has_flex_selfcollide: whether any flex has self-collision enabled
+    has_flex_selfcollide_native: whether any non-per-flex-IPC flex has self-collision enabled
+    has_flex_selfcollide_ipc: whether any non-IPC flex has self-collision enabled under global IPC
     has_flex_flex_collide: whether at least two flexes have dynamic BVHs
-    has_flex_geom_contact: whether any geom-flex pair can collide at put_model
-    has_flex_elem_geom_contact: whether any element-colliding geom-flex pair can collide at
+    has_flex_geom_contact: whether any non-per-flex-IPC geom-flex pair can collide at put_model
+    has_flex_geom_contact_ipc: whether any non-IPC geom-flex pair can collide under global IPC
+    has_flex_elem_geom_contact: whether any non-per-flex-IPC element-colliding geom-flex pair can
+      collide at put_model
+    has_flex_elem_geom_contact_ipc: whether any non-IPC element-colliding geom-flex pair can
+      collide under global IPC
+    has_flex_elem_geom_3d: whether any non-per-flex-IPC element-colliding geom-flex pair involves
+      a 3D flex
+    has_flex_elem_geom_3d_ipc: whether any non-IPC element-colliding geom-flex pair involves a 3D
+      flex under global IPC
+    has_flex_flex_contact: whether any distinct non-per-flex-IPC flex-flex pair can collide at
       put_model
-    has_flex_flex_contact: whether any distinct flex-flex pair can collide at put_model
+    has_flex_flex_contact_ipc: whether any distinct non-IPC flex-flex pair can collide under global
+      IPC
     has_flex_rod_box: whether any 1D flex rod uses a box cross-section
     has_flex_snh: whether any flex uses 3D SNH elasticity
     has_non_simple_flex: whether any flex has non-simple vertex bodies
@@ -1895,6 +1914,7 @@ class Model:
     has_flex_elasticity: whether any non-interpolated flex has element stiffness at put_model
     has_flex_2d_bending: whether any non-interpolated 2D flex has bending data at put_model
     has_flex_viscosity: whether any non-rigid dim=0 flex has positive SPH viscosity
+    has_flex_pressure: whether any non-rigid dim=0 flex has positive SPH rest density
     has_flex_stiff: whether any flex contributes elastic stiffness
     has_tendon_stiffness: whether any tendon has positive stiffness
     has_tendon_damping: whether any tendon has positive damping
@@ -1908,8 +1928,9 @@ class Model:
     efm_max_chain: maximum kinematic chain length in general efm_K CSR
     flex_interp_assemblable: whether interpolated flex stiffness can be assembled into efm_K
     has_unsupported_flex_interp: whether model has unsupported flex interpolation orders
-    ipc_flex_error: IPC 2D flex topology validation error code (0 if valid)
-    ipc_max_pin_dofs: maximum carrier-chain DOFs on any pinned 2D flex vertex
+    ipc_flex_error: IPC flex topology validation error code (0 if valid)
+    ipc_max_pin_dofs: maximum carrier-chain DOFs on any pinned IPC vertex or node
+    ipc_fric_max_dof: deduplicated upper bound on DOFs per IPC friction row
     ipc_max_ngv: upper bound on static geom corner features per world for IPC
     ipc_max_nge: upper bound on static geom edge features per world for IPC
     has_ellipsoid_geom: whether the model contains ellipsoid geoms
@@ -1919,7 +1940,11 @@ class Model:
     has_1d_flex: whether the model contains 1D flexes
     has_2d_flex: whether the model contains 2D flexes
     has_flex_ipc: whether any flex enables per-flex IPC contact
-    has_non_ipc_2d_flex: whether any 2D flex does not enable per-flex IPC contact
+    has_ipc_eligible_flex: whether any flex is supported by IPC
+    has_ipc_interp_flex: whether any IPC-eligible flex uses trilinear interpolation
+    has_flex_ipc_interp: whether any per-flex IPC flex uses trilinear interpolation
+    has_non_ipc_flex: whether any flex does not enable per-flex IPC contact
+    has_non_ipc_global_flex: whether any flex stays native under global IPC
     has_3d_flex: whether the model contains 3D flexes
     has_reducible_flex: whether the model contains rigid or interpolated flexes
     has_reducible_flex_pair: whether a reducible flex-flex or self-collision pair can occur
@@ -2062,7 +2087,7 @@ class Model:
     flex_shelladr: maps each flex to its start shell index                  (nflex,)
     flex_simple: whether all vertices of flex are on simple bodies          (nflex,)
     flex_stiff_possible: whether flex contributes elastic stiffness         (nflex,)
-    flex_efcnum: number of edge equality rows (non-rigid edges)             (nflex,)
+    flex_efcnum: number of edge equality rows (non-rigid edges with DOFs)   (nflex,)
     flex_efcnnz: number of Jacobian nonzeros in edge equality rows          (nflex,)
     flexedge_efcadr: row of the edge among its flex's edge equality rows,   (nflexedge,)
                      -1 if the edge has no row
@@ -2111,6 +2136,19 @@ class Model:
     flex_visc_dof_vertadr: CSR start index per DOF into flex_visc_dof_vert  (nflexviscdof,)
     flex_visc_dof_vertnum: number of viscous vertices affected by each DOF  (nflexviscdof,)
     flex_visc_dof_vert: sorted viscous vertex ids affected by each DOF      (nflexviscdofvert,)
+    flex_nodeflexid: maps each node index directly to its flexid            (nflexnode,)
+    ipc_tri_adr: first IPC surface triangle address per flex (-1: none)     (nflex,)
+    ipc_tri: 3 global vertex ids per IPC surface triangle                   (nipctri, 3)
+    ipc_tri_edge: 3 global IPC edge ids per IPC surface triangle            (nipctri, 3)
+    ipc_edge: 2 global vertex ids per IPC surface edge                      (nipcedge, 2)
+    ipc_edge_tri: minimum incident global IPC triangle id per surface edge  (nipcedge,)
+    ipc_vert_is_surf: True for surface vertices of IPC-eligible flexes      (nflexvert,)
+    ipc_tet_adr: first IPC tet mapping address per flex (-1: not 3D IPC)    (nflex,)
+    ipc_tet_tri: up to 4 global IPC triangle ids per 3D tet (-1: sentinel)  (nipctet, 4)
+    ipc_vert_cell_lo: lower trilinear cell coords per vertex                (nipcinterpvert, 3)
+    ipc_vert_cell_hi: upper trilinear cell coords per vertex                (nipcinterpvert, 3)
+    ipc_vert_varea: rest boundary dual area per vertex (physical=0)         (nipcinterpvert,)
+    ipc_node_emass: rest elastic stiffness floor per lattice node           (nipcinterpnode,)
   """
 
   nq: int
@@ -2366,6 +2404,7 @@ class Model:
   flex_bending: array("nflexbending", float)
   flex_damping: array("nflex", float)
   flex_viscosity: array("nflex", float)
+  flex_restdensity: array("nflex", float)
   flex_yield: array("nflex", wp.vec2)
   flex_edgestiffness: array("nflex", float)
   flex_edgedamping: array("nflex", float)
@@ -2498,6 +2537,8 @@ class Model:
   actuator_damping: array("*", "nactuator", float)
   actuator_dampingpoly: array("*", "nactuator", wp.vec2)
   actuator_armature: array("*", "nactuator", float)
+  actuator_gravcomp: array("nactuator", bool)
+  actuator_efficiency: array("*", "nactuator", wp.vec2)
   actuator_group: array("nactuator", int)
   actuator_forcelimited: array("nactuator", bool)
   actuator_forcerange: array("*", "nactuator", wp.vec2)
@@ -2585,15 +2626,23 @@ class Model:
   Minv_block_adr: array("nv", int)
   Minv_block_dofmax: int
   flg_adhesion: bool
+  flg_efficiency: bool
   flg_gravcomp: array(1, int)
   has_fluid: bool
   flg_surfacevel: bool
   has_sdf_geom: bool
   has_flex_selfcollide: bool
+  has_flex_selfcollide_native: bool
+  has_flex_selfcollide_ipc: bool
   has_flex_flex_collide: bool
   has_flex_geom_contact: bool
+  has_flex_geom_contact_ipc: bool
   has_flex_elem_geom_contact: bool
+  has_flex_elem_geom_contact_ipc: bool
+  has_flex_elem_geom_3d: bool
+  has_flex_elem_geom_3d_ipc: bool
   has_flex_flex_contact: bool
+  has_flex_flex_contact_ipc: bool
   has_flex_rod_box: bool
   has_flex_snh: bool
   has_non_simple_flex: bool
@@ -2601,6 +2650,7 @@ class Model:
   has_flex_elasticity: bool
   has_flex_2d_bending: bool
   has_flex_viscosity: bool
+  has_flex_pressure: bool
   has_flex_stiff: bool
   has_tendon_stiffness: bool
   has_tendon_damping: bool
@@ -2616,6 +2666,7 @@ class Model:
   has_unsupported_flex_interp: bool
   ipc_flex_error: int
   ipc_max_pin_dofs: int
+  ipc_fric_max_dof: int
   ipc_max_ngv: int
   ipc_max_nge: int
   has_ellipsoid_geom: bool
@@ -2625,7 +2676,11 @@ class Model:
   has_1d_flex: bool
   has_2d_flex: bool
   has_flex_ipc: bool
-  has_non_ipc_2d_flex: bool
+  has_ipc_eligible_flex: bool
+  has_ipc_interp_flex: bool
+  has_flex_ipc_interp: bool
+  has_non_ipc_flex: bool
+  has_non_ipc_global_flex: bool
   has_3d_flex: bool
   has_reducible_flex: bool
   has_reducible_flex_pair: bool
@@ -2802,6 +2857,19 @@ class Model:
   flex_visc_dof_vertadr: array("nflexviscdof", int)
   flex_visc_dof_vertnum: array("nflexviscdof", int)
   flex_visc_dof_vert: array("nflexviscdofvert", int)
+  flex_nodeflexid: array("nflexnode", int)
+  ipc_tri_adr: array("nflex", int)
+  ipc_tri: array("nipctri", wp.vec3i)
+  ipc_tri_edge: array("nipctri", wp.vec3i)
+  ipc_edge: array("nipcedge", wp.vec2i)
+  ipc_edge_tri: array("nipcedge", int)
+  ipc_vert_is_surf: array("nflexvert", bool)
+  ipc_tet_adr: array("nflex", int)
+  ipc_tet_tri: array("nipctet", wp.vec4i)
+  ipc_vert_cell_lo: array("nipcinterpvert", wp.vec3i)
+  ipc_vert_cell_hi: array("nipcinterpvert", wp.vec3i)
+  ipc_vert_varea: array("nipcinterpvert", float)
+  ipc_node_emass: array("nipcinterpnode", float)
 
 
 class ContactType(enum.IntFlag):
@@ -3390,7 +3458,7 @@ class InverseContext:
   # discrete integrator effective-metric scratch (see SolverContext)
   efm_con: Optional[tuple] = None
   flex_scratch: Optional[tuple] = None
-  visc_state: Optional[Any] = None
+  sph_state: Optional[Any] = None
   tw_diag: Optional[wp.array] = None
 
 
@@ -3428,7 +3496,8 @@ class SolverContext:
   # inside wp.capture_while where memory cannot be allocated (None otherwise)
   efm_con: Optional[tuple] = None
   flex_scratch: Optional[tuple] = None
-  visc_state: Optional[Any] = None
+  sph_state: Optional[Any] = None
+  pressure: Optional[Any] = None
   solve_ld_scratch: Optional[wp.array] = None
   tw_diag: Optional[wp.array] = None
   tree_blk_val: Optional[wp.array] = None

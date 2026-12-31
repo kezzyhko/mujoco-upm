@@ -114,6 +114,7 @@ typedef struct {
   char is_dim3;                   // 1 if dim-3 shell tables below are populated
   char built;                     // 1 if surface tables are populated (dim-3 is built lazily)
   char rad_unif;                  // 1 if all vertices of this flex share radius rmax
+  char rad_pos;                   // 1 if all vertices of this flex have positive radius
   int ned;                        // edges per surface element (3 for dim >= 2, 1 for dim 1)
   int edgenum;                    // number of surface edges
   const int* tri;                 // surface triangles (3 ints each; flex_elem or flex_shell)
@@ -133,6 +134,7 @@ typedef struct {
   char lazy_geom;         // 1 if gv_buf/ge_buf are populated lazily on demand (append-only)
   char any_non1d;         // 1 if any dynamic flex has dim != 1
   char has_sdf;           // 1 if any eligible static geom is mjGEOM_SDF
+  char has_adh_reach;     // 1 if any vertex has positive adh_reach in current call
   char* fdyn;             // 1 if flex k has any dynamic vertex                              (nfd)
   char* is_surf;          // 1 if point lies on surface (NULL if no dim-3 flex)              (nfv)
   char* fok;              // static flex-pair filter (masks, selfcollide, static-static) (nfd*nfd)
@@ -144,7 +146,14 @@ typedef struct {
   mjtNum* dl;             // per-point sweep travel scratch                                  (nfv)
   mjtNum* fsweep;         // per-flex max travel scratch                                     (nfd)
   mjtNum* fstale;         // per-flex max BVH staleness scratch                              (nfd)
+  mjtNum* fstale_lo;      // per-flex signed min (x - flexvert_xpos) per axis              (3*nfd)
+  mjtNum* fstale_hi;      // per-flex signed max (x - flexvert_xpos) per axis              (3*nfd)
+  mjtNum* fdisp_lo;       // per-flex signed min (dto - dfrom) per axis                    (3*nfd)
+  mjtNum* fdisp_hi;       // per-flex signed max (dto - dfrom) per axis                    (3*nfd)
+  char* fdir_ok;          // 1 if fstale_{lo,hi} and fdisp_{lo,hi} are all finite            (nfd)
   mjtNum* rmax;           // per-flex max vertex radius scratch                              (nfd)
+  const mjtNum* adh_reach;  // optional per-vertex adhesive reach (NULL if none)             (nfv)
+  mjtNum* adh_rmax;         // per-flex max adhesive reach scratch                           (nfd)
   mjtNum* fbox;           // per-flex dynamic vert box [c(3), h(3), marg] (<0 if none)     (7*nfd)
   mjtNum* fboxG;          // per-flex static-geom BVH reach scratch                          (nfd)
   mjtNum* fgeps;          // per-flex static-geom rounding slack (<0 if ineligible)          (nfd)
@@ -170,6 +179,7 @@ typedef struct {
   int* gegeom_buf;        // bound lazy geom-edge owner buffer (caller-owned)
   int ngv_cur, nge_cur;   // current lazy feature counts (monotonically appended)
   int gv_cap, ge_cap;     // capacities of gv_buf/ge_buf
+  size_t cand_block_hint;  // threaded block-pool initial slab hint (blocks)
 } mjcCandTopo;
 
 // initialize per-step broad-phase topology on the caller's mjData stack frame
@@ -184,6 +194,11 @@ int mjc_candTopoGeomCap(const mjModel* m, const mjcCandTopo* topo, int* gvcap, i
 // bind caller-allocated feature buffers to topo for lazy, append-only static-geom extraction
 MJAPI void mjc_candTopoBindGeomBuf(mjcCandTopo* topo, mjtNum* gv, mjtNum* ge, int* gvgeom,
                                    int* gegeom, int gvcap, int gecap);
+
+// bind optional per-vertex minimum midsurface detection reach (nfv, NULL to disable) applied only
+// to mjcFLEX_VERT_TRI (max over the 4 vertices) and mjcFLEX_VERT_GEOM (vertex reach), raising the
+// static cutoff m0 to max(bo + pb, adh) without altering mjc_pairBand or edge/corner pair types
+MJAPI void mjc_candTopoBindAdhReach(mjcCandTopo* topo, const mjtNum* adh_reach);
 
 // mjc_candidates reusing a per-step mjcCandTopo (caller's stack frame stays active across calls);
 // when external gvgeom/gegeom are sorted and eligible, coordinates are assumed to match
@@ -203,6 +218,14 @@ MJAPI int mjc_candidates(const mjModel* m, mjData* d, const mjtNum* x, const mjt
                          const mjtNum* dfrom, const mjtNum* dto, mjtNum ghat, int nfv, int npt,
                          const int* fidx, const int* pjnv, const int* flist, const int* fxadr,
                          int nfd, const int* pt2flex, mjcFlexPair** cand);
+
+// Conservative-advancement gap-closure threshold and motion multipliers shared between mjc_advance
+// and ipc_canReuseCand0; keep these in sync whenever mjc_advance's floor or motion bounds change
+// so outer == 0 candidate reuse never skips a pair that could close in mjc_advance.
+#define mjcADVANCE_GAP_FRAC      ((mjtNum)0.8)   // skip CCD when l <= 0.8 * g0 (20% gap floor)
+#define mjcADVANCE_SDF_LIPSCHITZ ((mjtNum)2.0)   // octree SDF exterior |grad phi| <= sqrt(3) < 2
+#define mjcADVANCE_SELF_BOUND    ((mjtNum)2.32)  // upper bound on mean-removed 3D self motion (4/sqrt(3))
+#define mjcCAND0_MARGIN_FRAC     ((mjtNum)0.79)  // strict outer == 0 reuse margin (< mjcADVANCE_GAP_FRAC)
 
 // Conservative advancement: the largest alpha in [0, 1] such that moving every point from x by
 // alpha*dxw (per point, 3 per point; a point that does not move has zeros) keeps every candidate's

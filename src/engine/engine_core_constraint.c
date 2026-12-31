@@ -591,17 +591,35 @@ static const mjtNum* flexStrainCell(const mjModel* m, int eq_id, int* npe_out, i
   int ndof_elem = 3*npe;
 
   *npe_out = npe;
-  *neig_out = 0;
   const mjtNum* k_elem = NULL;
   if (m->flex_stiffnessadr[f] >= 0) {
     k_elem = m->flex_stiffness + m->flex_stiffnessadr[f] + elem_idx*ndof_elem*ndof_elem;
-    *neig_out = (int)k_elem[0];
+  }
+  if (neig_out) {
+    *neig_out = k_elem ? (int)k_elem[0] : 0;
   }
   if (gindices) {
     mju_flexGatherCellState(order, cy, cz, ci, cj, ck,
                             NULL, NULL, NULL, NULL, NULL, NULL, gindices, NULL);
   }
   return k_elem;
+}
+
+
+// structural nonzeros in the edge constraint; distinct weld roots can both be DOF-less
+static inline int flexEdgeNnz(const mjModel* m, int e) {
+  return m->flexedge_rigid[e] ? 0 : m->flexedge_J_rownnz[e];
+}
+
+
+// return 1 if flex edge e has a constraint row: rigid edges have none, and mj_addConstraint drops
+// rows with an empty (sparse) or all-zero (dense) Jacobian
+static inline int flexEdgeHasRow(const mjModel* m, const mjData* d, int e, int issparse) {
+  int nnz = flexEdgeNnz(m, e);
+  if (!nnz) {
+    return 0;
+  }
+  return issparse || !mju_isZero(d->flexedge_J + m->flexedge_J_rowadr[e], nnz);
 }
 
 
@@ -991,12 +1009,12 @@ static void mj_instantiateEquality(const mjModel* m, mjData* d) {
     }
 
   case mjEQ_FLEX:
-    // edge constraint mode: add one constraint per non-rigid edge
+    // edge constraint mode: add one constraint per non-rigid edge with nonzero Jacobian
     flex_edgeadr = m->flex_edgeadr[id[0]];
     flex_edgenum = m->flex_edgenum[id[0]];
     for (int e=flex_edgeadr; e < flex_edgeadr+flex_edgenum; e++) {
-      // skip rigid
-      if (m->flexedge_rigid[e]) {
+      // skip rigid or zero Jacobian
+      if (!flexEdgeHasRow(m, d, e, issparse)) {
         continue;
       }
 
@@ -1322,8 +1340,9 @@ static int mj_instantiateFriction(const mjModel* m, mjData* d, int count_only, i
 
   // find frictional DOFs
   for (int i=0; i < nv; i++) {
-    // no friction loss: skip
-    if (!m->dof_frictionloss[i]) {
+    // no friction loss and no load-dependent actuator efficiency: skip
+    if (!m->dof_frictionloss[i] &&
+        !(m->flg_efficiency && mj_actuatorHasEfficiency(m, mjOBJ_JOINT, m->dof_jntid[i]))) {
       continue;
     }
 
@@ -1354,7 +1373,8 @@ static int mj_instantiateFriction(const mjModel* m, mjData* d, int count_only, i
 
   // find frictional tendons
   for (int i=0; i < m->ntendon; i++) {
-    if (m->tendon_frictionloss[i] > 0) {
+    if (m->tendon_frictionloss[i] > 0 ||
+        (m->flg_efficiency && mj_actuatorHasEfficiency(m, mjOBJ_TENDON, i))) {
       // sleeping tendon: skip
       if (sleep_filter && mj_tendonSleepState(m, d, i) == mjS_ASLEEP) {
         continue;
@@ -2575,14 +2595,15 @@ static mjNOINLINE mjtNum diagApproxCapstan(const mjModel* m, const mjData* d, in
 // compute diagApprox, optionally reusing precomputed flex contact (tran, rot) from con_diag
 static void diagApprox(const mjModel* m, mjData* d, const mjtNum* con_diag) {
   int id, dim, b1, b2, f, weldcnt = 0;
-  int nefc = d->nefc;
+  int ne = d->ne, nefc = d->nefc, issparse = mj_isSparse(m);
+  const int* efc_id = d->efc_id;
   mjtNum tran, rot, fri, *dA = d->efc_diagA;
   mjContact* con = NULL;
 
   // loop over all constraints, compute approximate inverse inertia
   for (int i=0; i < nefc; i++) {
     // get constraint id
-    id = d->efc_id[i];
+    id = efc_id[i];
 
     // process according to constraint type
     switch ((mjtConstraint) d->efc_type[i]) {
@@ -2624,12 +2645,12 @@ static void diagApprox(const mjModel* m, mjData* d, const mjtNum* con_diag) {
         break;
 
       case mjEQ_FLEX:
-        // process all non-rigid edges for this flex
+        // process all edges of this flex which have a row
         f = m->eq_obj1id[id];
         int flex_edgeadr = m->flex_edgeadr[f];
         int flex_edgenum = m->flex_edgenum[f];
         for (int e=flex_edgeadr; e<flex_edgeadr+flex_edgenum; e++) {
-          if (!m->flexedge_rigid[e]) {
+          if (flexEdgeHasRow(m, d, e, issparse)) {
             dA[i++] = m->flexedge_invweight0[e];
           }
         }
@@ -2646,9 +2667,9 @@ static void diagApprox(const mjModel* m, mjData* d, const mjtNum* con_diag) {
 
         // volume mode: avg inv weight of 3D cell's nodes
         int nstart = m->flex_nodeadr[flex_id];
-        int npe, nconstraint;
+        int npe;
         int gindices[125];
-        flexStrainCell(m, id, &npe, &nconstraint, gindices);
+        flexStrainCell(m, id, &npe, NULL, gindices);
 
         mjtNum avg_invweight = 0;
         for (int n = 0; n < npe; n++) {
@@ -2656,7 +2677,9 @@ static void diagApprox(const mjModel* m, mjData* d, const mjtNum* con_diag) {
           avg_invweight += m->body_invweight0[2*bodyid];
         }
         avg_invweight /= npe;
-        for (int c = 0; c < nconstraint; c++) {
+
+        // dense mode can drop individual eigenmodes with zero Jacobian
+        while (i < ne && efc_id[i] == id) {
           dA[i++] = avg_invweight;
         }
 
@@ -3571,25 +3594,11 @@ static int countEquality(const mjModel* m, mjData* d, int* nnz) {
       flex_edgeadr = m->flex_edgeadr[id[0]];
       flex_edgenum = m->flex_edgenum[id[0]];
 
-      // init with all edges, subtract rigid later
-      size = flex_edgenum;
-
-      // process edges of this flex
+      // count structurally nonempty edges; dense mode may drop more at instantiation
       for (int e=flex_edgeadr; e < flex_edgeadr+flex_edgenum; e++) {
-        // rigid: reduce size and skip
-        if (m->flexedge_rigid[e]) {
-          size--;
-          continue;
-        }
-
-        // accumulate NV if needed
-        if (nnz) {
-          int b1 = m->flex_vertbodyid[m->flex_vertadr[id[0]] + m->flex_edge[2*e]];
-          int b2 = m->flex_vertbodyid[m->flex_vertadr[id[0]] + m->flex_edge[2*e+1]];
-          NV += mj_jacDifPair(m, NULL, chain, b1, b2, NULL, NULL,
-                              NULL, NULL, NULL, NULL, NULL, NULL, issparse,
-                              /*flg_skipcommon=*/0);
-        }
+        int n = flexEdgeNnz(m, e);
+        size += (n > 0);
+        NV += n;
       }
       break;
 
@@ -4403,17 +4412,36 @@ void mj_referenceConstraint(const mjModel* m, mjData* d) {
                      -kbip[0]*kbip[2]*(d->efc_pos[i]-d->efc_margin[i] + shift*d->efc_vel[i]);
   }
 
-  // subtract Jdot*v correction for connect/weld equality constraints
-  if (d->ne > 0) {
-    mj_Jdotv(m, d, d->efc_aref);
-  }
-
   // implicit rows: divide by the factor which scaled the row weight in mj_makeImpedance;
   // weight and reference are one identity, neither is valid alone
   if (metric) {
-    for (int i=0; i < nefc; i++) {
+    int ne = d->ne;
+
+    // subtract Jdot*v with the chord-consistent midpoint factor (1 + 1/f)/2;
+    // use a zeroed buffer to avoid cancellation against stiff rows and f*jdv overflow
+    if (ne > 0) {
+      mj_markStack(d);
+      mjtNum* jdv = mjSTACKALLOC(d, ne, mjtNum);
+      mju_zero(jdv, ne);
+      mj_Jdotv(m, d, jdv);  // stores -Jdot*v
+      for (int i=0; i < ne; i++) {
+        mjtNum f = implicitFactor(KBIP + 4*i, h);
+        d->efc_aref[i] /= f;
+        if (jdv[i] != 0) {
+          d->efc_aref[i] += jdv[i] * (1 + 1/f) / 2;
+        }
+      }
+      mj_freeStack(d);
+    }
+
+    for (int i=ne; i < nefc; i++) {
       d->efc_aref[i] /= implicitFactor(KBIP + 4*i, h);
     }
+  }
+
+  // subtract Jdot*v correction for connect/weld equality constraints
+  else if (d->ne > 0) {
+    mj_Jdotv(m, d, d->efc_aref);
   }
 
   // bias adhesive contact rows: a force offset (D*R*edge = edge), independent of the row factor,
@@ -6134,18 +6162,199 @@ void mj_constraintUpdateCapstan(int ne, int nf, int nefc,
 }
 
 
+// accumulate one actuator's load-dependent friction increment and midpoint shift
+static void addActuatorEfficiency(const mjModel* m, const mjData* d, int a, int sleep_filter,
+                                  mjtNum* floss_add, mjtNum* shift) {
+  const mjtNum* eta = m->actuator_efficiency + 2*a;
+  if (eta[0] >= 1 && eta[1] >= 1) {
+    return;
+  }
+  if (mjACTUATORDISABLED(a)) {
+    return;
+  }
+  if (sleep_filter && mj_actuatorSleepState(m, d, a) == mjS_ASLEEP) {
+    return;
+  }
+  int oadr = m->actuator_outadr[a];
+  mjtNum tau_m = d->actuator_force[oadr] * m->actuator_gear[6*oadr];
+  if (tau_m == 0) {
+    return;
+  }
+  mjtNum mu_avg, mu_dif;
+  mj_actuatorEfficiencyMu(eta, &mu_avg, &mu_dif);
+  if (floss_add) *floss_add += mu_avg * mju_abs(tau_m);
+  if (shift) *shift += mu_dif * tau_m;
+}
+
+
+// sum actuator-efficiency friction bound increment and midpoint shift for one friction row
+void mj_efficiencyRow(const mjModel* m, const mjData* d, int efc_type, int efc_id,
+                      mjtNum* floss_add, mjtNum* shift) {
+  if (floss_add) *floss_add = 0;
+  if (shift) *shift = 0;
+  if (!m->flg_efficiency || mjDISABLED(mjDSBL_ACTUATION) || mjDISABLED(mjDSBL_FRICTIONLOSS)) {
+    return;
+  }
+
+  int is_joint, id, actuatorid;
+  if (efc_type == mjCNSTR_FRICTION_DOF) {
+    is_joint = 1;
+    id = m->dof_jntid[efc_id];
+    actuatorid = m->jnt_actuatorid[id];
+  } else if (efc_type == mjCNSTR_FRICTION_TENDON) {
+    is_joint = 0;
+    id = efc_id;
+    actuatorid = m->tendon_actuatorid[id];
+  } else {
+    return;
+  }
+  if (actuatorid == -1) {
+    return;
+  }
+
+  int sleep_filter = mjENABLED(mjENBL_SLEEP) && d->ntree_awake < m->ntree;
+  if (actuatorid >= 0) {
+    addActuatorEfficiency(m, d, actuatorid, sleep_filter, floss_add, shift);
+    return;
+  }
+
+  // actuatorid < -1: scan all actuators targeting this joint or tendon
+  for (int k=0; k < m->nactuator; k++) {
+    if (m->actuator_trnid[2*k] != id) {
+      continue;
+    }
+    int trn = m->actuator_trntype[k];
+    if (is_joint ? (trn != mjTRN_JOINT && trn != mjTRN_JOINTINPARENT) : (trn != mjTRN_TENDON)) {
+      continue;
+    }
+    addActuatorEfficiency(m, d, k, sleep_filter, floss_add, shift);
+  }
+}
+
+
+// overwrite scalar friction-row efc_frictionloss with base + load-dependent loss; optionally fill
+// shift[0..d->nf-1] and return 1 if any shift is nonzero
+int mj_efficiencyRefresh(const mjModel* m, mjData* d, mjtNum* shift) {
+  int ne = d->ne, nf = d->nf;
+  if (!m->flg_efficiency || nf <= 0 || mjDISABLED(mjDSBL_FRICTIONLOSS)) {
+    if (shift && nf > 0) {
+      mju_zero(shift, nf);
+    }
+    return 0;
+  }
+
+  int has_shift = 0;
+  for (int k=0; k < nf; k++) {
+    int r = ne + k;
+    int tp = d->efc_type[r];
+    int id = d->efc_id[r];
+    mjtNum base;
+    if (tp == mjCNSTR_FRICTION_DOF) {
+      base = m->dof_frictionloss[id];
+    } else if (tp == mjCNSTR_FRICTION_TENDON) {
+      base = m->tendon_frictionloss[id];
+    } else {
+      if (shift) shift[k] = 0;
+      continue;
+    }
+
+    mjtNum floss_add = 0, s = 0;
+    mj_efficiencyRow(m, d, tp, id, &floss_add, shift ? &s : NULL);
+    d->efc_frictionloss[r] = base + floss_add;
+    if (shift) {
+      shift[k] = s;
+      if (s != 0) {
+        has_shift = 1;
+      }
+    }
+  }
+  return has_shift;
+}
+
+
+// add scale * J_f' * shift to res (length nv) for scalar friction rows
+void mj_efficiencyAddJacT(const mjModel* m, const mjData* d, mjtNum* res,
+                          const mjtNum* shift, mjtNum scale) {
+  int ne = d->ne, nf = d->nf;
+  for (int k=0; k < nf; k++) {
+    mjtNum s = shift[k];
+    if (!s) {
+      continue;
+    }
+    s *= scale;
+    int r = ne + k;
+    int id = d->efc_id[r];
+    if (d->efc_type[r] == mjCNSTR_FRICTION_DOF) {
+      res[id] += s;
+    } else if (d->efc_type[r] == mjCNSTR_FRICTION_TENDON) {
+      int end = m->ten_J_rowadr[id] + m->ten_J_rownnz[id];
+      for (int j=m->ten_J_rowadr[id]; j < end; j++) {
+        res[m->ten_J_colind[j]] += s * d->ten_J[j];
+      }
+    }
+  }
+}
+
+
 // compute efc_state, efc_force, qfrc_constraint
 // optional: cost(qacc) = s_hat(jar) where jar = Jac*qacc-aref
 void mj_constraintUpdate(const mjModel* m, mjData* d, const mjtNum* jar, mjtNum cost[1]) {
+  int ne = d->ne, nf = d->nf, nefc = d->nefc;
+  int has_eff = m->flg_efficiency && nf > 0 &&
+                !mjDISABLED(mjDSBL_FRICTIONLOSS) && !mjDISABLED(mjDSBL_ACTUATION);
+  int has_shift = 0;
+  const mjtNum* jar_use = jar;
+  mjtNum* shift = NULL;
+
+  // translate asymmetric actuator-efficiency friction rows into the symmetric box
+  if (has_eff) {
+    mj_markStack(d);
+    shift = mjSTACKALLOC(d, nf, mjtNum);
+    for (int k=0; k < nf; k++) {
+      int r = ne + k;
+      mj_efficiencyRow(m, d, d->efc_type[r], d->efc_id[r], NULL, shift + k);
+      if (shift[k] != 0) {
+        has_shift = 1;
+      }
+    }
+    if (has_shift) {
+      mjtNum* jar_s = mjSTACKALLOC(d, nefc, mjtNum);
+      mju_copy(jar_s, jar, nefc);
+      for (int k=0; k < nf; k++) {
+        jar_s[ne+k] -= d->efc_R[ne+k] * shift[k];
+      }
+      jar_use = jar_s;
+    }
+  }
+
   if (m->ncap) {
-    mj_constraintUpdateCapstan(d->ne, d->nf, d->nefc, d->efc_D, d->efc_R, d->efc_frictionloss,
-                               jar, d->efc_type, d->efc_id, d->contact, m->cap_tendonid,
+    mj_constraintUpdateCapstan(ne, nf, nefc, d->efc_D, d->efc_R, d->efc_frictionloss,
+                               jar_use, d->efc_type, d->efc_id, d->contact, m->cap_tendonid,
                                d->cap_beta, d->cap_weight, d->ten_tref, d->efc_state,
                                d->efc_force, cost);
   } else {
-    mj_constraintUpdate_impl(d->ne, d->nf, d->nefc, d->efc_D, d->efc_R, d->efc_frictionloss,
-                             jar, d->efc_type, d->efc_id, d->contact, d->efc_state,
+    mj_constraintUpdate_impl(ne, nf, nefc, d->efc_D, d->efc_R, d->efc_frictionloss,
+                             jar_use, d->efc_type, d->efc_id, d->contact, d->efc_state,
                              d->efc_force, cost);
   }
+
+  // map translated-box friction force and cost back to unshifted coordinates (s_asym(0) = 0)
+  if (has_shift) {
+    for (int k=0; k < nf; k++) {
+      mjtNum s = shift[k];
+      if (!s) {
+        continue;
+      }
+      int r = ne + k;
+      d->efc_force[r] -= s;
+      if (cost) {
+        *cost += s * (jar[r] - d->efc_R[r] * s / 2);
+      }
+    }
+  }
+  if (has_eff) {
+    mj_freeStack(d);
+  }
+
   mj_mulJacTVec(m, d, d->qfrc_constraint, d->efc_force);
 }

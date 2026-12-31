@@ -59,6 +59,11 @@ using mujoco::user::FilePath;
 class PNGImage {
  public:
   static PNGImage Load(const mjCBase* obj, mjResource* resource, LodePNGColorType color_type);
+  static PNGImage LoadBuffer(const mjCBase*       obj,
+                             const char*          name,
+                             const unsigned char* buffer,
+                             std::size_t          nbuffer,
+                             LodePNGColorType     color_type);
 
   int  Width() const { return width_; }
   int  Height() const { return height_; }
@@ -78,17 +83,30 @@ class PNGImage {
 };
 
 PNGImage PNGImage::Load(const mjCBase* obj, mjResource* resource, LodePNGColorType color_type) {
-  PNGImage image;
-  image.color_type_ = color_type;
-
   // open PNG resource
-  const unsigned char* buffer;
+  const void* buffer = nullptr;
 
-  int nbuffer = mju_readResource(resource, (const void**)&buffer);
+  int nbuffer = mju_readResource(resource, &buffer);
 
   if (nbuffer < 0) { throw mjCError(obj, "could not read PNG file '%s'", resource->name); }
 
-  if (!nbuffer) { throw mjCError(obj, "empty PNG file '%s'", resource->name); }
+  return LoadBuffer(obj,
+                    resource->name,
+                    static_cast<const unsigned char*>(buffer),
+                    static_cast<std::size_t>(nbuffer),
+                    color_type);
+}
+
+PNGImage PNGImage::LoadBuffer(const mjCBase*       obj,
+                              const char*          name,
+                              const unsigned char* buffer,
+                              std::size_t          nbuffer,
+                              LodePNGColorType     color_type) {
+  PNGImage image;
+  image.color_type_ = color_type;
+
+  if (!nbuffer) { throw mjCError(obj, "empty PNG file '%s'", name); }
+  if (!buffer) { throw mjCError(obj, "could not read PNG file '%s'", name); }
 
   // decode PNG from buffer
   unsigned int w, h;
@@ -106,7 +124,7 @@ PNGImage PNGImage::Load(const mjCBase* obj, mjResource* resource, LodePNGColorTy
   // check for errors
   if (err) {
     std::stringstream ss;
-    ss << "error decoding PNG file '" << resource->name << "': " << lodepng_error_text(err);
+    ss << "error decoding PNG file '" << name << "': " << lodepng_error_text(err);
     throw mjCError(obj, "%s", ss.str().c_str());
   }
 
@@ -115,7 +133,7 @@ PNGImage PNGImage::Load(const mjCBase* obj, mjResource* resource, LodePNGColorTy
       w > static_cast<unsigned int>(std::numeric_limits<int>::max()) ||
       h > static_cast<unsigned int>(std::numeric_limits<int>::max())) {
     std::stringstream ss;
-    ss << "error decoding PNG file '" << resource->name << "': " << "dimensions are invalid";
+    ss << "error decoding PNG file '" << name << "': " << "dimensions are invalid";
     throw mjCError(obj, "%s", ss.str().c_str());
   }
 
@@ -2440,7 +2458,7 @@ void mjCBody::CopyList(std::vector<T*>&          dst,
     T*        new_obj      = model->deepcopy_ ? new T(*src[i]) : src[i];
 
     // an attached element does not take the values of the keyframes which stay in place
-    if (pframe) { new_obj->ForgetKeyframes(src[i]->model->inplacekeys_); }
+    if (pframe && source_model) { new_obj->ForgetKeyframes(source_model->inplacekeys_); }
     dst.push_back(new_obj);
     dst.back()->body     = this;
     dst.back()->model    = model;
@@ -2457,7 +2475,7 @@ void mjCBody::CopyList(std::vector<T*>&          dst,
     }
 
     // set namespace; an element moved by reference was given this model above
-    dst.back()->NameSpace(source_model);
+    if (source_model) { dst.back()->NameSpace(source_model); }
   }
 
   // assign dst frame to src frame
@@ -4855,6 +4873,11 @@ void mjCGeom::Compile(void) {
     for (int i = 0; i < 5; i++) { fluid[i + 1] = fluid_coefs[i]; }
   }
 
+  // the mesh of an SDF plugin has no octree, the geom needs the plugin to compute distances
+  if (type == mjGEOM_SDF && !plugin.active && mesh->spec.plugin.active) {
+    throw mjCError(this, "sdf geom with a plugin mesh must also specify the plugin");
+  }
+
   // plugin
   if (plugin.active) {
     ResolveElementPlugin(this,
@@ -6000,6 +6023,12 @@ std::string mjCTexture::ResolvedFilePath() const {
 }
 
 
+// convert color channel to byte, clamping to [0, 1]; NaN is converted to 0
+static std::byte ColorToByte(double c) {
+  return static_cast<std::byte>(c > 0 ? 255 * std::min(c, 1.0) : 0);
+}
+
+
 // insert random dots
 static void randomdot(
     std::byte* rgb, const double* markrgb, int width, int height, double probability) {
@@ -6009,12 +6038,10 @@ static void randomdot(
   std::uniform_real_distribution<double> dist(0, 1);
 
   // sample
-  for (int r = 0; r < height; r++) {
-    for (int c = 0; c < width; c++) {
+  for (mjtSize r = 0; r < height; r++) {
+    for (mjtSize c = 0; c < width; c++) {
       if (dist(rng) < probability) {
-        for (int j = 0; j < 3; j++) {
-          rgb[3 * (r * width + c) + j] = (std::byte)(255 * markrgb[j]);
-        }
+        for (int j = 0; j < 3; j++) { rgb[3 * (r * width + c) + j] = ColorToByte(markrgb[j]); }
       }
     }
   }
@@ -6038,9 +6065,7 @@ double Sigmoid(double pos) {
 
 // blend two RGB colors in double precision using weight alpha in [0, 1] (0 -> rgb2, 1 -> rgb1)
 void BlendRgb(std::byte* rgb, const double* rgb1, const double* rgb2, double alpha) {
-  for (int j = 0; j < 3; j++) {
-    rgb[j] = (std::byte)(255 * (alpha * rgb1[j] + (1 - alpha) * rgb2[j]));
-  }
+  for (int j = 0; j < 3; j++) { rgb[j] = ColorToByte(alpha * rgb1[j] + (1 - alpha) * rgb2[j]); }
 }
 
 // sRGB transfer functions (IEC 61966-2-1)
@@ -6917,7 +6942,7 @@ static void FillUndefinedCubeFaces(std::vector<std::byte>& data,
       for (mjtSize k = 0; k < width; k++) {
         for (mjtSize s = 0; s < width; s++) {
           for (mjtSize j = 0; j < 3; j++) {
-            data[i * 3 * width * width + 3 * (k * width + s) + j] = (std::byte)(255 * rgb1[j]);
+            data[i * 3 * width * width + 3 * (k * width + s) + j] = ColorToByte(rgb1[j]);
           }
         }
       }
@@ -6959,9 +6984,9 @@ void mjCTexture::EvalScalar2D(int w, int h, std::vector<float>& out) const {
 void mjCTexture::Builtin2D(void) {
   std::byte RGB1[3], RGB2[3], RGBm[3];
   for (int j = 0; j < 3; j++) {
-    RGB1[j] = (std::byte)(255 * rgb1[j]);
-    RGB2[j] = (std::byte)(255 * rgb2[j]);
-    RGBm[j] = (std::byte)(255 * markrgb[j]);
+    RGB1[j] = ColorToByte(rgb1[j]);
+    RGB2[j] = ColorToByte(rgb2[j]);
+    RGBm[j] = ColorToByte(markrgb[j]);
   }
 
   // allocate float32 scalar field only when needed (hfield, color ramp, or contour marks)
@@ -7027,17 +7052,14 @@ void mjCTexture::Builtin2D(void) {
 
 // make builtin: Cube
 void mjCTexture::BuiltinCube(void) {
-  int w = width;
-  if (w > std::numeric_limits<int>::max() / w) {
-    throw mjCError(this, "Cube texture width is too large.");
-  }
+  int     w  = width;
   mjtSize ww = (mjtSize)w * (mjtSize)w;
 
   std::byte RGB1[3], RGB2[3], RGBm[3];
   for (int j = 0; j < 3; j++) {
-    RGB1[j] = (std::byte)(255 * rgb1[j]);
-    RGB2[j] = (std::byte)(255 * rgb2[j]);
-    RGBm[j] = (std::byte)(255 * markrgb[j]);
+    RGB1[j] = ColorToByte(rgb1[j]);
+    RGB2[j] = ColorToByte(rgb2[j]);
+    RGBm[j] = ColorToByte(markrgb[j]);
   }
 
   // allocate float32 scalar field only when needed (color ramp or contour marks)
@@ -7295,60 +7317,66 @@ void mjCTexture::BuiltinCube(void) {
   }
 }
 
-// load PNG file
-void mjCTexture::LoadPNG(const mjCBase*          obj,
-                         mjResource*             resource,
-                         int                     channels,
-                         std::vector<std::byte>& image,
-                         unsigned int&           w,
-                         unsigned int&           h,
-                         bool&                   is_srgb) {
-  LodePNGColorType color_type;
-  if (channels == 4) {
-    color_type = LCT_RGBA;
-  } else if (channels == 3) {
-    color_type = LCT_RGB;
-  } else if (channels == 1) {
-    color_type = LCT_GREY;
+static void ValidateDecodeFormat(const mjCBase*     obj,
+                                 const char*        resource_name,
+                                 const std::string& mime_type,
+                                 int                channels) {
+  if (mime_type == "image/png") {
+    if (channels != 1 && channels != 3 && channels != 4) {
+      throw mjCError(obj, "Unsupported number of channels: %s", std::to_string(channels).c_str());
+    }
+  } else if (mime_type == "image/ktx") {
+    if (channels != 1) {
+      throw mjCError(obj, "KTX textures must have 1 channel, got %d", nullptr, channels);
+    }
   } else {
-    throw mjCError(obj, "Unsupported number of channels: %s", std::to_string(channels).c_str());
+    std::string msg  = "unsupported content type: '" + mime_type + "' for file '";
+    msg             += std::string(resource_name) + "'";
+    throw mjCError(obj, "%s", msg.c_str());
   }
-  PNGImage png_image = PNGImage::Load(obj, resource, color_type);
-  w                  = png_image.Width();
-  h                  = png_image.Height();
-  is_srgb            = png_image.IsSRGB();
-
-  // Move data into image.
-  image = std::move(png_image).MoveData();
 }
 
-// load KTX file
-void mjCTexture::LoadKTX(const mjCBase*          obj,
-                         mjResource*             resource,
-                         int                     channels,
-                         std::vector<std::byte>& image,
-                         unsigned int&           w,
-                         unsigned int&           h,
-                         bool&                   is_srgb) {
-  if (channels != 1) {
-    throw mjCError(obj, "KTX textures must have 1 channel, got %d", nullptr, channels);
+// decode a texture buffer as compilation stores it, without an element
+void mjCTexture::DecodeBytes(const mjCBase*          obj,
+                             const char*             resource_name,
+                             const void*             buffer,
+                             mjtSize                 nbuffer,
+                             const std::string&      mime_type,
+                             int                     channels,
+                             std::vector<std::byte>& image,
+                             unsigned int&           w,
+                             unsigned int&           h,
+                             bool&                   is_srgb) {
+  const char* safe_name = resource_name ? resource_name : "";
+  ValidateDecodeFormat(obj, safe_name, mime_type, channels);
+  if (nbuffer < 0) { throw mjCError(obj, "could not read texture file '%s'", safe_name); }
+  if constexpr (sizeof(mjtSize) > sizeof(std::size_t)) {
+    if (static_cast<unsigned long long>(nbuffer) > std::numeric_limits<std::size_t>::max()) {
+      throw mjCError(obj, "texture exceeds maximum size: '%s'", safe_name);
+    }
   }
-  const void* buffer    = 0;
-  int         buffer_sz = mju_readResource(resource, &buffer);
-
-  // still not found
-  if (buffer_sz < 0) {
-    throw mjCError(obj, "could not read texture file '%s'", resource->name);
-  } else if (!buffer_sz) {
-    throw mjCError(obj, "texture file is empty: '%s'", resource->name);
+  if (nbuffer > 0 && !buffer) {
+    throw mjCError(obj, "could not read texture file '%s'", safe_name);
   }
-
-  w       = buffer_sz;
-  h       = 1;
-  is_srgb = false;
-
-  image.resize(buffer_sz);
-  memcpy(image.data(), buffer, buffer_sz);
+  if (mime_type == "image/png") {
+    LodePNGColorType color_type = channels == 4 ? LCT_RGBA : channels == 3 ? LCT_RGB : LCT_GREY;
+    PNGImage         png_image  = PNGImage::LoadBuffer(obj,
+                                                       safe_name,
+                                                       static_cast<const unsigned char*>(buffer),
+                                                       static_cast<std::size_t>(nbuffer),
+                                                       color_type);
+    w                           = png_image.Width();
+    h                           = png_image.Height();
+    is_srgb                     = png_image.IsSRGB();
+    image                       = std::move(png_image).MoveData();
+  } else {
+    if (nbuffer == 0) { throw mjCError(obj, "texture file is empty: '%s'", safe_name); }
+    w                 = 0;
+    h                 = 0;
+    is_srgb           = false;
+    const auto* bytes = static_cast<const std::byte*>(buffer);
+    image.assign(bytes, bytes + nbuffer);
+  }
 }
 
 // decode a texture file as compilation stores it, without an element
@@ -7360,15 +7388,21 @@ void mjCTexture::Decode(const mjCBase*          obj,
                         unsigned int&           w,
                         unsigned int&           h,
                         bool&                   is_srgb) {
-  if (mime_type == "image/png") {
-    LoadPNG(obj, resource, channels, image, w, h, is_srgb);
-  } else if (mime_type == "image/ktx") {
-    LoadKTX(obj, resource, channels, image, w, h, is_srgb);
-  } else {
-    std::string msg  = "unsupported content type: '" + mime_type + "' for file '";
-    msg             += std::string(resource->name) + "'";
-    throw mjCError(obj, "%s", msg.c_str());
-  }
+  const char* safe_name = resource->name ? resource->name : "";
+  ValidateDecodeFormat(obj, safe_name, mime_type, channels);
+  const void* buffer    = nullptr;
+  int         buffer_sz = mju_readResource(resource, &buffer);
+  if (buffer_sz < 0) { throw mjCError(obj, "could not read texture file '%s'", safe_name); }
+  DecodeBytes(obj,
+              safe_name,
+              buffer,
+              static_cast<mjtSize>(buffer_sz),
+              mime_type,
+              channels,
+              image,
+              w,
+              h,
+              is_srgb);
 }
 
 void mjCTexture::FlipIfNeeded(std::vector<std::byte>& image, unsigned int w, unsigned int h) {
@@ -7483,6 +7517,31 @@ void mjCTexture::LoadFlip(std::string             filename,
   mju_closeResource(resource);
 }
 
+// load verbatim file bytes without decoding
+void mjCTexture::LoadRaw(std::string filename, const mjVFS* vfs) {
+  mjSpec* owning_spec = model->FindSpec(compiler);
+  if (!owning_spec) { owning_spec = &model->spec; }
+  mjResource* resource  = LoadResource(owning_spec->modelfiledir->c_str(), filename, vfs);
+  const void* buffer    = nullptr;
+  int         buffer_sz = mju_readResource(resource, &buffer);
+  if (buffer_sz < 0) {
+    std::string resource_name = resource->name ? resource->name : filename;
+    mju_closeResource(resource);
+    throw mjCError(this, "could not read texture file '%s'", resource_name.c_str());
+  }
+  if (!buffer_sz) {
+    std::string resource_name = resource->name ? resource->name : filename;
+    mju_closeResource(resource);
+    throw mjCError(this, "texture file is empty: '%s'", resource_name.c_str());
+  }
+  const auto* bytes = static_cast<const std::byte*>(buffer);
+  data_.assign(bytes, bytes + buffer_sz);
+  mju_closeResource(resource);
+  width  = 0;
+  height = 0;
+  raw_   = true;
+}
+
 // load 2D
 void mjCTexture::Load2D(std::string filename, const mjVFS* vfs) {
   // load PNG or KTX
@@ -7554,9 +7613,11 @@ void mjCTexture::LoadCubeSingle(std::string filename, const mjVFS* vfs) {
                    id);
   }
 
+  const mjtSize face_bytes = 3 * static_cast<mjtSize>(width) * width;
+
   // copy: repeated
   if (gridsize[0] == 1 && gridsize[1] == 1) {
-    memcpy(data_.data(), image.data(), 3 * width * width);
+    memcpy(data_.data(), image.data(), face_bytes);
   }
 
   // copy: grid
@@ -7586,12 +7647,14 @@ void mjCTexture::LoadCubeSingle(std::string filename, const mjVFS* vfs) {
       // load if specified
       if (i >= 0) {
         // extract sub-image
-        int rstart = width * (k / gridsize[1]);
-        int cstart = width * (k % gridsize[1]);
-        for (int j = 0; j < width; j++) {
-          memcpy(data_.data() + i * 3 * width * width + j * 3 * width,
-                 image.data() + (j + rstart) * 3 * w + 3 * cstart,
-                 3 * width);
+        const mjtSize rstart     = static_cast<mjtSize>(width) * (k / gridsize[1]);
+        const mjtSize cstart     = static_cast<mjtSize>(width) * (k % gridsize[1]);
+        const mjtSize row_bytes  = 3 * static_cast<mjtSize>(width);
+        const mjtSize img_stride = 3 * static_cast<mjtSize>(w);
+        for (mjtSize j = 0; j < width; j++) {
+          memcpy(data_.data() + static_cast<mjtSize>(i) * face_bytes + j * row_bytes,
+                 image.data() + (j + rstart) * img_stride + 3 * cstart,
+                 row_bytes);
         }
 
         // mark as defined
@@ -7675,7 +7738,8 @@ void mjCTexture::LoadCubeSeparate(const mjVFS* vfs) {
       }
 
       // copy data
-      memcpy(data_.data() + i * 3 * width * width, image.data(), 3 * width * width);
+      const mjtSize face_bytes = 3 * static_cast<mjtSize>(width) * width;
+      memcpy(data_.data() + static_cast<mjtSize>(i) * face_bytes, image.data(), face_bytes);
       image.clear();
 
       // mark as defined
@@ -7719,6 +7783,7 @@ void mjCTexture::Compile(const mjVFS* vfs) {
 
   // by reference: the policy of the model being compiled, unless this texture says otherwise
   byref_      = false;
+  raw_        = false;
   bool policy = model->spec.compiler.passthrough & mjPASSTHROUGH_TEXTURES;
   if ((policy && embed == mjEMBED_AUTO) || embed == mjEMBED_FALSE) {
     if (const char* reason = Ineligible(vfs)) {
@@ -7733,6 +7798,23 @@ void mjCTexture::Compile(const mjVFS* vfs) {
       byref_         = true;
       return;
     }
+  }
+
+  // raw file bytes: explicit embed="raw", or KTX under embed="auto" or deprecated embed="true"
+  // (no CPU decoder; TryCompile emits the deprecation warning off the asset thread pool)
+  const bool is_ktx = !file_.empty() && GetAssetContentType(file_, content_type_) == "image/ktx";
+  if (embed == mjEMBED_RAW || (is_ktx && (embed == mjEMBED_AUTO || embed == mjEMBED_TRUE))) {
+    if (const char* reason = Ineligible(/*vfs=*/nullptr)) {
+      if (is_ktx && (hflip || vflip)) { throw mjCError(this, "cannot flip KTX textures"); }
+      throw mjCError(this, "texture cannot be embedded raw: %s", reason);
+    }
+    if (is_ktx) { nchannel = 1; }
+    if (type != mjTEXTURE_2D && nchannel != 3) {
+      throw mjCError(this, "cube and skybox textures loaded from files must have 3 channels");
+    }
+    if (model->strippath) { file_ = mjuu_stripLocalPath(file_); }
+    LoadRaw((texturedir_ + FilePath(file_)).Str(), vfs);
+    return;
   }
 
   // buffer from user
@@ -7924,8 +8006,8 @@ void mjCTexture::Compile(const mjVFS* vfs) {
 
     // adjust height of cube texture
     if (type != mjTEXTURE_2D) {
-      if (width >= std::numeric_limits<int>::max() / 6) {
-        throw mjCError(this, "Invalid width of builtin texture");
+      if (width > std::numeric_limits<int>::max() / width) {
+        throw mjCError(this, "Cube texture width is too large.");
       }
       height = 6 * width;
     } else {
@@ -8477,8 +8559,11 @@ void mjCEquality::ResolveReferences(const mjCModel* m) {
     px2    = nullptr;
   }
 
-  // set missing body = world
+  // set missing body = world; site-based constraints require both sites
   if (object_type == mjOBJ_BODY && obj2id == -1) { obj2id = 0; }
+  if (object_type == mjOBJ_SITE && obj2id == -1) {
+    throw mjCError(this, "second site is required in equality constraint %d", nullptr, id);
+  }
 
   // make sure the two objects are different
   if (obj1id == obj2id) {
@@ -10410,6 +10495,13 @@ void mjCActuator::Compile(void) {
                      name.c_str(),
                      id);
     }
+    if (!std::isfinite(gainprm[8]) || gainprm[8] < 0) {
+      throw mjCError(this,
+                     "dcmotor ironsat (gainprm[8]) must be non-negative in actuator '%s' "
+                     "(id = %d)",
+                     name.c_str(),
+                     id);
+    }
   }
 
   // pid dynamics are pid-only
@@ -10474,6 +10566,42 @@ void mjCActuator::Compile(void) {
                    name.c_str(),
                    id);
   }
+
+  // check efficiency bounds and supported transmissions
+  for (int i = 0; i < 2; i++) {
+    if (!std::isfinite(efficiency[i]) || efficiency[i] < mjMINVAL || efficiency[i] > 1) {
+      throw mjCError(this,
+                     "efficiency must be finite and in (0, 1] (at least mjMINVAL) in "
+                     "actuator '%s' (id = %d)",
+                     name.c_str(),
+                     id);
+    }
+  }
+  if (efficiency[0] < 1 || efficiency[1] < 1) {
+    if (trntype == mjTRN_JOINT || trntype == mjTRN_JOINTINPARENT) {
+      const mjCJoint* pjnt = static_cast<const mjCJoint*>(ptarget);
+      if (pjnt->spec.type != mjJNT_HINGE && pjnt->spec.type != mjJNT_SLIDE) {
+        throw mjCError(this,
+                       "efficiency < 1 requires a hinge or slide joint in actuator '%s' "
+                       "(id = %d)",
+                       name.c_str(),
+                       id);
+      }
+      if (pjnt->is_actfrclimited()) {
+        throw mjCError(this,
+                       "efficiency < 1 in actuator '%s' (id = %d) conflicts with joint "
+                       "actuatorfrcrange; use actuator forcerange instead",
+                       name.c_str(),
+                       id);
+      }
+    } else if (trntype != mjTRN_TENDON) {
+      throw mjCError(this,
+                     "efficiency < 1 requires joint or tendon transmission in actuator '%s' "
+                     "(id = %d)",
+                     name.c_str(),
+                     id);
+    }
+  }
   if (armature != 0 && trntype == mjTRN_TENDON) {
     const mjCTendon* pten = static_cast<const mjCTendon*>(ptarget);
     for (const mjCWrap* wrap : pten->path) {
@@ -10487,6 +10615,46 @@ void mjCActuator::Compile(void) {
                          name.c_str(),
                          id);
         throw mjCError(this, "%s", msg);
+      }
+    }
+  }
+
+  // check gravcomp only valid for 1-DOF joint transmission with nonzero gear
+  if (gravcomp) {
+    if (trntype != mjTRN_JOINT && trntype != mjTRN_JOINTINPARENT) {
+      throw mjCError(this,
+                     "gravcomp requires joint or jointinparent transmission in actuator '%s' "
+                     "(id = %d)",
+                     name.c_str(),
+                     id);
+    }
+    const mjCJoint* pjnt = static_cast<const mjCJoint*>(ptarget);
+    if (pjnt->spec.type != mjJNT_HINGE && pjnt->spec.type != mjJNT_SLIDE) {
+      throw mjCError(this,
+                     "gravcomp requires a hinge or slide joint in actuator '%s' (id = %d)",
+                     name.c_str(),
+                     id);
+    }
+    if ((mjtNum)gear[0] == 0) {
+      throw mjCError(this,
+                     "gravcomp requires nonzero gear[0] in actuator '%s' (id = %d)",
+                     name.c_str(),
+                     id);
+    }
+    if (gaintype == mjGAIN_DCMOTOR && !plugin.active) {
+      if (ctrlspec_ == mjINPUT_NONE || ctrlnum_ == 0) {
+        throw mjCError(this,
+                       "gravcomp cannot be used with passive dcmotor (input='none') in "
+                       "actuator '%s' (id = %d)",
+                       name.c_str(),
+                       id);
+      }
+      if (!((mjtNum)gainprm[1] > 0)) {
+        throw mjCError(this,
+                       "gravcomp requires a positive motor constant for dcmotor actuator '%s' "
+                       "(id = %d)",
+                       name.c_str(),
+                       id);
       }
     }
   }

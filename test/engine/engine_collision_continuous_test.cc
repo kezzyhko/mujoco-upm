@@ -318,15 +318,15 @@ TEST_F(ContinuousCollisionTest, AdvanceCapsCrossing) {
   EXPECT_LT(toi[0], 1.0);
   EXPECT_EQ(appr[0], 1);
 
-  // moving away at speed 1: the closing-rate bound is conservative (it does not
-  // project onto the normal), so the pair still reaches the bisection and is
-  // flagged approaching -- but the actual gap grows along the path, so the
-  // advance is uncapped and there is no impact
+  // moving away at speed 1: directed conservative advancement projects onto
+  // the certified separating normal, so the separating step skips bisection
+  // with appr[0] == 0 and no impact
   mjtNum dxw_up[12] = {0, 0, +1};
   alpha = mjc_advance(m, d, x, dxw_up, nullptr, nullptr, radii, 4, &cand, 1,
                       cgap, pt2flex, appr, toi);
   EXPECT_NEAR(alpha, 1.0, MjTol(1e-12, 1e-5));
   EXPECT_NEAR(toi[0], 1.0, MjTol(1e-12, 1e-5));
+  EXPECT_EQ(appr[0], 0);
 
   // slow motion (well under 80% of the gap): absorbed by the 20% floor without
   // any bisection, whatever its direction
@@ -3392,6 +3392,1105 @@ TEST_F(ContinuousCollisionTest, CandidatesStaticSdfLipschitzBound) {
   }
   EXPECT_TRUE(found);
   d->parena = a0;
+}
+
+// Verify threaded mjc_candidatesTopo keeps maxuse_arena bounded instead of
+// reserving half of a large arena, retries cleanly when the initial block slab
+// overflows (matching serial output bit-for-bit and updating cand_block_hint),
+// and emits mjWARN_CONTACTFULL when the arena is exhausted (both zero-block and
+// partial-block).
+TEST_F(ContinuousCollisionTest, CandidatesThreadedSlabBoundedRetryAndFull) {
+  static_assert(sizeof(mjcFlexPair) == 6 * sizeof(int),
+                "mjcFlexPair has unexpected padding");
+  static constexpr char kXml[] = R"(
+  <mujoco>
+    <option integrator="discrete"/>
+    <size memory="64M"/>
+    <worldbody>
+      <flexcomp name="a" type="grid" dim="2" count="7 7 1"
+                spacing="0.01 0.01 0.01" radius="0.004" mass="0.1"
+                pos="0 0 0.05">
+        <contact selfcollide="none"/>
+      </flexcomp>
+      <flexcomp name="b" type="grid" dim="2" count="7 7 1"
+                spacing="0.01 0.01 0.01" radius="0.004" mass="0.1"
+                pos="0.002 0.002 0.051">
+        <contact selfcollide="none"/>
+      </flexcomp>
+    </worldbody>
+  </mujoco>)";
+  MjModelPtr m = LoadModelFromString(kXml);
+  ASSERT_THAT(m.get(), NotNull());
+  MjDataPtr ds = MakeData(m);
+  MjDataPtr dt = MakeData(m);
+  mj_forward(m.get(), ds.get());
+  mj_forward(m.get(), dt.get());
+  mju_threadpool(dt.get(), 4);
+
+  int nfv = m->nflexvert;
+  int flist[2] = {0, 1};
+  int fxadr[2] = {0, m->flex_vertnum[0]};
+  std::vector<int> fidx(nfv), pt2flex(nfv);
+  std::vector<mjtNum> x(3 * nfv), radii(nfv, (mjtNum)0.004);
+  for (int v = 0; v < nfv; v++) {
+    fidx[v] = v;
+    pt2flex[v] = v >= fxadr[1] ? 1 : 0;
+    for (int c = 0; c < 3; c++) x[3 * v + c] = ds->flexvert_xpos[3 * v + c];
+  }
+
+  // 1. Small query keeps peak arena usage well below 10% of the 64M arena.
+  size_t a0 = dt->parena;
+  dt->maxuse_arena = 0;
+  mjcFlexPair* small_ptr = nullptr;
+  int n_small =
+      mjc_candidates(m.get(), dt.get(), x.data(), nullptr, nullptr, nullptr,
+                     nullptr, 0, 0, radii.data(), (mjtNum)0.009, (mjtNum)0.003,
+                     x.data(), x.data(), (mjtNum)0.003, nfv, nfv, fidx.data(),
+                     nullptr, flist, fxadr, 2, pt2flex.data(), &small_ptr);
+  EXPECT_GT(n_small, 0);
+  EXPECT_LT(dt->maxuse_arena, dt->narena / 10);
+  dt->parena = a0;
+
+  // 2. Large query overflows the initial slab, retries bit-exactly vs serial,
+  // and caches the hint on mjcCandTopo for subsequent calls.
+  std::vector<mjtNum> radii_big(nfv, (mjtNum)0.1);
+  size_t as0 = ds->parena;
+  mjcFlexPair* ser_ptr = nullptr;
+  int n_ser =
+      mjc_candidates(m.get(), ds.get(), x.data(), nullptr, nullptr, nullptr,
+                     nullptr, 0, 0, radii_big.data(), (mjtNum)0.2, (mjtNum)0.2,
+                     x.data(), x.data(), (mjtNum)0.2, nfv, nfv, fidx.data(),
+                     nullptr, flist, fxadr, 2, pt2flex.data(), &ser_ptr);
+  ASSERT_GT(n_ser, 10000);
+  std::vector<mjcFlexPair> ser_copy(ser_ptr, ser_ptr + n_ser);
+  ds->parena = as0;
+
+  mj_markStack(dt.get());
+  mjcCandTopo topo;
+  mjc_candTopoInit(m.get(), dt.get(), &topo, nfv, fidx.data(), nullptr, flist,
+                   fxadr, 2);
+  EXPECT_EQ(topo.cand_block_hint, 0u);
+  dt->maxuse_arena = 0;
+  mjcFlexPair* thr_ptr = nullptr;
+  int n_thr = mjc_candidatesTopo(
+      m.get(), dt.get(), x.data(), nullptr, nullptr, nullptr, nullptr, 0, 0,
+      radii_big.data(), (mjtNum)0.2, (mjtNum)0.2, x.data(), x.data(),
+      (mjtNum)0.2, nfv, nfv, fidx.data(), nullptr, flist, fxadr, 2,
+      pt2flex.data(), &topo, &thr_ptr);
+  ASSERT_EQ(n_thr, n_ser);
+  EXPECT_EQ(std::memcmp(ser_copy.data(), thr_ptr,
+                        sizeof(mjcFlexPair) * static_cast<size_t>(n_ser)),
+            0);
+  EXPECT_GT(topo.cand_block_hint, 128u);
+  size_t peak_after_retry = dt->maxuse_arena;
+  EXPECT_LT(peak_after_retry, dt->narena / 10);
+  EXPECT_EQ(dt->warning[mjWARN_CONTACTFULL].number, 0);
+  dt->parena = a0;
+
+  // Second call reuses the cached hint. If `used` landed in (cap - nu, cap],
+  // cand_block_hint = used + nu can grow the slab by up to nu - 1 blocks.
+  size_t hint_after_retry = topo.cand_block_hint;
+  mjcFlexPair* thr_ptr2 = nullptr;
+  int n_thr2 = mjc_candidatesTopo(
+      m.get(), dt.get(), x.data(), nullptr, nullptr, nullptr, nullptr, 0, 0,
+      radii_big.data(), (mjtNum)0.2, (mjtNum)0.2, x.data(), x.data(),
+      (mjtNum)0.2, nfv, nfv, fidx.data(), nullptr, flist, fxadr, 2,
+      pt2flex.data(), &topo, &thr_ptr2);
+  ASSERT_EQ(n_thr2, n_ser);
+  EXPECT_EQ(std::memcmp(ser_copy.data(), thr_ptr2,
+                        sizeof(mjcFlexPair) * static_cast<size_t>(n_ser)),
+            0);
+  EXPECT_EQ(topo.cand_block_hint, hint_after_retry);
+  constexpr size_t kCandBlockBytes =
+      (64 * sizeof(mjcFlexPair) + 2 * sizeof(int) + alignof(mjcFlexPair) - 1) &
+      ~(alignof(mjcFlexPair) - 1);
+  EXPECT_LE(dt->maxuse_arena,
+            peak_after_retry + static_cast<size_t>(nfv) * kCandBlockBytes);
+  dt->parena = a0;
+  mj_freeStack(dt.get());
+
+  // 3. Partial-block exhaustion under tight arena emits mjWARN_CONTACTFULL and
+  // still merges the collected candidates.
+  mock_warning_handler.ExpectWarnings("IPC: arena full after");
+  mock_warning_handler.ExpectWarnings("Too many contacts");
+  dt->warning[mjWARN_CONTACTFULL].number = 0;
+  mj_markStack(dt.get());
+  size_t avail = dt->narena - dt->pstack - dt->parena;
+  constexpr size_t kPartialKeep = 32768;
+  ASSERT_GT(avail, kPartialKeep);
+  mj_stackAllocByte(dt.get(), avail - kPartialKeep, 1);
+  mjcFlexPair* part_ptr = nullptr;
+  int n_part =
+      mjc_candidates(m.get(), dt.get(), x.data(), nullptr, nullptr, nullptr,
+                     nullptr, 0, 0, radii_big.data(), (mjtNum)0.2, (mjtNum)0.2,
+                     x.data(), x.data(), (mjtNum)0.2, nfv, nfv, fidx.data(),
+                     nullptr, flist, fxadr, 2, pt2flex.data(), &part_ptr);
+  mj_freeStack(dt.get());
+  dt->parena = a0;
+  EXPECT_GT(n_part, 0);
+  EXPECT_LT(n_part, n_ser);
+  EXPECT_NE(part_ptr, nullptr);
+  EXPECT_EQ(dt->warning[mjWARN_CONTACTFULL].number, 1);
+  EXPECT_EQ(dt->warning[mjWARN_CONTACTFULL].lastinfo, n_part + 1);
+
+  // 4. Zero-block exhaustion (maxblocks == 0) emits mjWARN_CONTACTFULL cleanly.
+  // Step keep down by 2048 B (< 2*sizeof(candBlock) + frame) on a 1-worker pool
+  // so the loop lands inside the maxblocks == 0 window in both opt and ASan.
+  MjDataPtr dt1 = MakeData(m);
+  mj_forward(m.get(), dt1.get());
+  mju_threadpool(dt1.get(), 1);
+  size_t a1 = dt1->parena;
+  mj_markStack(dt1.get());
+  mjcCandTopo topo1;
+  mjc_candTopoInit(m.get(), dt1.get(), &topo1, nfv, fidx.data(), nullptr, flist,
+                   fxadr, 2);
+  int n_zero = -1;
+  mjcFlexPair* zero_ptr = nullptr;
+  for (size_t keep = 18432; keep >= 6144; keep -= 2048) {
+    dt1->warning[mjWARN_CONTACTFULL].number = 0;
+    mj_markStack(dt1.get());
+    size_t cur_avail = dt1->narena - dt1->pstack - dt1->parena;
+    ASSERT_GT(cur_avail, keep);
+    mj_stackAllocByte(dt1.get(), cur_avail - keep, 1);
+    n_zero = mjc_candidatesTopo(
+        m.get(), dt1.get(), x.data(), nullptr, nullptr, nullptr, nullptr, 0, 0,
+        radii_big.data(), (mjtNum)0.2, (mjtNum)0.2, x.data(), x.data(),
+        (mjtNum)0.2, nfv, nfv, fidx.data(), nullptr, flist, fxadr, 2,
+        pt2flex.data(), &topo1, &zero_ptr);
+    mj_freeStack(dt1.get());
+    dt1->parena = a1;
+    if (n_zero == 0) break;
+  }
+  mj_freeStack(dt1.get());
+  EXPECT_EQ(n_zero, 0);
+  EXPECT_EQ(zero_ptr, nullptr);
+  EXPECT_EQ(dt1->warning[mjWARN_CONTACTFULL].number, 1);
+  EXPECT_EQ(dt1->warning[mjWARN_CONTACTFULL].lastinfo, 1);
+}
+
+// Verify mjc_candTopoBindAdhReach expands only VERT_TRI and VERT_GEOM to
+// max(bo + pb, adh) without inflating EDGE_EDGE, CORNER_TRI, or GEOM_EDGE_EDGE,
+// preserves non-sticky third-flex VERT_TRI occlusion candidates, handles
+// single-vertex B/C triangle reach and large (> thresh) adhesive reach, stays
+// bit-exact when NULL or all-zero, and preserves pairBandUpper soundness when
+// a non-uniform target flex contains zero-radius triangles.
+TEST_F(ContinuousCollisionTest, CandidatesAdhReachDecoupledAndPairBandUpper) {
+  static_assert(sizeof(mjcFlexPair) == 6 * sizeof(int),
+                "mjcFlexPair has unexpected padding");
+  static constexpr char kXml[] = R"(
+  <mujoco>
+    <option integrator="discrete"/>
+    <worldbody>
+      <geom name="floor" type="plane" size="1 1 0.1"/>
+      <geom name="block" type="box" size="0.05 0.05 0.01" pos="0.2 0 -0.01"/>
+      <flexcomp name="t1" type="grid" dim="2" count="3 3 1"
+                spacing="0.01 0.01 0.01" radius="0.0006" mass="0.05"
+                pos="0 0 0.003">
+        <contact selfcollide="none"/>
+      </flexcomp>
+      <flexcomp name="t2" type="grid" dim="2" count="3 3 1"
+                spacing="0.01 0.01 0.01" radius="0.0006" mass="0.05"
+                pos="0.002 0.002 0.006">
+        <contact selfcollide="none"/>
+      </flexcomp>
+      <flexcomp name="boxf" type="grid" dim="2" count="3 3 1"
+                spacing="0.01 0.01 0.01" radius="0.001" mass="0.05"
+                pos="0.25 0.05 0.003">
+        <contact selfcollide="none"/>
+      </flexcomp>
+    </worldbody>
+  </mujoco>)";
+  MjModelPtr m = LoadModelFromString(kXml);
+  ASSERT_THAT(m.get(), NotNull());
+  MjDataPtr d = MakeData(m);
+  mj_forward(m.get(), d.get());
+
+  int nfd = 3;
+  int flist[3] = {0, 1, 2};
+  int fxadr[3] = {0, m->flex_vertnum[0],
+                  m->flex_vertnum[0] + m->flex_vertnum[1]};
+  int nfv = fxadr[2] + m->flex_vertnum[2];
+  std::vector<int> fidx(nfv), pt2flex(nfv);
+  std::vector<mjtNum> x(3 * nfv), rad(nfv);
+  for (int k = 0; k < nfd; k++) {
+    int va = m->flex_vertadr[k];
+    for (int lv = 0; lv < m->flex_vertnum[k]; lv++) {
+      int v = fxadr[k] + lv;
+      fidx[v] = v;
+      pt2flex[v] = k;
+      rad[v] = m->flex_radius[k];
+      for (int c = 0; c < 3; c++)
+        x[3 * v + c] = d->flexvert_xpos[3 * (va + lv) + c];
+    }
+  }
+
+  auto query = [&](const mjtNum* adh_ptr, const mjtNum* r_ptr, mjtNum thresh,
+                   mjtNum tg, mjtNum ghat) {
+    size_t a0 = d->parena;
+    mj_markStack(d.get());
+    mjcCandTopo topo;
+    mjc_candTopoInit(m.get(), d.get(), &topo, nfv, fidx.data(), nullptr, flist,
+                     fxadr, nfd);
+    if (adh_ptr) mjc_candTopoBindAdhReach(&topo, adh_ptr);
+    std::vector<mjtNum> gv(3 * 64), ge(6 * 64);
+    std::vector<int> gvg(64), geg(64);
+    mjc_candTopoBindGeomBuf(&topo, gv.data(), ge.data(), gvg.data(), geg.data(),
+                            64, 64);
+    mjcFlexPair* ptr = nullptr;
+    int nc = mjc_candidatesTopo(
+        m.get(), d.get(), x.data(), nullptr, nullptr, nullptr, nullptr, 0, 0,
+        r_ptr, thresh, tg, x.data(), x.data(), ghat, nfv, nfv, fidx.data(),
+        nullptr, flist, fxadr, nfd, pt2flex.data(), &topo, &ptr);
+    std::vector<mjcFlexPair> out(ptr, ptr + nc);
+    mj_freeStack(d.get());
+    d->parena = a0;
+    return out;
+  };
+
+  // All-zero adh_reach matches NULL bit-for-bit.
+  std::vector<mjtNum> adh_zero(nfv, 0);
+  auto c_null =
+      query(nullptr, rad.data(), (mjtNum)0.009, (mjtNum)0.003, (mjtNum)0.003);
+  auto c_zero = query(adh_zero.data(), rad.data(), (mjtNum)0.009, (mjtNum)0.003,
+                      (mjtNum)0.003);
+  ASSERT_EQ(c_null.size(), c_zero.size());
+  if (!c_null.empty()) {
+    EXPECT_EQ(std::memcmp(c_null.data(), c_zero.data(),
+                          c_null.size() * sizeof(mjcFlexPair)),
+              0);
+  }
+
+  // t1 and t2 are 3 mm apart (> 1.8 mm normal cutoff, < 4.6 mm adhesive reach);
+  // t1 is 3 mm above floor; boxf is 3 mm above static box and 3 mm above floor.
+  // With adh_reach = 4.6 mm on t1 (and boxf), VERT_TRI and VERT_GEOM are
+  // emitted, while EDGE_EDGE, CORNER_TRI, and GEOM_EDGE_EDGE stay 0.
+  std::vector<mjtNum> adh(nfv, (mjtNum)0.0046);
+  // Leave t2 unbonded (0) to verify non-sticky third-flex VERT_TRI is still
+  // emitted against bonded t1 up to 4.6 mm.
+  for (int lv = 0; lv < m->flex_vertnum[1]; lv++) adh[fxadr[1] + lv] = 0;
+  auto c_adh = query(adh.data(), rad.data(), (mjtNum)0.009, (mjtNum)0.003,
+                     (mjtNum)0.003);
+  int n_vt = 0, n_ee = 0, n_vg_plane = 0, n_vg_box = 0, n_ct = 0, n_ge = 0;
+  for (const mjcFlexPair& p : c_adh) {
+    if (p.type == mjcFLEX_VERT_TRI) n_vt++;
+    if (p.type == mjcFLEX_EDGE_EDGE) n_ee++;
+    if (p.type == mjcFLEX_VERT_GEOM && p.g == 0) n_vg_plane++;
+    if (p.type == mjcFLEX_VERT_GEOM && p.g == 1) n_vg_box++;
+    if (p.type == mjcGEOM_CORNER_TRI) n_ct++;
+    if (p.type == mjcGEOM_EDGE_EDGE) n_ge++;
+  }
+  EXPECT_GT(n_vt, 0);
+  EXPECT_EQ(n_ee, 0);
+  EXPECT_GT(n_vg_plane, 0);
+  EXPECT_GT(n_vg_box, 0);
+  EXPECT_EQ(n_ct, 0);
+  EXPECT_EQ(n_ge, 0);
+
+  // Compare against legacy radii inflation (crad = rad + 0.004): decoupled
+  // reach eliminates the spurious EDGE_EDGE, CORNER_TRI, and GEOM_EDGE_EDGE
+  // inflation (boxf straddles block's top corner and edges, so these checks are
+  // non-vacuous).
+  std::vector<mjtNum> crad(nfv);
+  for (int v = 0; v < nfv; v++)
+    crad[v] = rad[v] + (adh[v] > 0 ? (mjtNum)0.004 : 0);
+  auto c_old =
+      query(nullptr, crad.data(), (mjtNum)0.009, (mjtNum)0.005, (mjtNum)0.005);
+  int n_ee_old = 0, n_ct_old = 0, n_ge_old = 0;
+  for (const mjcFlexPair& p : c_old) {
+    if (p.type == mjcFLEX_EDGE_EDGE) n_ee_old++;
+    if (p.type == mjcGEOM_CORNER_TRI) n_ct_old++;
+    if (p.type == mjcGEOM_EDGE_EDGE) n_ge_old++;
+  }
+  EXPECT_GT(n_ee_old, 0);
+  EXPECT_GT(n_ct_old, 0);
+  EXPECT_GT(n_ge_old, 0);
+  EXPECT_LT(c_adh.size(), c_old.size());
+
+  // Asymmetric single-vertex reach on a B or C vertex of t1's center triangles
+  // (with vertex A and all of t2 at 0) still emits VERT_TRI against t2 at 3 mm.
+  std::vector<mjtNum> adh_bc(nfv, 0);
+  const int t1_center = fxadr[0] + 4;
+  adh_bc[t1_center] = (mjtNum)0.0046;
+  auto c_bc = query(adh_bc.data(), rad.data(), (mjtNum)0.009, (mjtNum)0.003,
+                    (mjtNum)0.003);
+  bool found_bc_vt = false;
+  for (const mjcFlexPair& p : c_bc) {
+    if (p.type == mjcFLEX_VERT_TRI && pt2flex[p.idx[0]] == 1 &&
+        adh_bc[p.idx[1]] == 0 &&
+        (p.idx[2] == t1_center || p.idx[3] == t1_center)) {
+      found_bc_vt = true;
+    }
+  }
+  EXPECT_TRUE(found_bc_vt);
+
+  // Moving t2 to 6 mm above t1 (> 4.6 mm, < 13.8 mm legacy cutoff) drops VT.
+  for (int lv = 0; lv < m->flex_vertnum[1]; lv++) {
+    x[3 * (fxadr[1] + lv) + 2] = (mjtNum)0.009;
+  }
+  auto c_far = query(adh.data(), rad.data(), (mjtNum)0.009, (mjtNum)0.003,
+                     (mjtNum)0.003);
+  int n_vt_far = 0;
+  for (const mjcFlexPair& p : c_far) {
+    if (p.type == mjcFLEX_VERT_TRI) n_vt_far++;
+  }
+  EXPECT_EQ(n_vt_far, 0);
+
+  // Raising t1 to 15 mm above floor with adh_reach = 20 mm (> thresh = 9 mm)
+  // still emits VERT_GEOM against plane (and boxf at 15 mm against box).
+  for (int lv = 0; lv < m->flex_vertnum[0]; lv++) {
+    x[3 * (fxadr[0] + lv) + 2] = (mjtNum)0.015;
+    adh[fxadr[0] + lv] = (mjtNum)0.020;
+  }
+  for (int lv = 0; lv < m->flex_vertnum[2]; lv++) {
+    x[3 * (fxadr[2] + lv) + 2] = (mjtNum)0.015;
+    adh[fxadr[2] + lv] = (mjtNum)0.020;
+  }
+  auto c_long = query(adh.data(), rad.data(), (mjtNum)0.009, (mjtNum)0.003,
+                      (mjtNum)0.003);
+  int n_vg_long_plane = 0, n_vg_long_box = 0;
+  for (const mjcFlexPair& p : c_long) {
+    if (p.type == mjcFLEX_VERT_GEOM && p.g == 0) n_vg_long_plane++;
+    if (p.type == mjcFLEX_VERT_GEOM && p.g == 1) n_vg_long_box++;
+  }
+  EXPECT_GT(n_vg_long_plane, 0);
+  EXPECT_GT(n_vg_long_box, 0);
+
+  // Non-uniform target flex with one tiny positive vertex and zero-radius
+  // triangles: pairBand4 ignores zero radii, so a 5 mm query vertex keeps band
+  // 5 mm (m0 = 10 mm) and must not be clipped to min(5, 1) = 1 mm (m0 = 6 mm).
+  std::vector<mjtNum> x_nu(3 * nfv), r_nu(nfv, 0);
+  for (int k = 0; k < nfd; k++) {
+    int va = m->flex_vertadr[k];
+    for (int lv = 0; lv < m->flex_vertnum[k]; lv++) {
+      int v = fxadr[k] + lv;
+      for (int c = 0; c < 3; c++) {
+        x_nu[3 * v + c] = d->flexvert_xpos[3 * (va + lv) + c];
+      }
+    }
+  }
+  for (int lv = 0; lv < m->flex_vertnum[0]; lv++)
+    r_nu[fxadr[0] + lv] = (mjtNum)0.005;
+  r_nu[fxadr[1] + 0] = (mjtNum)0.001;  // all other vertices of t2 stay 0
+  for (int lv = 0; lv < m->flex_vertnum[1]; lv++) {
+    x_nu[3 * (fxadr[1] + lv) + 2] =
+        (mjtNum)0.011;  // 8 mm above t1 (6 < 8 < 10)
+  }
+  x = x_nu;
+  auto c_nu =
+      query(nullptr, r_nu.data(), (mjtNum)0.05, (mjtNum)0.05, (mjtNum)0.02);
+  bool found_zero_tri = false;
+  for (const mjcFlexPair& p : c_nu) {
+    if (p.type == mjcFLEX_VERT_TRI && pt2flex[p.idx[0]] == 0 &&
+        pt2flex[p.idx[1]] == 1 && r_nu[p.idx[1]] == 0 && r_nu[p.idx[2]] == 0 &&
+        r_nu[p.idx[3]] == 0) {
+      found_zero_tri = true;
+    }
+  }
+  EXPECT_TRUE(found_zero_tri);
+}
+
+TEST_F(ContinuousCollisionTest, SpeculativePlaneLargeMeshMulticcdDisabled) {
+  // 400-gon prism whose multicontact scratch far exceeds mjc_ccdSize(0, 0, 35).
+  static constexpr char kXml[] = R"(
+  <mujoco>
+    <option timestep="0.01">
+      <flag speculative="enable" multiccd="disable"/>
+    </option>
+    <asset>
+      <mesh name="disk" builtin="cone" params="400 1" scale="0.5 0.5 0.1"/>
+    </asset>
+    <worldbody>
+      <geom name="floor" type="plane" size="5 5 0.1"/>
+      <body pos="0 0 0.3">
+        <freejoint/>
+        <geom name="disk" type="mesh" mesh="disk"/>
+      </body>
+      <body pos="3 0 0.3">
+        <freejoint/>
+        <geom name="box" type="box" size="0.1 0.1 0.1"/>
+      </body>
+    </worldbody>
+  </mujoco>
+  )";
+
+  mjModel* m = Load(kXml);
+  ASSERT_THAT(m, NotNull());
+  ASSERT_GE(m->npolygonmax, 400);
+  mjData* d = mj_makeData(m);
+  ASSERT_THAT(d, NotNull());
+
+  // Move disk toward the floor without current overlap to hit speculative CCD.
+  d->qvel[2] = -50;
+  mj_step(m, d);
+  EXPECT_GE(d->ncon, 1);
+  EXPECT_LE(d->ncon, 4);
+
+  // Direct mjc_advanceGeomPair on a plane-box pair with a primitive-sized
+  // buffer must not write past the buffer even when the model has a large mesh.
+  mj_resetData(m, d);
+  int g_floor = mj_name2id(m, mjOBJ_GEOM, "floor");
+  int g_box = mj_name2id(m, mjOBJ_GEOM, "box");
+  d->qvel[8] = -50;
+  mj_kinematics(m, d);
+  mj_comPos(m, d);
+
+  constexpr size_t kCanaryBytes = 256;
+  constexpr uint8_t kCanary = 0xA5;
+  size_t prim_size = mjc_ccdSize(0, 0, m->opt.ccd_iterations);
+  std::vector<uint8_t> ccd_buf(prim_size + kCanaryBytes, kCanary);
+  mjPreContact con[4];
+  int ncon = mjc_advanceGeomPair(m, d, g_floor, g_box, 0, con, ccd_buf.data());
+  EXPECT_EQ(ncon, 4);
+  for (size_t i = prim_size; i < ccd_buf.size(); ++i) {
+    EXPECT_EQ(ccd_buf[i], kCanary) << "canary overwritten at byte " << i;
+  }
+
+  mj_deleteData(d);
+  mj_deleteModel(m);
+}
+
+TEST_F(ContinuousCollisionTest, DirectedConservativeAdvancement) {
+  static constexpr char kXml[] = R"(
+  <mujoco>
+    <worldbody>
+      <geom name="box" type="box" size="0.01 0.01 0.005" pos="0 0 -0.005045"/>
+      <geom name="cyl" type="cylinder" size="0.01 0.005" pos="0.1 0 -0.005045"/>
+      <geom name="plane" type="plane" size="1 1 0.01" pos="0 0 -0.000045"/>
+      <geom name="sphere" type="sphere" size="0.005" pos="0.2 0 -0.005045"/>
+      <geom name="capsule" type="capsule" size="0.005 0.01" pos="0.3 0 -0.005045"
+            quat="0.7071068 0 0.7071068 0"/>
+      <flexcomp name="a" type="grid" count="2 2 1" spacing="0.01 0.01 1"
+                radius="0.000018" mass="0.01">
+        <contact selfcollide="none"/>
+      </flexcomp>
+      <flexcomp name="b" type="grid" count="2 2 1" spacing="0.01 0.01 1"
+                radius="0.000018" mass="0.01" pos="0 0 0.000045">
+        <contact selfcollide="none"/>
+      </flexcomp>
+    </worldbody>
+  </mujoco>
+  )";
+  MjModelPtr m = LoadModelFromString(kXml);
+  ASSERT_THAT(m.get(), NotNull());
+  MjDataPtr d = MakeData(m);
+  mj_forward(m.get(), d.get());
+
+  // 4 vertices of flex 0 (z = 0) and 4 vertices of flex 1 (z = 45 um).
+  // GridData iterates ix outer, iy inner, so edges (0, 2) and (4, 6) are
+  // X-aligned along y = -0.005 and stay overlapping under a +5 mm +X slide.
+  const int nfv = m->nflexvert;
+  ASSERT_EQ(nfv, 8);
+  std::vector<mjtNum> x(3 * nfv), radii(nfv, 0.000018);
+  std::vector<int> pt2flex(nfv);
+  for (int v = 0; v < nfv; ++v) {
+    for (int c = 0; c < 3; ++c) x[3 * v + c] = d->flexvert_xpos[3 * v + c];
+    pt2flex[v] = (v < 4) ? 0 : 1;
+  }
+
+  // Test both FLEX_VERT_TRI (v4 over tri 0-1-2) and FLEX_EDGE_EDGE (X-aligned
+  // e 4-6 over e 0-2) at g0 = 45 um.
+  mjcFlexPair cand[2] = {
+      {mjcFLEX_VERT_TRI, {4, 0, 1, 2}, -1},
+      {mjcFLEX_EDGE_EDGE, {4, 6, 0, 2}, -1},
+  };
+  mjtNum cgap[2] = {0.000045, 0.000045};
+  int appr[2] = {0, 0};
+  mjtNum toi[2] = {0, 0};
+
+  // 1) Parallel sliding: flex 1 moves +5 mm along +X (l_iso >> 0.8*g0,
+  // l_dir=0).
+  std::vector<mjtNum> dxw(3 * nfv, 0);
+  for (int v = 4; v < 8; ++v) dxw[3 * v + 0] = 0.005;
+  mjtNum alpha =
+      mjc_advance(m.get(), d.get(), x.data(), dxw.data(), nullptr, nullptr,
+                  radii.data(), nfv, cand, 2, cgap, pt2flex.data(), appr, toi);
+  EXPECT_MJTNUM_EQ(alpha, 1);
+  EXPECT_EQ(appr[0], 0);
+  EXPECT_EQ(appr[1], 0);
+  EXPECT_MJTNUM_EQ(toi[0], 1);
+  EXPECT_MJTNUM_EQ(toi[1], 1);
+
+  // 2) Separating along +Z by 5 mm.
+  std::fill(dxw.begin(), dxw.end(), 0);
+  for (int v = 4; v < 8; ++v) dxw[3 * v + 2] = 0.005;
+  alpha =
+      mjc_advance(m.get(), d.get(), x.data(), dxw.data(), nullptr, nullptr,
+                  radii.data(), nfv, cand, 2, cgap, pt2flex.data(), appr, toi);
+  EXPECT_MJTNUM_EQ(alpha, 1);
+  EXPECT_EQ(appr[0], 0);
+  EXPECT_EQ(appr[1], 0);
+
+  // 3) Coherent inter-flex motion: both flexes move (+5 mm, 0, +5 mm).
+  std::fill(dxw.begin(), dxw.end(), 0);
+  for (int v = 0; v < 8; ++v) {
+    dxw[3 * v + 0] = 0.005;
+    dxw[3 * v + 2] = 0.005;
+  }
+  alpha =
+      mjc_advance(m.get(), d.get(), x.data(), dxw.data(), nullptr, nullptr,
+                  radii.data(), nfv, cand, 2, cgap, pt2flex.data(), appr, toi);
+  EXPECT_MJTNUM_EQ(alpha, 1);
+  EXPECT_EQ(appr[0], 0);
+  EXPECT_EQ(appr[1], 0);
+
+  // 4) Oblique approach: flex 1 moves +5 mm along +X and -40 um along -Z into
+  // the 45 um gap (both candidates stay overlapped and throttle near 0.90).
+  std::fill(dxw.begin(), dxw.end(), 0);
+  for (int v = 4; v < 8; ++v) {
+    dxw[3 * v + 0] = 0.005;
+    dxw[3 * v + 2] = -0.000040;
+  }
+  alpha =
+      mjc_advance(m.get(), d.get(), x.data(), dxw.data(), nullptr, nullptr,
+                  radii.data(), nfv, cand, 2, cgap, pt2flex.data(), appr, toi);
+  EXPECT_EQ(appr[0], 1);
+  EXPECT_EQ(appr[1], 1);
+  EXPECT_GT(toi[0], 0.85);
+  EXPECT_LT(toi[0], 0.95);
+  EXPECT_GT(toi[1], 0.85);
+  EXPECT_LT(toi[1], 0.95);
+  EXPECT_GT(alpha, 0.85);
+  EXPECT_LT(alpha, 0.95);
+  // Gap at alpha stays at or above the 20% floor (9 um).
+  EXPECT_GE(0.000045 - alpha * 0.000040, 0.2 * 0.000045 - MjTol(1e-12, 1e-7));
+
+  // 4b) Asymmetric per-vertex dxw in a tilted (non-axis-aligned) frame:
+  // exercises min/max normal projections in dirClosingRate.
+  const mjtNum cs = std::cos(0.6), sn = std::sin(0.6);
+  std::vector<mjtNum> x_rot(3 * nfv), dx_rot(3 * nfv, 0);
+  for (int v = 0; v < nfv; ++v) {
+    mjtNum px = x[3 * v + 0], py = x[3 * v + 1], pz = x[3 * v + 2];
+    x_rot[3 * v + 0] = cs * px - sn * pz;
+    x_rot[3 * v + 1] = py;
+    x_rot[3 * v + 2] = sn * px + cs * pz;
+  }
+  // Rotate tangential +5 mm slide into tilted frame, plus asymmetric normal
+  // motion (vertex 2 moves +80 um and vertex 4 moves -20 um along tilted
+  // normal) so both candidates genuinely close past the 20% floor.
+  for (int v = 4; v < 8; ++v) {
+    dx_rot[3 * v + 0] = cs * 0.005;
+    dx_rot[3 * v + 2] = sn * 0.005;
+  }
+  dx_rot[3 * 2 + 0] -= sn * 0.000080;
+  dx_rot[3 * 2 + 2] += cs * 0.000080;
+  dx_rot[3 * 4 + 0] += sn * 0.000020;
+  dx_rot[3 * 4 + 2] -= cs * 0.000020;
+  alpha = mjc_advance(m.get(), d.get(), x_rot.data(), dx_rot.data(), nullptr,
+                      nullptr, radii.data(), nfv, cand, 2, cgap, pt2flex.data(),
+                      appr, toi);
+  EXPECT_EQ(appr[0], 1);
+  EXPECT_EQ(appr[1], 1);
+  EXPECT_LT(toi[0], 1.0);
+  EXPECT_LT(toi[1], 1.0);
+
+  // 5) Static-geom pair types: FLEX_VERT_GEOM (box/plane/sphere/capsule),
+  // GEOM_CORNER_TRI, GEOM_EDGE_EDGE, GEOM_CORNER_EDGE (all 45 um below flex 0,
+  // positioned inside the +5 mm +X swept overlap).
+  mjtNum gv[6] = {0.001, -0.004, -0.000045, 0.002, -0.005, -0.000045};
+  mjtNum ge[6] = {0.001, -0.005, -0.000045, 0.004, -0.005, -0.000045};
+  mjcFlexPair gcand[4] = {
+      {mjcFLEX_VERT_GEOM, {0, -1, -1, -1}, 0},
+      {mjcGEOM_CORNER_TRI, {0, 0, 1, 2}, 0},
+      {mjcGEOM_EDGE_EDGE, {0, 0, 2, -1}, 0},
+      {mjcGEOM_CORNER_EDGE, {1, 0, 2, -1}, 0},
+  };
+  mjtNum gcgap[4] = {0.000045, 0.000045, 0.000045, 0.000045};
+  int gappr[4] = {0, 0, 0, 0};
+  mjtNum gtoi[4] = {0, 0, 0, 0};
+  // Parallel sliding of flex 0 (+5 mm in +X): all 4 skip without throttling.
+  std::fill(dxw.begin(), dxw.end(), 0);
+  for (int v = 0; v < 4; ++v) dxw[3 * v + 0] = 0.005;
+  alpha =
+      mjc_advance(m.get(), d.get(), x.data(), dxw.data(), gv, ge, radii.data(),
+                  nfv, gcand, 4, gcgap, pt2flex.data(), gappr, gtoi);
+  EXPECT_MJTNUM_EQ(alpha, 1);
+  for (int i = 0; i < 4; ++i) {
+    EXPECT_EQ(gappr[i], 0);
+    EXPECT_MJTNUM_EQ(gtoi[i], 1);
+  }
+  // Oblique approach of flex 0 (+5 mm in +X, -40 um in -Z): all 4 throttle.
+  for (int v = 0; v < 4; ++v) dxw[3 * v + 2] = -0.000040;
+  alpha =
+      mjc_advance(m.get(), d.get(), x.data(), dxw.data(), gv, ge, radii.data(),
+                  nfv, gcand, 4, gcgap, pt2flex.data(), gappr, gtoi);
+  for (int i = 0; i < 4; ++i) {
+    EXPECT_EQ(gappr[i], 1);
+    EXPECT_GT(gtoi[i], 0.85);
+    EXPECT_LT(gtoi[i], 0.95);
+  }
+
+  // 5b) Additional closed-form convex geoms: plane (g=2), sphere (g=3),
+  // capsule (g=4). Place v0, v1, v2 directly 45 um above each apex.
+  std::vector<mjtNum> x_g = x;
+  x_g[0] = 0.0;
+  x_g[1] = 0.0;
+  x_g[2] = 0.0;
+  x_g[3] = 0.2;
+  x_g[4] = 0.0;
+  x_g[5] = 0.0;
+  x_g[6] = 0.3;
+  x_g[7] = 0.0;
+  x_g[8] = 0.0;
+  mjcFlexPair pcand[3] = {
+      {mjcFLEX_VERT_GEOM, {0, -1, -1, -1}, 2},
+      {mjcFLEX_VERT_GEOM, {1, -1, -1, -1}, 3},
+      {mjcFLEX_VERT_GEOM, {2, -1, -1, -1}, 4},
+  };
+  mjtNum pcgap[3] = {0.000045, 0.000045, 0.000045};
+  int pappr[3] = {0, 0, 0};
+  mjtNum ptoi[3] = {0, 0, 0};
+  // Tangential +X slide (along capsule axis, tangent to plane and sphere apex):
+  std::fill(dxw.begin(), dxw.end(), 0);
+  dxw[0] = 0.005;
+  dxw[3] = 0.005;
+  dxw[6] = 0.005;
+  alpha = mjc_advance(m.get(), d.get(), x_g.data(), dxw.data(), nullptr,
+                      nullptr, radii.data(), nfv, pcand, 3, pcgap,
+                      pt2flex.data(), pappr, ptoi);
+  EXPECT_MJTNUM_EQ(alpha, 1);
+  for (int i = 0; i < 3; ++i) EXPECT_EQ(pappr[i], 0);
+  // Oblique approach: plane & capsule drop -40 um with +5 mm +X slide and
+  // throttle near 0.90; sphere drops -50 um with +0.2 mm +X slide (accounting
+  // for curvature) so it genuinely impacts and throttles.
+  dxw[3] = 0.0002;
+  dxw[2] = -0.000040;
+  dxw[5] = -0.000050;
+  dxw[8] = -0.000040;
+  alpha = mjc_advance(m.get(), d.get(), x_g.data(), dxw.data(), nullptr,
+                      nullptr, radii.data(), nfv, pcand, 3, pcgap,
+                      pt2flex.data(), pappr, ptoi);
+  for (int i = 0; i < 3; ++i) {
+    EXPECT_EQ(pappr[i], 1);
+    EXPECT_LT(ptoi[i], 1.0);
+  }
+  EXPECT_GT(ptoi[0], 0.85);
+  EXPECT_LT(ptoi[0], 0.95);
+  EXPECT_GT(ptoi[2], 0.85);
+  EXPECT_LT(ptoi[2], 0.95);
+
+  // 6) Iterative GJK geom (cylinder): falls back to isotropic l.
+  std::vector<mjtNum> x_cyl = x;
+  x_cyl[0] = 0.1;
+  x_cyl[1] = 0.0;
+  x_cyl[2] = 0.0;
+  mjcFlexPair cyl_cand = {mjcFLEX_VERT_GEOM, {0, -1, -1, -1}, 1};
+  mjtNum cyl_gap = 0.000045;
+  int cyl_appr = 0;
+  std::fill(dxw.begin(), dxw.end(), 0);
+  dxw[0] = 0.005;
+  alpha = mjc_advance(m.get(), d.get(), x_cyl.data(), dxw.data(), nullptr,
+                      nullptr, radii.data(), nfv, &cyl_cand, 1, &cyl_gap,
+                      pt2flex.data(), &cyl_appr, nullptr);
+  EXPECT_EQ(cyl_appr, 1);
+  EXPECT_LT(alpha, 1.0);
+
+  // 7) Tight-gap & far-from-origin PtTri guards (strictly interior point):
+  // world-coordinate closest-point rounding must never let crossing steps exit
+  // at alpha = 1, while parallel slides still stay on the fast path.
+  std::vector<mjtNum> x_far = x;
+  const mjtNum x_off = MjEps(1.0, 0.5);
+  const mjtNum far_gap = MjEps(1e-11, 1e-5);
+  const mjtNum far_dz = MjEps(-2e-8, -1.5e-5);
+  const mjtNum far_dx = MjEps(0.002, 0.003);
+  for (int v = 0; v < nfv; ++v) x_far[3 * v + 0] += x_off;
+  // Place v4 strictly inside triangle 0-1-2 at gap far_gap.
+  x_far[3 * 4 + 0] = x_off - 0.002;
+  x_far[3 * 4 + 1] = -0.002;
+  x_far[3 * 4 + 2] = far_gap;
+  int far_appr = 0;
+  std::fill(dxw.begin(), dxw.end(), 0);
+  dxw[3 * 4 + 0] = far_dx;
+  // Parallel slide stays at alpha = 1 thanks to interior face-normal cert.
+  alpha = mjc_advance(m.get(), d.get(), x_far.data(), dxw.data(), nullptr,
+                      nullptr, radii.data(), nfv, &cand[0], 1, &far_gap,
+                      pt2flex.data(), &far_appr, nullptr);
+  EXPECT_MJTNUM_EQ(alpha, 1);
+  EXPECT_EQ(far_appr, 0);
+  // Crossing step must throttle and preserve the 20% floor.
+  dxw[3 * 4 + 2] = far_dz;
+  alpha = mjc_advance(m.get(), d.get(), x_far.data(), dxw.data(), nullptr,
+                      nullptr, radii.data(), nfv, &cand[0], 1, &far_gap,
+                      pt2flex.data(), &far_appr, nullptr);
+  EXPECT_EQ(far_appr, 1);
+  EXPECT_LT(alpha, 1.0);
+  EXPECT_GE(far_gap + alpha * far_dz,
+            (mjtNum)0.2 * far_gap - MjTol(1e-18, 5e-7));
+
+  // 7b) Near-parallel SegSeg guard: when mjc_SegSeg hits the det <= 1e-8*a*e
+  // parallel branch (picking s = 0 while the far end is 10x closer), the g_n
+  // separation certificate detects the closer far end and refuses alpha = 1.
+#ifndef mjUSESINGLE
+  std::vector<mjtNum> x_par(3 * nfv, 0);
+  x_par[3 * 0 + 0] = 0.0;
+  x_par[3 * 0 + 1] = 0.0;
+  x_par[3 * 0 + 2] = 0.0;
+  x_par[3 * 2 + 0] = 0.01;
+  x_par[3 * 2 + 1] = 0.0;
+  x_par[3 * 2 + 2] = 0.0;
+  x_par[3 * 4 + 0] = 0.0;
+  x_par[3 * 4 + 1] = 0.0;
+  x_par[3 * 4 + 2] = 1e-6;
+  x_par[3 * 6 + 0] = 0.01;
+  x_par[3 * 6 + 1] = 0.0;
+  x_par[3 * 6 + 2] = 1e-7;
+  mjtNum par_gap = 1e-6;
+  int par_appr = 0;
+  std::fill(dxw.begin(), dxw.end(), 0);
+  dxw[3 * 4 + 0] = 0.005;
+  dxw[3 * 4 + 2] = -2e-7;
+  dxw[3 * 6 + 0] = 0.005;
+  dxw[3 * 6 + 2] = -2e-7;
+  alpha = mjc_advance(m.get(), d.get(), x_par.data(), dxw.data(), nullptr,
+                      nullptr, radii.data(), nfv, &cand[1], 1, &par_gap,
+                      pt2flex.data(), &par_appr, nullptr);
+  EXPECT_EQ(par_appr, 1);
+  EXPECT_LT(alpha, 0.5);
+  EXPECT_GT(1e-7 - alpha * 2e-7, 0.0);
+#endif
+
+  // 8) Fast-translating same-flex cancellation guard: large coherent motion
+  // plus small relative closing must still preserve the 20% gap floor.
+  std::vector<int> same_flex(nfv, 0);
+  std::fill(dxw.begin(), dxw.end(), 0);
+  for (int v = 0; v < 8; ++v) {
+    dxw[3 * v + 0] = 1.0;
+    dxw[3 * v + 2] = 1.0;
+  }
+  for (int v = 4; v < 8; ++v) dxw[3 * v + 2] -= 0.000040;
+  alpha = mjc_advance(m.get(), d.get(), x.data(), dxw.data(), nullptr, nullptr,
+                      radii.data(), nfv, cand, 2, cgap, same_flex.data(), appr,
+                      toi);
+  EXPECT_EQ(appr[0], 1);
+  EXPECT_EQ(appr[1], 1);
+  EXPECT_GE(0.000045 - alpha * 0.000040, 0.2 * 0.000045 - MjTol(1e-12, 1e-7));
+}
+
+TEST_F(ContinuousCollisionTest, SweptAABBCullsPerpendicularFlexFlex) {
+  static constexpr char kXml[] = R"(
+  <mujoco>
+    <worldbody>
+      <flexcomp name="mover" type="grid" count="2 2 1" spacing="0.001 0.001 1"
+                radius="0.000018" mass="0.01">
+        <contact selfcollide="none"/>
+      </flexcomp>
+      <flexcomp name="side" type="grid" count="2 2 1" spacing="0.001 0.001 1"
+                radius="0.000018" mass="0.01" pos="0 0.003 0">
+        <contact selfcollide="none"/>
+      </flexcomp>
+      <flexcomp name="ahead" type="grid" count="2 2 1" spacing="0.001 0.001 1"
+                radius="0.000018" mass="0.01" pos="0.003 0 0">
+        <contact selfcollide="none"/>
+      </flexcomp>
+      <flexcomp name="wide" type="grid" count="2 4 1" spacing="0.001 0.003 1"
+                radius="0.000018" mass="0.01" pos="0.003 0 0.003">
+        <contact selfcollide="none"/>
+      </flexcomp>
+      <flexcomp name="behind" type="grid" count="2 2 1" spacing="0.001 0.001 1"
+                radius="0.000018" mass="0.01" pos="-0.003 0 0">
+        <contact selfcollide="none"/>
+      </flexcomp>
+    </worldbody>
+  </mujoco>
+  )";
+  MjModelPtr m = LoadModelFromString(kXml);
+  ASSERT_THAT(m.get(), NotNull());
+  MjDataPtr d = MakeData(m);
+  mj_forward(m.get(), d.get());
+
+  const int nfd = m->nflex;
+  ASSERT_EQ(nfd, 5);
+  std::vector<int> flist = {0, 1, 2, 3, 4}, fxadr(nfd);
+  int nfv = 0;
+  for (int k = 0; k < nfd; ++k) {
+    fxadr[k] = nfv;
+    nfv += m->flex_vertnum[k];
+  }
+  std::vector<mjtNum> x(3 * nfv), radii(nfv, 0.000018);
+  std::vector<int> fidx(nfv), pt2flex(nfv);
+  for (int k = 0; k < nfd; ++k) {
+    for (int lv = 0; lv < m->flex_vertnum[k]; ++lv) {
+      int pt = fxadr[k] + lv, vg = m->flex_vertadr[k] + lv;
+      for (int c = 0; c < 3; ++c) x[3 * pt + c] = d->flexvert_xpos[3 * vg + c];
+      fidx[pt] = pt;
+      pt2flex[pt] = k;
+    }
+  }
+
+  // Sweep mover +5 mm along +X: crosses ahead (x=3 mm), misses side (y=3 mm),
+  // wide (z=3 mm), and behind (x=-3 mm).
+  std::vector<mjtNum> dto = x;
+  for (int lv = 0; lv < m->flex_vertnum[0]; ++lv) {
+    dto[3 * (fxadr[0] + lv) + 0] += 0.005;
+  }
+  size_t a0 = d->parena;
+  mj_markStack(d.get());
+  mjcCandTopo topo;
+  mjc_candTopoInit(m.get(), d.get(), &topo, nfv, fidx.data(), nullptr,
+                   flist.data(), fxadr.data(), nfd);
+  mjcFlexPair* cand = nullptr;
+  int nc = mjc_candidatesTopo(m.get(), d.get(), x.data(), nullptr, nullptr,
+                              nullptr, nullptr, 0, 0, radii.data(), 0.009,
+                              0.003, x.data(), dto.data(), 0.003, nfv, nfv,
+                              fidx.data(), nullptr, flist.data(), fxadr.data(),
+                              nfd, pt2flex.data(), &topo, &cand);
+  int hit_side = 0, hit_ahead = 0, hit_wide = 0, hit_behind = 0;
+  for (int i = 0; i < nc; ++i) {
+    int f0 = pt2flex[cand[i].idx[0]];
+    int f1 = pt2flex[cand[i].type == mjcFLEX_VERT_TRI ? cand[i].idx[1]
+                                                      : cand[i].idx[2]];
+    if (f0 == 1 || f1 == 1) hit_side++;
+    if (f0 == 2 || f1 == 2) hit_ahead++;
+    if (f0 == 3 || f1 == 3) hit_wide++;
+    if (f0 == 4 || f1 == 4) hit_behind++;
+  }
+  EXPECT_EQ(hit_side, 0);
+  EXPECT_GT(hit_ahead, 0);
+  EXPECT_EQ(hit_wide, 0);
+  EXPECT_EQ(hit_behind, 0);
+  d->parena = a0;
+
+  // Sub-root-AABB overlap + stale BVH (x != d->flexvert_xpos): shift all flexes
+  // by +20 mm in X while keeping BVH at flexvert_xpos, pull wide's outermost
+  // negative-Y row (y = -0.0045) down to z = 0 so wide's root AABB overlaps
+  // mover on X, Y, and Z (forcing fok_live == 1 and exercising dirBvhQueryBox,
+  // fstale_{lo,hi}, and sweptAABBFFSep) while every triangle stays >= 1 mm from
+  // mover's swept path in either Y or Z.
+  std::vector<mjtNum> x_stale = x;
+  for (int pt = 0; pt < nfv; ++pt) x_stale[3 * pt + 0] += 0.020;
+  for (int lv = 0; lv < m->flex_vertnum[3]; ++lv) {
+    int pt = fxadr[3] + lv;
+    if (x_stale[3 * pt + 1] < -0.003) x_stale[3 * pt + 2] = 0.0;
+  }
+  std::vector<mjtNum> dto_stale = x_stale;
+  for (int lv = 0; lv < m->flex_vertnum[0]; ++lv) {
+    dto_stale[3 * (fxadr[0] + lv) + 0] += 0.005;
+  }
+  nc = mjc_candidatesTopo(m.get(), d.get(), x_stale.data(), nullptr, nullptr,
+                          nullptr, nullptr, 0, 0, radii.data(), 0.009, 0.003,
+                          x_stale.data(), dto_stale.data(), 0.003, nfv, nfv,
+                          fidx.data(), nullptr, flist.data(), fxadr.data(), nfd,
+                          pt2flex.data(), &topo, &cand);
+  EXPECT_EQ(topo.fok_live[0 * nfd + 3], 1);
+  hit_side = 0;
+  hit_ahead = 0;
+  hit_wide = 0;
+  hit_behind = 0;
+  for (int i = 0; i < nc; ++i) {
+    int f0 = pt2flex[cand[i].idx[0]];
+    int f1 = pt2flex[cand[i].type == mjcFLEX_VERT_TRI ? cand[i].idx[1]
+                                                      : cand[i].idx[2]];
+    if (f0 == 1 || f1 == 1) hit_side++;
+    if (f0 == 2 || f1 == 2) hit_ahead++;
+    if (f0 == 3 || f1 == 3) hit_wide++;
+    if (f0 == 4 || f1 == 4) hit_behind++;
+  }
+  EXPECT_EQ(hit_side, 0);
+  EXPECT_GT(hit_ahead, 0);
+  EXPECT_EQ(hit_wide, 0);
+  EXPECT_EQ(hit_behind, 0);
+  d->parena = a0;
+
+  // Coherent translation: all 5 flexes move +5 mm along +X -> 0 candidates.
+  for (int pt = 0; pt < nfv; ++pt) dto[3 * pt + 0] = x[3 * pt + 0] + 0.005;
+  nc = mjc_candidatesTopo(m.get(), d.get(), x.data(), nullptr, nullptr, nullptr,
+                          nullptr, 0, 0, radii.data(), 0.009, 0.003, x.data(),
+                          dto.data(), 0.003, nfv, nfv, fidx.data(), nullptr,
+                          flist.data(), fxadr.data(), nfd, pt2flex.data(),
+                          &topo, &cand);
+  EXPECT_EQ(nc, 0);
+  mj_freeStack(d.get());
+  d->parena = a0;
+}
+
+// Runs eager descending-gi mjc_candidates as an oracle (bypassing bvhHasHit)
+// and verifies lazy mjc_candidatesTopo parity, leaf-miss extraction skipping,
+// and stack restoration on both single-threaded and threadpool mjData.
+void VerifyStaticBroadphaseLeafPrecheck(const mjModel* m, mjData* d, mjData* dt,
+                                        int g_inside, int g_near,
+                                        bool test_clear_fg_bits) {
+  int nfd = m->nflex;
+  std::vector<int> flist(nfd), fxadr(nfd);
+  int nfv = 0;
+  for (int k = 0; k < nfd; ++k) {
+    flist[k] = k;
+    fxadr[k] = nfv;
+    nfv += m->flex_vertnum[k];
+  }
+  std::vector<int> fidx(nfv), pt2flex(nfv);
+  std::vector<mjtNum> x(3 * nfv), radii(nfv);
+  for (int k = 0; k < nfd; ++k) {
+    int va = m->flex_vertadr[k];
+    for (int lv = 0; lv < m->flex_vertnum[k]; ++lv) {
+      int pt = fxadr[k] + lv;
+      fidx[pt] = pt;
+      pt2flex[pt] = k;
+      radii[pt] = m->flex_radius[k];
+      for (int c = 0; c < 3; ++c) {
+        x[3 * pt + c] = d->flexvert_xpos[3 * (va + lv) + c];
+      }
+    }
+  }
+
+  constexpr int gvcap = 64, gecap = 64;
+  std::vector<mjtNum> egv(3 * gvcap, 0), ege(6 * gecap, 0);
+  std::vector<int> egvg, egeg;
+  int engv = 0, enge = 0;
+  // Descending gi bypasses indexExternalGeomFeats so the reference skips
+  // bvhHasHit.
+  for (int gi = m->ngeom - 1; gi >= 0; --gi) {
+    int nv = GeomVerts(m, d, gi, egv.data() + 3 * engv);
+    int ne = GeomEdges(m, d, gi, ege.data() + 6 * enge);
+    for (int i = 0; i < nv; ++i) egvg.push_back(gi);
+    for (int i = 0; i < ne; ++i) egeg.push_back(gi);
+    engv += nv;
+    enge += ne;
+  }
+  size_t a0 = d->parena;
+  mjcFlexPair* eptr = nullptr;
+  int enc = mjc_candidates(m, d, x.data(), egv.data(), ege.data(), egvg.data(),
+                           egeg.data(), engv, enge, radii.data(), (mjtNum)0.02,
+                           (mjtNum)0.02, x.data(), x.data(), (mjtNum)0.01, nfv,
+                           nfv, fidx.data(), nullptr, flist.data(),
+                           fxadr.data(), nfd, pt2flex.data(), &eptr);
+  ASSERT_GT(enc, 0);
+  auto ekeys = SortedCandKeys(eptr, enc, egv.data(), ege.data());
+  d->parena = a0;
+
+  std::vector<bool> fg_modes = test_clear_fg_bits
+                                   ? std::vector<bool>{false, true}
+                                   : std::vector<bool>{false};
+  for (bool clear_fg_bits : fg_modes) {
+    for (mjData* cur : {d, dt}) {
+      size_t p0 = cur->pstack;
+      size_t ca0 = cur->parena;
+      mj_markStack(cur);
+      mjcCandTopo topo;
+      mjc_candTopoInit(m, cur, &topo, nfv, fidx.data(), nullptr, flist.data(),
+                       fxadr.data(), nfd);
+      if (clear_fg_bits) {
+        topo.fg_bits = nullptr;
+        topo.fg_words = 0;
+      }
+      std::vector<mjtNum> lgv(3 * gvcap, 0), lge(6 * gecap, 0);
+      std::vector<int> lgvg(gvcap, -1), lgeg(gecap, -1);
+      mjc_candTopoBindGeomBuf(&topo, lgv.data(), lge.data(), lgvg.data(),
+                              lgeg.data(), gvcap, gecap);
+      mjcFlexPair* lptr = nullptr;
+      int lnc = mjc_candidatesTopo(
+          m, cur, x.data(), lgv.data(), lge.data(), lgvg.data(), lgeg.data(), 0,
+          0, radii.data(), (mjtNum)0.02, (mjtNum)0.02, x.data(), x.data(),
+          (mjtNum)0.01, nfv, nfv, fidx.data(), nullptr, flist.data(),
+          fxadr.data(), nfd, pt2flex.data(), &topo, &lptr);
+      EXPECT_EQ(lnc, enc);
+      EXPECT_EQ(SortedCandKeys(lptr, lnc, lgv.data(), lge.data()), ekeys);
+      for (int k = 0; k < nfd; ++k) {
+        EXPECT_EQ(topo.geom_live[k], 1);
+      }
+      int s_inside = -1, s_near = -1;
+      for (int s = 0; s < topo.nsg; ++s) {
+        if (topo.sg_id[s] == g_inside) s_inside = s;
+        if (g_near >= 0 && topo.sg_id[s] == g_near) s_near = s;
+      }
+      ASSERT_GE(s_inside, 0);
+      EXPECT_EQ(topo.sg_extracted[s_inside], 0);
+      if (g_near >= 0) {
+        ASSERT_GE(s_near, 0);
+        EXPECT_EQ(topo.sg_extracted[s_near], 1);
+      }
+      mj_freeStack(cur);
+      EXPECT_EQ(cur->pstack, p0);
+      cur->parena = ca0;
+    }
+  }
+}
+
+// Static-geom step-2 leaf-level BVH pre-check: a static mesh inside an
+// L-shaped 1D rod's root AABB that misses every rod leaf is not lazily
+// extracted, while a leaf-hitting box still matches eager mjc_candidates on
+// 1 and 4 threads (exercising nfd == 1 buildFgList direct copy).
+TEST_F(ContinuousCollisionTest, CandidatesStaticBroadphaseLeafPrecheckMiss) {
+  static constexpr char kXml[] = R"(
+  <mujoco>
+    <asset>
+      <mesh name="tet" vertex="0 0 0  0.02 0 0  0 0.02 0  0 0 0.02"/>
+    </asset>
+    <worldbody>
+      <geom name="inside_root" type="mesh" mesh="tet" pos="0.15 0.35 0"/>
+      <geom name="near_box" type="box" size="0.01 0.01 0.01"
+            pos="0.25 0.015 0"/>
+      <geom name="far_box" type="box" size="0.01 0.01 0.01" pos="10 10 10"/>
+      <flexcomp name="lrod" type="direct" dim="1" radius="0.004" mass="0.05"
+                point="0 0 0  0.125 0 0  0.25 0 0  0.375 0 0  0.5 0 0
+                       0.5 0.125 0  0.5 0.25 0  0.5 0.375 0  0.5 0.5 0"
+                element="0 1  1 2  2 3  3 4  4 5  5 6  6 7  7 8">
+        <contact selfcollide="none"/>
+      </flexcomp>
+    </worldbody>
+  </mujoco>)";
+  MjModelPtr m = LoadModelFromString(kXml);
+  ASSERT_THAT(m.get(), NotNull());
+  MjDataPtr d = MakeData(m);
+  MjDataPtr dt = MakeData(m);
+  mj_forward(m.get(), d.get());
+  mj_forward(m.get(), dt.get());
+  mju_threadpool(dt.get(), 4);
+
+  int g_inside = mj_name2id(m.get(), mjOBJ_GEOM, "inside_root");
+  int g_near = mj_name2id(m.get(), mjOBJ_GEOM, "near_box");
+  int bvhadr = m->flex_bvhadr[0];
+  ASSERT_GE(bvhadr, 0);
+  const mjtNum* root = d->bvh_aabb_dyn + 6 * (bvhadr - m->nbvhstatic);
+  for (int c = 0; c < 3; ++c) {
+    EXPECT_LE(std::fabs(d->geom_xpos[3 * g_inside + c] - root[c]),
+              root[3 + c] + 0.02);
+  }
+
+  VerifyStaticBroadphaseLeafPrecheck(m.get(), d.get(), dt.get(), g_inside,
+                                     g_near, /*test_clear_fg_bits=*/false);
+}
+
+// Multi-flex (1D L-rod + 2D sheet) exercises both fg_bits != NULL and the
+// fg_bits == NULL (nfd_live >= 2) buildFgList fallback on 1 and 4 threads, plus
+// single-leaf BVH (nodeid[0] >= 0) handling in bvhHasHit.
+TEST_F(ContinuousCollisionTest,
+       CandidatesStaticBroadphaseMultiFlexAndFallback) {
+  static constexpr char kXml[] = R"(
+  <mujoco>
+    <asset>
+      <mesh name="tet" vertex="0 0 0  0.02 0 0  0 0.02 0  0 0 0.02"/>
+    </asset>
+    <worldbody>
+      <geom name="inside_root" type="mesh" mesh="tet" pos="0.15 0.35 0"/>
+      <geom name="near_rod" type="box" size="0.01 0.01 0.01"
+            pos="0.25 0.015 0"/>
+      <geom name="near_tri" type="box" size="0.01 0.01 0.01"
+            pos="0 -0.25 -0.014"/>
+      <flexcomp name="lrod" type="direct" dim="1" radius="0.004" mass="0.05"
+                point="0 0 0  0.125 0 0  0.25 0 0  0.375 0 0  0.5 0 0
+                       0.5 0.125 0  0.5 0.25 0  0.5 0.375 0  0.5 0.5 0"
+                element="0 1  1 2  2 3  3 4  4 5  5 6  6 7  7 8">
+        <contact selfcollide="none"/>
+      </flexcomp>
+      <flexcomp name="tri" type="direct" dim="2" radius="0.002" mass="0.05"
+                point="-0.03 -0.28 0  0.03 -0.28 0  0 -0.22 0"
+                element="0 1 2">
+        <contact selfcollide="none"/>
+      </flexcomp>
+    </worldbody>
+  </mujoco>)";
+  MjModelPtr m = LoadModelFromString(kXml);
+  ASSERT_THAT(m.get(), NotNull());
+  MjDataPtr d = MakeData(m);
+  MjDataPtr dt = MakeData(m);
+  mj_forward(m.get(), d.get());
+  mj_forward(m.get(), dt.get());
+  mju_threadpool(dt.get(), 4);
+  ASSERT_EQ(m->flex_elemnum[1], 1);  // single-leaf BVH
+
+  int g_inside = mj_name2id(m.get(), mjOBJ_GEOM, "inside_root");
+  VerifyStaticBroadphaseLeafPrecheck(m.get(), d.get(), dt.get(), g_inside,
+                                     /*g_near=*/-1,
+                                     /*test_clear_fg_bits=*/true);
 }
 }  // namespace
 }  // namespace mujoco

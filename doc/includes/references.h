@@ -735,6 +735,7 @@ typedef struct mjModel_ {
   mjtBool flg_gravcomp;           // whether any body has nonzero gravcomp
   mjtBool flg_surfacevel;         // whether any geom has nonzero surfacevel
   mjtBool flg_adhesion;           // whether any geom, pair, or 0D flex has nonzero adhesion
+  mjtBool flg_efficiency;         // whether any actuator has efficiency < 1
 
   // ------------------------------- options and statistics
 
@@ -799,7 +800,7 @@ typedef struct mjModel_ {
   int*      jnt_qposadr;          // start addr in 'qpos' for joint's data    (njnt x 1)
   int*      jnt_dofadr;           // start addr in 'qvel' for joint's data    (njnt x 1)
   int*      jnt_bodyid;           // id of joint's body                       (njnt x 1)
-  int*      jnt_actuatorid;       // actuator contributing damping / armature (njnt x 1)
+  int*      jnt_actuatorid;       // damping/armature/gravcomp/efficiency     (njnt x 1)
   int*      jnt_group;            // group for visibility                     (njnt x 1)
   int*      jnt_plasticadr;       // start addr in plastic state (-1: none)   (njnt x 1)
   mjtBool*  jnt_limited;          // does joint have limits                   (njnt x 1)
@@ -996,6 +997,7 @@ typedef struct mjModel_ {
   int*      efmC_perm;            // sparse factor order: vertex dof or -1    (nefmCvert x 1)
   mjtNum*   flex_damping;         // Rayleigh's damping coefficient           (nflex x 1)
   mjtNum*   flex_viscosity;       // SPH dynamic viscosity (dim=0 only)       (nflex x 1)
+  mjtNum*   flex_restdensity;     // SPH rest density (dim=0; CG or Newton+islands) (nflex x 1)
   mjtNum*   flex_yield;           // yield strain (stretch, bend); 0: elastic (nflex x 2)
   mjtNum*   flex_edgestiffness;   // edge stiffness                           (nflex x 1)
   mjtNum*   flex_edgedamping;     // edge damping                             (nflex x 1)
@@ -1090,8 +1092,9 @@ typedef struct mjModel_ {
   int*      tex_height;           // number of rows in texture image          (ntex x 1)
   int*      tex_width;            // number of columns in texture image       (ntex x 1)
   int*      tex_nchannel;         // number of channels in texture image      (ntex x 1)
-  mjtSize*  tex_adr;              // start address in tex_data                (ntex x 1)
-  mjtByte*  tex_data;             // pixel values                             (ntexdata x 1)
+  mjtSize*  tex_adr;              // start address in tex_data; -1: by-ref    (ntex x 1)
+  mjtSize*  tex_datanum;          // number of bytes in tex_data; 0: by-ref   (ntex x 1)
+  mjtByte*  tex_data;             // pixel values or raw file bytes           (ntexdata x 1)
   int*      tex_pathadr;          // address of texture asset path; -1: none  (ntex x 1)
   int*      tex_contenttypeadr;   // content type address in paths; -1: none  (ntex x 1)
 
@@ -1142,7 +1145,7 @@ typedef struct mjModel_ {
   int*      tendon_capnum;        // number of frictional bends               (ntendon x 1)
   int*      tendon_slipadr;       // start addr in ten_Jslip (-1: none)       (ntendon x 1)
   int*      tendon_matid;         // material id for rendering                (ntendon x 1)
-  int*      tendon_actuatorid;    // actuator contributing damping / armature (ntendon x 1)
+  int*      tendon_actuatorid;    // actuator w/ damping/armature/efficiency  (ntendon x 1)
   int*      tendon_group;         // group for visibility                     (ntendon x 1)
   int*      tendon_plasticadr;    // start addr in plastic state (-1: none)   (ntendon x 1)
   int*      tendon_treenum;       // number of trees along tendon's path      (ntendon x 1)
@@ -1206,6 +1209,8 @@ typedef struct mjModel_ {
   mjtNum*   actuator_damping;     // linear damping coefficient               (nactuator x 1)
   mjtNum*   actuator_dampingpoly; // high-order damping coefficients          (nactuator x mjNPOLY)
   mjtNum*   actuator_armature;    // armature added to target (joint, tendon) (nactuator x 1)
+  mjtBool*  actuator_gravcomp;    // apply joint gravcomp via this actuator   (nactuator x 1)
+  mjtNum*   actuator_efficiency;  // forward and backdrive efficiency         (nactuator x 2)
   int*      actuator_group;       // group for visibility                     (nactuator x 1)
   mjtNum*   actuator_user;        // user data                                (nactuator x nuser_actuator)
   int*      actuator_plugin;      // plugin instance id; -1: not a plugin     (nactuator x 1)
@@ -1648,6 +1653,11 @@ typedef enum mjrDitheringType_ {
   mjDITHERING_TYPE_NONE = 0,
   mjDITHERING_TYPE_TEMPORAL,      // temporal dithering
 } mjrDitheringType;
+typedef enum mjrWireframeMode_ {
+  mjWIREFRAME_MODE_DISABLED = 0,  // normal rendering without wireframe
+  mjWIREFRAME_MODE_OVERLAY,       // overlay wireframe edges on shaded geometry
+  mjWIREFRAME_MODE_EXCLUSIVE,     // render wireframe edges only
+} mjrWireframeMode;
 typedef struct mjrfShadowOpts_ {
   int type;                       // shadow algorithm type [mjrShadowType]; defaults to hard
 } mjrfShadowOpts;
@@ -1746,6 +1756,9 @@ typedef struct mjrfAmbientOcclusionOpts_ {
   float radius;                   // radius in meters [0, ~10]; defaults to 1.0
   mjtBool bent_normals;           // enables bent normals
 } mjrfAmbientOcclusionOpts;
+typedef struct mjrfWireframeOpts_ {
+  int mode;                       // wireframe rendering mode [mjrWireframeMode]; defaults to disabled
+} mjrfWireframeOpts;
 typedef struct mjrfRenderOpts_ {
   mjrfAmbientOcclusionOpts ambient_occlusion;
   mjrfAntialiasingOpts antialiasing;
@@ -1761,6 +1774,7 @@ typedef struct mjrfRenderOpts_ {
   mjrfShadowOpts shadow;
   mjrfSkyboxOpts skybox;
   mjrfVignetteOpts vignette;
+  mjrfWireframeOpts wireframe;
   mjtBool post_processing;        // all post-processing effects; enabled by default
 } mjrfRenderOpts;
 typedef struct mjrfRenderRequest_ {
@@ -1797,6 +1811,7 @@ typedef struct mjrfTextureData_ {
 typedef struct mjrfMeshConfig_ {
   mjtSize max_vertices;           // maximum number of vertices
   mjtSize max_indices;            // maximum number of indices
+  mjtSize max_wireframe_indices;  // wireframe line index count (even); 0 to auto-generate
   int num_attributes;             // number of defined attributes
   mjrVertexAttribute attributes[mjMAX_VERTEX_ATTRIBUTES];  // per-vertex attribute information
   mjtBool interleaved;            // true if vertex attributes are interleaved
@@ -1808,6 +1823,8 @@ typedef struct mjrfMeshData_ {
   const void* vertices[mjMAX_VERTEX_ATTRIBUTES];  // per-vertex attribute data arrays
   mjtSize num_indices;            // number of indices
   const void* indices;            // indices data array
+  mjtSize num_wireframe_indices;  // wireframe line indices (match config initially; 0 to keep)
+  const void* wireframe_indices;  // wireframe line indices (required if num_wireframe_indices > 0)
   mjtBool compute_bounds;         // if true, compute bounds from vertex positions
   float bounds_min[3];            // min bounds; assume unset if bounds_min == bounds_max
   float bounds_max[3];            // max bounds; assume unset if bounds_min == bounds_max
@@ -1858,6 +1875,10 @@ typedef struct mjrfMaterial_ {
   float reflection_normal[3];      // mirror normal, gates reflection to front face (internal)
   float reflection_view_proj[16];  // main camera view-proj for reflection UV mapping (internal)
   float haze_ratio;                // horizon haze ratio [0, 1]; disabled if < 0 (internal)
+  float polygon_offset[2];         // polygon offset (scale, constant); disabled if 0 (internal)
+  int depth_write;                 // depth write override: <0 default, 0 off, >0 on (internal)
+  int depth_culling;               // depth culling override: <0 default, 0 off, >0 on (internal)
+  int color_write;                 // color write override: <0 default, 0 off, >0 on (internal)
 } mjrfMaterial;
 typedef struct mjrfRenderableParams_ {
   mjtBool cast_shadow;            // if true, casts shadows
@@ -1941,8 +1962,9 @@ typedef enum mjtPassthrough {      // which assets the compiler leaves by refere
 } mjtPassthrough;
 typedef enum mjtEmbed {            // whether an asset's payload is in the model
   mjEMBED_FALSE = 0,               // by reference
-  mjEMBED_TRUE,                    // embedded
+  mjEMBED_TRUE,                    // embedded, decoded
   mjEMBED_AUTO,                    // respect the global compiler flag
+  mjEMBED_RAW,                     // embedded as raw file bytes
 } mjtEmbed;
 typedef enum mjtInertiaFromGeom {  // whether to infer body inertias from child geoms
   mjINERTIAFROMGEOM_FALSE = 0,     // do not use; inertial element required
@@ -2327,6 +2349,7 @@ typedef struct mjsFlex_ {          // flex specification
   double shear;                    // shear modulus (1D torsion, 2D in-plane); 0: isotropic
   double damping;                  // Rayleigh's damping
   double viscosity;                // SPH dynamic viscosity (dim=0 only)
+  double restdensity;              // SPH rest density (dim=0; 0: off; CG or Newton+islands)
   double thickness;                // thickness (2D only)
   double stressyield[2];           // yield strain thresholds (stretch, bend); 0: elastic
   int elastic2d;                   // 2D passive forces; 0: none, 1: bending, 2: stretching, 3: both
@@ -2575,6 +2598,8 @@ typedef struct mjsActuator_ {      // actuator specification
   double inheritrange;             // automatic range setting for position and intvelocity
   double damping[mjNPOLY+1];       // damping coefficients
   double armature;                 // armature inertia
+  mjtBool gravcomp;                // apply joint gravcomp via this actuator
+  double efficiency[2];            // forward and backdrive efficiency
 
   // input/output clamping
   mjtLimited ctrllimited;          // are control limits defined
@@ -3540,6 +3565,7 @@ typedef enum mjtRndFlag_ {        // flags enabling rendering effects
   mjRND_IDCOLOR,                  // segmentation with segid+1 color
   mjRND_CULL_FACE,                // cull backward faces
   mjRND_POST_PROCESSING,          // post-processing (e.g. color grading, bloom, etc.)
+  mjRND_WIREFRAME_OVERLAY,        // wireframe overlay on shaded geometry
 
   mjNRNDFLAG                      // number of rendering flags
 } mjtRndFlag;
@@ -3903,7 +3929,8 @@ const char* mjRNDSTRING[mjNRNDFLAG][3] = {
   {"Segment",         "0", ","},
   {"Id Color",        "0", ""},
   {"Cull Face",       "1", ""},
-  {"Post Processing", "1", ""}
+  {"Post Processing", "1", ""},
+  {"Wire Overlay",    "0", ""}
 };
 
 //----------------------------- MJAPI FUNCTIONS --------------------------------
@@ -3953,6 +3980,7 @@ void mjrf_defaultDitheringOpts(mjrfDitheringOpts* opts);
 void mjrf_defaultColorGradingOpts(mjrfColorGradingOpts* opts);
 void mjrf_defaultAntialiasingOpts(mjrfAntialiasingOpts* opts);
 void mjrf_defaultAmbientOcclusionOpts(mjrfAmbientOcclusionOpts* opts);
+void mjrf_defaultWireframeOpts(mjrfWireframeOpts* opts);
 void mjrf_defaultRenderOpts(mjrfRenderOpts* opts);
 void mjrf_modelRenderOpts(mjrfRenderOpts* opts, const mjModel* model);
 void mjrf_defaultRenderRequest(mjrfRenderRequest* request);
@@ -4043,8 +4071,9 @@ mjtSize mj_encode(const mjSpec* s, const mjModel* m, const char* filename,
 mjModel* mj_compile(mjSpec* s, const mjVFS* vfs);
 int mj_copyBack(mjSpec* s, const mjModel* m);
 int mj_recompile(mjSpec* s, const mjVFS* vfs, mjModel* m, mjData* d);
-int mj_loadTexture(const mjModel* m, int id, mjtByte** data, int* width, int* height,
-                   int* colorspace, char* error, int error_sz);
+int mj_loadTexture(const mjModel* m, int id, mjtByte** data, mjtSize* nbytes,
+                   int* width, int* height, int* colorspace,
+                   char* error, int error_sz);
 mjModel* mj_embedAssets(const mjModel* m, char* error, int error_sz);
 int mj_saveLastXML(const char* filename, const mjModel* m, char* error, int error_sz);
 void mj_freeLastXML(void);
@@ -4578,7 +4607,7 @@ const char* mjs_setToAdhesion(mjsActuator* actuator, double gain);
 const char* mjs_setToDCMotor(mjsActuator* actuator, double motorconst[2], double resistance,
                              double nominal[3], double saturation[3], double inductance[2],
                              double cogging[3], double controller[6], double thermal[6],
-                             double lugre[5], int ctrlspec);
+                             double lugre[5], int ctrlspec, double ironsat);
 mjsMesh* mjs_addMesh(mjSpec* s, const mjsDefault* def);
 mjsHField* mjs_addHField(mjSpec* s);
 mjsSkin* mjs_addSkin(mjSpec* s);

@@ -36,6 +36,7 @@
 #include "engine/engine_core_constraint.h"
 #include "engine/engine_core_smooth.h"
 #include "engine/engine_core_util.h"
+#include "engine/engine_crossplatform.h"
 #include "engine/engine_derivative.h"
 #include "engine/engine_forward.h"
 #include "engine/engine_memory.h"
@@ -60,7 +61,8 @@
 #define IPC_FRIC_REST ((mjtNum)0.1)  // friction: a pair rests while its gap exceeds its standoff
                                      // by no more than this fraction of the standoff
 #define IPC_ADH_PEAK 0.25            // adhesion: RCC peak-force separation d_p = 0.25 * d_a
-#define IPC_ADH_SIDE_COS 0.2         // adhesion: min normal alignment for one-sided sticky face
+#define IPC_ADH_SIDE_COS_LO 0.0      // adhesion: lower cos bound of one-sided C^1 taper (0 weight)
+#define IPC_ADH_SIDE_COS_HI 0.4      // adhesion: upper cos bound of one-sided C^1 taper (full weight)
 #define IPC_ADH_SELF_COS 0.5         // adhesion: min |normal dot| for face-to-face self-adhesion
 #define IPC_ADH_OUTER_CAP 64         // adhesion: outer iteration cap after beta==1
 #define IPC_ELASTIC_MU_SCALE 20      // elastic stiffness floor for IPC flex nodes/vertices:
@@ -1280,43 +1282,30 @@ static void ipc_updateActiveAreaMass(const mjModel* m, mjData* d, const ipcInter
 }
 
 
-static void ipc_pinnedPos(const mjModel* m, const mjData* d, int npt, const int* pjnv,
-                          const int* pt2vg, mjtNum* x);
-
-// the trees' configuration of a tangent, q_n (+) h*w over the articulated dofs, with forward
-// kinematics, left in d->qpos and the kinematic fields (M stays at q_n)
-static void ipc_treePose(const mjModel* m, mjData* d, const mjtNum* w, const mjtNum* qn,
-                         mjtNum h, const char* own, const char* isflexdof, mjtNum* tmp) {
-  for (int i=0; i < m->nv; i++)
-    tmp[i] = (own[i] && !isflexdof[i]) ? w[i] : 0;
-  mju_copy(d->qpos, qn, m->nq);
-  mj_integratePos(m, d->qpos, tmp, h);
-  mj_kinematics(m, d);
-}
-
-
 // world points of a tangent: a free vertex from its slide dofs through its body frame, a point
-// pinned to an articulated body by forward kinematics at the trees' configuration, a point
-// pinned to a static body where it is, and an interpolated flex by linear node advance followed
-// by mj_flexInterpNodes + mj_flexInterpVert
-static void ipc_points(const mjModel* m, mjData* d, const mjtNum* w, const mjtNum* xold,
-                       const mjtNum* qn, mjtNum h, int npt, const int* dofadr,
-                       const int* pbody, const int* pjnv, const int* pt2vg, int npa,
-                       const char* own, const char* isflexdof, mjtNum* tmp,
+// pinned to an articulated body from its constant all-slide point Jacobian at q_n, a point pinned
+// to a static body where it is, and an interpolated flex by linear node advance followed by
+// mj_flexInterpNodes + mj_flexInterpVert
+static void ipc_points(const mjModel* m, const mjData* d, const mjtNum* w, const mjtNum* xold,
+                       mjtNum h, int npt, const int* dofadr, const int* pbody, const int* pjnv,
+                       const int* pjadr, const int* pjdof, const mjtNum* pjac, int npa,
                        const ipcInterp* inp, mjtNum* x) {
   for (int v=0; v < npt; v++) {
     if (dofadr[v] >= 0) {
       const mjtNum* R = d->xmat + 9 * pbody[v];  // slide dofs are in the body frame
       mjtNum dw[3];
       mju_mulMatVec3(dw, R, w + dofadr[v]);
-      for (int c=0; c < 3; c++) x[3 * v + c] = xold[3 * v + c] + h * dw[c];
+      for (int c=0; c < 3; c++) x[3*v+c] = xold[3*v+c] + h * dw[c];
+    } else if (npa && pjnv[v] > 0) {
+      int NV = pjnv[v], a0 = pjadr[v];
+      for (int c=0; c < 3; c++) {
+        mjtNum s = 0;
+        for (int j=0; j < NV; j++) s += pjac[3*a0+c*NV+j] * w[pjdof[a0+j]];
+        x[3*v+c] = xold[3*v+c] + h * s;
+      }
     } else {
-      for (int c=0; c < 3; c++) x[3 * v + c] = xold[3 * v + c];
+      for (int c=0; c < 3; c++) x[3*v+c] = xold[3*v+c];
     }
-  }
-  if (npa) {
-    ipc_treePose(m, d, w, qn, h, own, isflexdof, tmp);
-    ipc_pinnedPos(m, d, npt, pjnv, pt2vg, x);
   }
   if (inp) {
     for (int k=0; k < inp->nfd; k++) {
@@ -1652,55 +1641,75 @@ static inline int ipc_adhPairBonded(const mjcFlexPair* pair, mjtNum lam, mjtNum 
 }
 
 
-// update per-vertex candidate radii and broad-phase reach from the currently bonded vertices
+// update per-vertex adhesive midsurface reach from currently bonded vertices (0 when unbonded)
 static void ipc_adhUpdateReach(const mjModel* m, const ipcAdh* adh, const mjtNum* pal,
-                               mjtNum* crad, mjtNum* cand_ghat, mjtNum* thresh,
-                               mjtNum* threshGeom) {
-  mjtNum ghat = adh->ghat;
-  mjtNum max_reach = 0;
+                               mjtNum* adh_reach) {
   for (int k=0; k < adh->nfd; k++) {
     int fi = adh->flist[k], nv_k = m->flex_vertnum[fi], off = adh->fxadr[k];
     int va_k = m->flex_vertadr[fi];
+    int dim_i = m->flex_dim[fi];
+    mjtNum ri = m->flex_radius[fi];
     mjtNum da_f = adh->da_flex[k];
-    mjtNum da_v = da_f > adh->da_geom_max ? da_f : adh->da_geom_max;
+    mjtNum da_g = adh->da_geom_max;
+    mjtNum da_v = da_f > da_g ? da_f : da_g;
+    // adh->rad is uniform per flex (m->flex_radius) and adh->ghat matches mjc_candidatesTopo
+    mjtNum st_g = dim_i == 1 ? ri : mjc_standoff(ri, IPC_DELTACAP);
+    mjtNum st_f = st_g;
+    if (da_f > 0 && ((dim_i >= 2 && ri <= 0) || adh->flist1d)) {
+      for (int j=0; j < adh->nfd; j++) {
+        if (j == k) continue;
+        int fj = adh->flist[j];
+        if (!(m->flex_contype[fi] & m->flex_conaffinity[fj]) &&
+            !(m->flex_contype[fj] & m->flex_conaffinity[fi])) {
+          continue;
+        }
+        int dim_j = m->flex_dim[fj];
+        mjtNum rj = m->flex_radius[fj];
+        mjtNum cand_st = 0;
+        if (dim_i >= 2 && dim_j >= 2 && ri <= 0 && rj > 0) {
+          // mjc_pairBand ignores zero radii when paired with a positive-radius flex
+          cand_st = mjc_standoff(mju_min(rj, adh->ghat), IPC_DELTACAP);
+        } else if (dim_i == 1 && dim_j >= 2) {
+          // ipc_pairStandoff1d uses r_1d + mjc_standoff(r_2d3d, IPC_DELTACAP) (uncapped by ghat)
+          cand_st = ri + mjc_standoff(rj, IPC_DELTACAP);
+        } else if (dim_i >= 2 && dim_j == 1) {
+          cand_st = st_g + rj;
+        }
+        if (cand_st > st_f) st_f = cand_st;
+      }
+    }
+    mjtNum reach_g = da_g > 0 ? st_g + da_g : 0;
+    mjtNum reach_f = da_f > 0 ? st_f + da_f : 0;
+    mjtNum reach_v = reach_f > reach_g ? reach_f : reach_g;
     int any_bonded = 0;
     for (int lv=0; lv < nv_k; lv++) {
       int bonded = (da_v > 0 && pal[va_k + lv] != 0);
-      crad[off + lv] = adh->rad[off + lv] + (bonded ? da_v : 0);
+      adh_reach[off + lv] = bonded ? reach_v : 0;
       if (bonded) any_bonded = 1;
     }
-    if (any_bonded) {
-      if (da_f > 0) {
-        // candVertTri / pairBand4 read radii[v] and radii[A] (the first triangle vertex), so when
-        // a non-sticky vertex is bonded to a sticky triangle whose B or C vertex carries the
-        // multiplier while A does not, propagate the adhesive reach across all 3 triangle vertices
-        int ntri = 0;
-        const int* tri = NULL;
-        if (m->flex_dim[fi] == 2) {
-          ntri = m->flex_elemnum[fi];
-          tri = m->flex_elem + m->flex_elemdataadr[fi];
-        } else if (m->flex_dim[fi] == 3 && m->flex_shellnum[fi] > 0 &&
-                   m->flex_shelldataadr[fi] >= 0) {
-          ntri = m->flex_shellnum[fi];
-          tri = m->flex_shell + m->flex_shelldataadr[fi];
-        }
-        for (int t=0; t < ntri; t++) {
-          int a = tri[3 * t + 0], b = tri[3 * t + 1], c = tri[3 * t + 2];
-          if (pal[va_k + a] != 0 || pal[va_k + b] != 0 || pal[va_k + c] != 0) {
-            if (adh->rad[off + a] + da_f > crad[off + a]) crad[off + a] = adh->rad[off + a] + da_f;
-            if (adh->rad[off + b] + da_f > crad[off + b]) crad[off + b] = adh->rad[off + b] + da_f;
-            if (adh->rad[off + c] + da_f > crad[off + c]) crad[off + c] = adh->rad[off + c] + da_f;
-          }
+    if (any_bonded && da_f > 0) {
+      // propagate adhesive reach across each triangle's 3 vertices so unbonded corners of a
+      // bonded sticky triangle still gather intervening VERT_TRI occlusion candidates
+      int ntri = 0;
+      const int* tri = NULL;
+      if (dim_i == 2) {
+        ntri = m->flex_elemnum[fi];
+        tri = m->flex_elem + m->flex_elemdataadr[fi];
+      } else if (dim_i == 3 && m->flex_shellnum[fi] > 0 &&
+                 m->flex_shelldataadr[fi] >= 0) {
+        ntri = m->flex_shellnum[fi];
+        tri = m->flex_shell + m->flex_shelldataadr[fi];
+      }
+      for (int t=0; t < ntri; t++) {
+        int a = tri[3 * t + 0], b = tri[3 * t + 1], c = tri[3 * t + 2];
+        if (pal[va_k + a] != 0 || pal[va_k + b] != 0 || pal[va_k + c] != 0) {
+          if (reach_f > adh_reach[off + a]) adh_reach[off + a] = reach_f;
+          if (reach_f > adh_reach[off + b]) adh_reach[off + b] = reach_f;
+          if (reach_f > adh_reach[off + c]) adh_reach[off + c] = reach_f;
         }
       }
-      mjtNum st = m->flex_dim[fi] == 1 ? m->flex_radius[fi]
-                                       : mjc_standoff(m->flex_radius[fi], IPC_DELTACAP);
-      if (st + da_v > max_reach) max_reach = st + da_v;
     }
   }
-  *cand_ghat = max_reach > ghat ? max_reach : ghat;
-  *thresh = max_reach > 3 * ghat ? max_reach : 3 * ghat;
-  *threshGeom = max_reach > ghat ? max_reach : ghat;
 }
 
 
@@ -1803,6 +1812,21 @@ static int ipc_segHitsTri(const mjtNum orig[3], const mjtNum dir[3], mjtNum d_c,
 }
 
 
+// smooth C^1 angular weight for one-sided sticky faces (0 at LO, 1 at HI)
+static inline mjtNum ipc_adhSideWeight(mjtNum cos_align) {
+  const mjtNum lo = (mjtNum)IPC_ADH_SIDE_COS_LO;
+  const mjtNum hi = (mjtNum)IPC_ADH_SIDE_COS_HI;
+  if (cos_align <= lo) {
+    return 0;
+  }
+  if (cos_align >= hi) {
+    return 1;
+  }
+  mjtNum t = (cos_align - lo) / (hi - lo);
+  return t * t * (3 - 2 * t);
+}
+
+
 // compute per-pair adhesive peak force F_max and detachment range d_a at xfree; for flex-flex
 // vertex-triangle pairs, keep only the closest valid triangle per (vertex, target flex), halve the
 // vertex dual area so both opposing vertex->triangle directions sum to the true area, and suppress
@@ -1845,14 +1869,14 @@ static void ipc_buildAdhParams(const mjModel* m, mjData* d, const ipcAdh* adh,
         mjtNum area = adh->varea[v];
         if (area > 0) {
           int side = m->flex_adhesionside[f];
-          int side_ok = 1;
+          mjtNum side_w = 1;
           if (side != 0 && m->flex_dim[f] == 2) {
             // con->ln points from geom toward vertex v; -con->ln points from v toward geom
-            mjtNum sgn = (side == 1) ? 1.0 : -1.0;
+            mjtNum sgn = (side == 1) ? 1 : -1;
             mjtNum dot = -mju_dot3(con->ln, adh->vnrm + 3 * v);
-            if (sgn * dot <= IPC_ADH_SIDE_COS) side_ok = 0;
+            side_w = ipc_adhSideWeight(sgn * dot);
           }
-          if (side_ok) f_flex = sigma * area;
+          if (side_w > 0) f_flex = sigma * area * side_w;
         }
       }
 
@@ -1932,14 +1956,14 @@ static void ipc_buildAdhParams(const mjModel* m, mjData* d, const ipcAdh* adh,
 
       // one-sided gates: con->ln points from triangle (f2) toward vertex v (f1)
       if (s1 > 0 && m->flex_adhesionside[f1] != 0 && m->flex_dim[f1] == 2) {
-        mjtNum sgn1 = (m->flex_adhesionside[f1] == 1) ? 1.0 : -1.0;
+        mjtNum sgn1 = (m->flex_adhesionside[f1] == 1) ? 1 : -1;
         mjtNum dot1 = -mju_dot3(con->ln, adh->vnrm + 3 * v);
-        if (sgn1 * dot1 <= IPC_ADH_SIDE_COS) s1 = 0;
+        s1 *= ipc_adhSideWeight(sgn1 * dot1);
       }
       if (s2 > 0 && m->flex_adhesionside[f2] != 0 && m->flex_dim[f2] == 2) {
-        mjtNum sgn2 = (m->flex_adhesionside[f2] == 1) ? 1.0 : -1.0;
+        mjtNum sgn2 = (m->flex_adhesionside[f2] == 1) ? 1 : -1;
         mjtNum dot2 = mju_dot3(con->ln, nt);
-        if (sgn2 * dot2 <= IPC_ADH_SIDE_COS) s2 = 0;
+        s2 *= ipc_adhSideWeight(sgn2 * dot2);
       }
       mjtNum sigma, da;
       if (s1 > s2 || (s1 == s2 && adh->da_flex[k1] >= adh->da_flex[k2])) {
@@ -2533,18 +2557,6 @@ static int ipc_friction(const mjModel* m, mjData* d, const ipcCon* aset, int nas
 // (vertex-triangle and edge-edge) and flex-vs-static-geom; rigid contact stays on the native
 // constraint rows.
 
-// world positions of the pinned points that ride articulated bodies (pjnv > 0) from the current
-// body poses, placed as mj_flex places them
-static void ipc_pinnedPos(const mjModel* m, const mjData* d, int npt, const int* pjnv,
-                          const int* pt2vg, mjtNum* x) {
-  for (int v=0; v < npt; v++) {
-    if (pjnv[v] <= 0) continue;
-    int vg = pt2vg[v], b = m->flex_vertbodyid[vg];
-    mju_mulMatVec3(x + 3 * v, d->xmat + 9 * b, m->flex_vert + 3 * vg);
-    mju_addTo3(x + 3 * v, d->xpos + 3 * b);
-  }
-}
-
 
 // per-pair gap loops on the engine thread pool: either the active set's linearization (con != NULL:
 // ld0, ln, lcw, lniv of each pair) or the candidates' gaps (cand != NULL: gap[c]); each task
@@ -2616,11 +2628,123 @@ static mjtNum ipc_tickCol(mjData* d, mjtNum t0, int sub) {
 }
 
 
+// thread-local count of outer == 0 broadphase reuses on this thread (for testing only)
+static mjTHREADLOCAL int ipc_cand0_reuse_count = 0;
+
+
+// return and reset the calling thread's outer == 0 candidate reuse counter (for testing only)
+int _mjPRIVATE_ipcResetCand0ReuseCount(void) {
+  int count = ipc_cand0_reuse_count;
+  ipc_cand0_reuse_count = 0;
+  return count;
+}
+
+
+// check whether outer == 0 can reuse Call 1's candidate set (currently in aset) without
+// re-running mjc_candidatesTopo: Call 1 captured every pair with gap < m0 = bo + pb at xold, so
+// any omitted pair has g0 >= m0 and cannot trigger mjc_advance's l > mjcADVANCE_GAP_FRAC*g0 or 1D
+// standoff tests when per-flex displacements stay strictly below those margins
+static int ipc_canReuseCand0(const mjModel* m, mjData* d, const mjcCandTopo* ctopo,
+                             const int* flist, const int* fxadr, int nfd, const mjtNum* rad,
+                             const mjtNum* dxp, mjtNum ghat) {
+  if (nfd <= 0) {
+    return 0;
+  }
+  size_t need = mj_stackFrameBytes() +
+                2 * mj_stackBytes((size_t)nfd * sizeof(mjtNum), _Alignof(mjtNum));
+  if (mj_stackBytesAvailable(d) < need) {
+    return 0;
+  }
+
+  int skip = 1;
+  mj_markStack(d);
+  mjtNum* frmin = mjSTACKALLOC(d, nfd, mjtNum);
+  mjtNum* fdisp_max = mjSTACKALLOC(d, nfd, mjtNum);
+
+  // per-flex minimum radius (0 if any vertex has zero radius) and maximum displacement
+  for (int k=0; k < nfd && skip; k++) {
+    int off_k = fxadr[k], nv_k = m->flex_vertnum[flist[k]];
+    mjtNum d2max = 0;
+    mjtNum rlo = nv_k > 0 ? rad[off_k] : 0;
+    for (int lv=0; lv < nv_k; lv++) {
+      int v = off_k + lv;
+      mjtNum rv = rad[v];
+      if (!isfinite(rv) || rv < 0) {
+        skip = 0;
+        break;
+      }
+      if (rv < rlo) rlo = rv;
+      mjtNum d0 = dxp[3 * v + 0], d1 = dxp[3 * v + 1], d2 = dxp[3 * v + 2];
+      mjtNum s2 = d0 * d0 + d1 * d1 + d2 * d2;
+      if (!isfinite(s2)) {
+        skip = 0;
+        break;
+      }
+      if (s2 > d2max) d2max = s2;
+    }
+    frmin[k] = rlo;
+    fdisp_max[k] = d2max > 0 ? mju_sqrt(d2max) : 0;
+  }
+
+  // flex vs static-geom margin check (zero-radius flexes yield pb = 0 -> lim = 0)
+  if (skip && ctopo->nsg > 0) {
+    mjtNum sdf_mul = ctopo->has_sdf ? mjcADVANCE_SDF_LIPSCHITZ : (mjtNum)1.0;
+    for (int k=0; k < nfd; k++) {
+      if (!ctopo->fdyn[k]) continue;
+      mjtNum dk = sdf_mul * fdisp_max[k];
+      if (dk <= 0) continue;
+      mjtNum pb = frmin[k] < ghat ? frmin[k] : ghat;
+      mjtNum lim = mjcCAND0_MARGIN_FRAC * (frmin[k] + pb);
+      if (m->flex_dim[flist[k]] == 1) {
+        mjtNum lim1d = (mjtNum)0.98 * pb;
+        if (lim1d < lim) lim = lim1d;
+      }
+      if (dk > lim) {
+        skip = 0;
+        break;
+      }
+    }
+  }
+
+  // flex-flex and self-collision margin check
+  if (skip) {
+    for (int k=0; k < nfd && skip; k++) {
+      for (int kj=0; kj <= k; kj++) {
+        if (!ctopo->fok[k * nfd + kj]) continue;
+        // mjc_advance's mean-removed self bound can reach (4/sqrt(3))*D ~= 2.3094*D in 3D
+        mjtNum dpair = (k == kj) ? mjcADVANCE_SELF_BOUND * fdisp_max[k]
+                                 : fdisp_max[k] + fdisp_max[kj];
+        if (dpair <= 0) continue;
+        mjtNum rp = frmin[k] < frmin[kj] ? frmin[k] : frmin[kj];
+        mjtNum pb = rp < ghat ? rp : ghat;
+        mjtNum lim = mjcCAND0_MARGIN_FRAC * (frmin[k] + frmin[kj] + pb);
+        if (m->flex_dim[flist[k]] == 1 || m->flex_dim[flist[kj]] == 1) {
+          mjtNum lim1d = (mjtNum)0.98 * pb;
+          if (lim1d < lim) lim = lim1d;
+        }
+        if (dpair > lim) {
+          skip = 0;
+          break;
+        }
+      }
+    }
+  }
+  mj_freeStack(d);
+  return skip;
+}
+
+
 // step forward with barrier-free augmented-Lagrangian IPC contact
 void mj_ipc(const mjModel* m, mjData* d) {
+  if (mj_hasFlexPressure(m) && !mjDISABLED(mjDSBL_CONSTRAINT)) {
+    mjERROR("fluid restdensity is not supported with IPC");
+  }
   mjtNum ipc_tm = mjcb_time ? mj_callTime() : 0;
   int con_num = d->timer[mjTIMER_CONSTRAINT].number;
   mjtNum h = m->opt.timestep;
+  if (m->flg_efficiency) {
+    mj_efficiencyRefresh(m, d, NULL);
+  }
   // every IPC-owned flex (dim-1 circular, dim-2, and interpolated dim-2/3) takes part; their
   // vertices are concatenated in flex order and fxadr[k] is the offset of flex flist[k]. A model
   // with no such flex takes the same path with an empty flex block: the appended articulated trees
@@ -2842,11 +2966,11 @@ void mj_ipc(const mjModel* m, mjData* d) {
   for (int i=0; i < m->nv; i++)
     nown += own[i];
   int nstate = nfv;
-  // Pinned points on articulated bodies ride them: their positions come from FK at every
-  // configuration the step evaluates, and a pair they take part in reaches the body's dofs through
-  // the point Jacobian, taken at q_n like the trees' tangents. Per point: the dof chain (pjdof,
-  // pjnv entries from pjadr), the 3 x chain Jacobian (pjac) and the point's velocity (pvel). A tree
-  // that carries such points advances with the cloth's CCD fraction (apinned).
+  // Pinned points on articulated bodies ride them: their positions and pair Jacobians come from
+  // the point Jacobian taken at q_n (exact along the all-slide chains enforced below). Per point:
+  // the dof chain (pjdof, pjnv entries from pjadr), the 3 x chain Jacobian (pjac) and the point's
+  // velocity (pvel). A tree that carries such points advances with the cloth's CCD fraction
+  // (apinned).
   int* pjnv = mjSTACKALLOC(d, (npt > 0 ? npt : 1), int);
   int* pjadr = mjSTACKALLOC(d, (npt > 0 ? npt : 1), int);
   char* apinned = mjSTACKALLOC(d, (ntree > 0 ? ntree : 1), char);
@@ -3078,17 +3202,14 @@ void mj_ipc(const mjModel* m, mjData* d) {
   int naset = 0;
   // the tangents over the model's dofs, as end velocities: the iterate w, the committed wfree,
   // the free-flight predictor wtil = v + h*qacc_smooth, the line-search trial wn, the proposal
-  // wprop, the direction ddw, and a scratch for the trees' configuration. The step starts at
-  // rest, w = 0 (no displacement); the dofs it does not own carry v_n and are never moved
+  // wprop, and the direction ddw. The step starts at rest, w = 0 (no displacement); the dofs it
+  // does not own carry v_n and are never moved
   mjtNum* w = mjSTACKALLOC(d, nvv, mjtNum);
   mjtNum* wfree = mjSTACKALLOC(d, nvv, mjtNum);
   mjtNum* wtil = mjSTACKALLOC(d, nvv, mjtNum);
   mjtNum* wn = mjSTACKALLOC(d, nvv, mjtNum);
   mjtNum* wprop = mjSTACKALLOC(d, nvv, mjtNum);
   mjtNum* ddw = mjSTACKALLOC(d, nvv, mjtNum);
-  mjtNum* wtmp = mjSTACKALLOC(d, nvv, mjtNum);
-  mjtNum* qn_a = mjSTACKALLOC(d, (m->nq > 0 ? m->nq : 1), mjtNum);  // q_n
-  mju_copy(qn_a, d->qpos, m->nq);
   for (int i=0; i < m->nv; i++) {
     w[i] = wfree[i] = 0;
     wtil[i] = own[i] ? d->qvel[i] + h * d->qacc_smooth[i] : 0;
@@ -3109,8 +3230,7 @@ void mj_ipc(const mjModel* m, mjData* d) {
   for (int v=0; v < npt; v++)
     for (int c=0; c < 3; c++)
       xold[3 * v + c] = vx[3 * pt2vg[v] + c];
-  ipc_points(m, d, wtil, xold, qn_a, h, npt, dofadr, pbody, pjnv, pt2vg, npa, own, isflexdof,
-             wtmp, inp, xtil);
+  ipc_points(m, d, wtil, xold, h, npt, dofadr, pbody, pjnv, pjadr, pjdof, pjac, npa, inp, xtil);
   // abort cleanly before broadphase if the free-flight predictor is already unstable/non-finite
   // so post-IPC mj_checkAcc emits mjWARN_BADQACC instead of sweeping garbage displacements
   {
@@ -3138,11 +3258,6 @@ void mj_ipc(const mjModel* m, mjData* d) {
         d->qacc[init_bad] =
             mju_isBad(d->qacc_smooth[init_bad]) ? d->qacc_smooth[init_bad] : wtil[init_bad];
       }
-      if (na_artic) {
-        mju_copy(d->qpos, qn_a, m->nq);
-        mj_kinematics(m, d);
-        mj_comPos(m, d);
-      }
       mju_zero(d->flexvert_lambda, m->nflexvert);
       mj_freeStack(d);
       (void)ipc_tick(d, ipc_tm, mjTIMER_ADVANCE);
@@ -3150,14 +3265,8 @@ void mj_ipc(const mjModel* m, mjData* d) {
       return;
     }
   }
-  // start from the committed, collision-free state (when npa > 0, ipc_points restores tree poses to q_n)
-  if (!npa) {
-    for (int i=0; i < 3 * nstate; i++)
-      x[i] = xold[i];
-  } else {
-    ipc_points(m, d, w, xold, qn_a, h, npt, dofadr, pbody, pjnv, pt2vg, npa, own, isflexdof,
-               wtmp, inp, x);
-  }
+  // start from the committed, collision-free state (w == 0, kinematics remain at q_n)
+  if (nstate > 0) mju_copy(x, xold, 3 * nstate);
 
   mjtNum ih2 = 1 / (h * h);
   char* ageload = mjSTACKALLOC(d, (npt > 0 ? npt : 1), char);  // ipc_ageStep temp
@@ -3189,16 +3298,14 @@ void mj_ipc(const mjModel* m, mjData* d) {
   }
   ipcAdh adh_storage;
   const ipcAdh* adh = NULL;
-  mjtNum* crad_adh = NULL;
-  const mjtNum* cand_rad = rad;
-  mjtNum cand_ghat = ghat;
-  mjtNum thresh = 3 * ghat;
-  mjtNum threshGeom = ghat;
+  mjtNum* adh_reach = NULL;
+  const mjtNum thresh = 3 * ghat;
+  const mjtNum threshGeom = ghat;
   if (has_adh) {
     mjtNum* da_flex = mjSTACKALLOC(d, (nfd > 0 ? nfd : 1), mjtNum);
     mjtNum* varea_adh = mjSTACKALLOC(d, (npt > 0 ? npt : 1), mjtNum);
     mjtNum* vnrm_adh = mjSTACKALLOC(d, (npt > 0 ? 3 * npt : 1), mjtNum);
-    crad_adh = mjSTACKALLOC(d, (npt > 0 ? npt : 1), mjtNum);
+    adh_reach = mjSTACKALLOC(d, (nfv > 0 ? nfv : 1), mjtNum);
     for (int k=0; k < nfd; k++) {
       int fi = flist[k], nv_k = m->flex_vertnum[fi], off = fxadr[k];
       if (m->flex_dim[fi] >= 2) {
@@ -3228,8 +3335,7 @@ void mj_ipc(const mjModel* m, mjData* d) {
     adh_storage.varea = varea_adh;
     adh_storage.vnrm = vnrm_adh;
     adh = &adh_storage;
-    ipc_adhUpdateReach(m, adh, d->flexvert_lambda, crad_adh, &cand_ghat, &thresh, &threshGeom);
-    cand_rad = crad_adh;
+    ipc_adhUpdateReach(m, adh, d->flexvert_lambda, adh_reach);
   }
   // the candidates live on the arena, pushed one at a time by the broad phase (mjc_candidates),
   // so every query yields an exactly sized array with nothing reserved up front; per-step static
@@ -3237,6 +3343,9 @@ void mj_ipc(const mjModel* m, mjData* d) {
   ipc_tm = ipc_tick(d, ipc_tm, mjTIMER_ADVANCE);
   mjcCandTopo ctopo;
   mjc_candTopoInit(m, d, &ctopo, nfv, fidx, pjnv, flist, fxadr, nfd);
+  if (adh_reach) {
+    mjc_candTopoBindAdhReach(&ctopo, adh_reach);
+  }
   // reserve static-geom sharp-feature buffers on the outer stack frame; mjc_candidatesTopo
   // populates them lazily and append-only on overlap so feature indices in aset stay immutable
   int gvcap = 1, gecap = 1;
@@ -3247,11 +3356,22 @@ void mj_ipc(const mjModel* m, mjData* d) {
   mjtNum* gv = mjSTACKALLOC(d, (size_t)3 * (size_t)gvcap, mjtNum);
   mjtNum* ge = mjSTACKALLOC(d, (size_t)6 * (size_t)gecap, mjtNum);
   mjc_candTopoBindGeomBuf(&ctopo, gv, ge, NULL, NULL, gvcap, gecap);
+  int has_plugin_sdf = 0;
+  if (ctopo.has_sdf) {
+    for (int si=0; si < ctopo.nsg; si++) {
+      int gi = ctopo.sg_id[si];
+      if (m->geom_type[gi] == mjGEOM_SDF && m->geom_plugin[gi] >= 0) {
+        has_plugin_sdf = 1;
+        break;
+      }
+    }
+  }
+  int warn_cf0 = d->warning[mjWARN_CONTACTFULL].number;
   size_t cand_off = d->parena;
   mjcFlexPair* cand;
-  int ncand = mjc_candidatesTopo(m, d, x, gv, ge, NULL, NULL, 0, 0, cand_rad, thresh,
-                                 threshGeom, xold, xtil, cand_ghat, nfv, npt, fidx, pjnv, flist,
-                                 fxadr, nfd, pt2flex, &ctopo, &cand);
+  int ncand = mjc_candidatesTopo(m, d, x, gv, ge, NULL, NULL, 0, 0, rad, thresh, threshGeom, xold,
+                                 xtil, ghat, nfv, npt, fidx, pjnv, flist, fxadr, nfd, pt2flex,
+                                 &ctopo, &cand);
   ipc_tm = ipc_tickCol(d, ipc_tm, mjTIMER_COL_BROAD);
   // with no candidate within the margin the predictor is collision-free and a better start
   // than xold
@@ -3261,8 +3381,7 @@ void mj_ipc(const mjModel* m, mjData* d) {
     if (!na_artic) {
       for (int i=0; i < 3 * nstate; i++) x[i] = xtil[i];
     } else {
-      ipc_points(m, d, w, xold, qn_a, h, npt, dofadr, pbody, pjnv, pt2vg, npa, own, isflexdof,
-                 wtmp, inp, x);
+      ipc_points(m, d, w, xold, h, npt, dofadr, pbody, pjnv, pjadr, pjdof, pjac, npa, inp, x);
     }
   }
   // reserve stack for PrimalAllocate's fixed solver workspace and native-EFC publish copy so
@@ -3343,6 +3462,11 @@ void mj_ipc(const mjModel* m, mjData* d) {
     a0->gi = cand[c].g;
     a0->cnt = ipc_conAge(a0, d->flexvert_conage, pt2vg);
   }
+  // Call 1 seeded aset with every pair whose gap at xold is below m0 = bo + pb; when none were
+  // dropped and neither adhesion nor plugin SDFs are active, outer == 0 can reuse aset directly
+  // whenever x - xold stays strictly below mjc_advance's 0.8*m0 (and 1D standoff) margin
+  int cand0_valid = (!adh && !has_plugin_sdf &&
+                     d->warning[mjWARN_CONTACTFULL].number == warn_cf0);
   // reclaim the dead initial candidate list immediately: slide aset down to an aligned home
   // offset at cand_off so outer == 0 does not hold both cand and aset on the arena
   size_t aset_align = _Alignof(ipcCon);
@@ -3370,6 +3494,8 @@ void mj_ipc(const mjModel* m, mjData* d) {
   mjtNum* qacc_smooth_saved = NULL;
   mjtNum* adh_fmax0 = NULL;
   mjtNum* adh_da0 = NULL;
+  int can_skip_smooth = d->efm_active && mj_effCanSkipQaccSmooth(m, d) && nown == m->nv &&
+                        !(mjENABLED(mjENBL_SLEEP) && d->nv_awake < m->nv);
   int fric_skipped = 0;
   ipc_tm = ipc_tick(d, ipc_tm, mjTIMER_ADVANCE);
   if (naset) {
@@ -3400,23 +3526,15 @@ void mj_ipc(const mjModel* m, mjData* d) {
       // a*, and any nefc == 0 inner solve triggers ipc_solveSmooth lazily. Requiring nown == m->nv
       // keeps qacc_smooth unread on tangent and commit projections; mj_effCanSkipQaccSmooth shares
       // the solver-option and CG 1D-bending-rod guards with mj_effSkipQaccSmooth.
-      if (mj_effCanSkipQaccSmooth(m, d) && nown == m->nv &&
-          !(mjENABLED(mjENBL_SLEEP) && d->nv_awake < m->nv)) {
+      if (can_skip_smooth) {
         fric_skipped = 1;
       } else {
         ipc_solveSmooth(m, d);
         for (int i=0; i < m->nv; i++)
           wtil[i] = own[i] ? d->qvel[i] + h * d->qacc_smooth[i] : 0;
-        ipc_points(m, d, wtil, xold, qn_a, h, npt, dofadr, pbody, pjnv, pt2vg, npa, own,
-                   isflexdof, wtmp, inp, xtil);
-        // w is still 0 here (naset > 0 -> ncand > 0); when npa > 0, restore tree poses to q_n
-        if (!npa) {
-          for (int i=0; i < 3 * nstate; i++)
-            x[i] = xold[i];
-        } else {
-          ipc_points(m, d, w, xold, qn_a, h, npt, dofadr, pbody, pjnv, pt2vg, npa, own,
-                     isflexdof, wtmp, inp, x);
-        }
+        ipc_points(m, d, wtil, xold, h, npt, dofadr, pbody, pjnv, pjadr, pjdof, pjac, npa, inp,
+                   xtil);
+        // w is still 0 (naset > 0 -> ncand > 0), x is still xold, and kinematics stay at q_n
       }
       // refresh metric lower-triangle/scratch reserve after lagged friction rows joined efm_con
       if (d->efm_active) {
@@ -3540,11 +3658,18 @@ void mj_ipc(const mjModel* m, mjData* d) {
       {
         mjtNum h2 = 1 / ih2;
         mj_markStack(d);
-        // inject softening adhesion pull into the smooth force for the inner solve only
+        // inject softening adhesion pull into the smooth force for the inner solve only; defer
+        // ipc_solveSmooth under the same guard as fric_skipped (mj_solPrimal reads d->efm_c
+        // directly, and an unconstrained nefc == 0 solve triggers ipc_solveSmooth lazily below)
+        int soft_skipped = 0;
         if (nsoft > 0 && m->nv > 0) {
           if (d->efm_active) {
             mju_addTo(d->efm_c, qfrc_soft, m->nv);
-            ipc_solveSmooth(m, d);
+            if (can_skip_smooth) {
+              soft_skipped = 1;
+            } else {
+              ipc_solveSmooth(m, d);
+            }
           } else {
             mju_addTo(d->qfrc_smooth, qfrc_soft, m->nv);
             mj_solveM(m, d, d->qacc_smooth, d->qfrc_smooth, 1);
@@ -3561,7 +3686,7 @@ void mj_ipc(const mjModel* m, mjData* d) {
         // multipliers fixed, an omitted pair the proposal does not violate has zero energy and
         // gradient there, so the restricted minimizer is the full one; the omitted pairs are
         // then checked once per solve instead of on every CG iteration.
-        int x_at_xfree = (outer == 0 && naset > 0 && !npa);
+        int x_at_xfree = (outer == 0 && naset > 0);
         char* inws = mjSTACKALLOC(d, nacon + 1, char);
         char* inws_adh = adh ? mjSTACKALLOC(d, nacon + 1, char) : NULL;
         for (int c=0; c < nacon; c++) {
@@ -3752,13 +3877,19 @@ void mj_ipc(const mjModel* m, mjData* d) {
         ipc_efcPublish(m, d, &saved, npair, esnpt, esbase, esw, esD, esref, esxadr, esxnum, esxdof,
                        esxval);
         ipc_tm = ipc_tick(d, ipc_tm, mjTIMER_CONSTRAINT);
-        if (fric_skipped && !nsoft && d->nefc == 0) {
+        int smooth_skipped = nsoft > 0 ? soft_skipped : fric_skipped;
+        if (smooth_skipped && d->nefc == 0) {
           ipc_solveSmooth(m, d);
-          if (qacc_smooth_base) mju_copy(qacc_smooth_base, d->qacc_smooth, m->nv);
-          fric_skipped = 0;
+          if (nsoft == 0) {
+            if (qacc_smooth_base) mju_copy(qacc_smooth_base, d->qacc_smooth, m->nv);
+            fric_skipped = 0;
+          } else {
+            soft_skipped = 0;
+          }
+          smooth_skipped = 0;
         }
         // monolithic primal solve (islands disabled under IPC)
-        mj_fwdConstraintSkip(m, d, fric_skipped && !nsoft && d->nefc > 0);
+        mj_fwdConstraintSkip(m, d, smooth_skipped && d->nefc > 0);
         ipc_tm = mjcb_time ? mj_callTime() : 0;
         ipc_efcRowForce(m, d, saved.nefc, qfrc_rows);  // the pairs' share of the solve's force
         if (nsoft > 0 && m->nv > 0) mju_addTo(qfrc_rows, qfrc_soft, m->nv);
@@ -3782,8 +3913,8 @@ void mj_ipc(const mjModel* m, mjData* d) {
         if (bad_dof >= 0) {
           break;
         }
-        ipc_points(m, d, wprop, xold, qn_a, h, npt, dofadr, pbody, pjnv, pt2vg, npa, own,
-                   isflexdof, wtmp, inp, xprop);
+        ipc_points(m, d, wprop, xold, h, npt, dofadr, pbody, pjnv, pjadr, pjdof, pjac, npa, inp,
+                   xprop);
         if (ws_capped) {
           break;
         }
@@ -3843,8 +3974,6 @@ void mj_ipc(const mjModel* m, mjData* d) {
       if (bad_dof >= 0) {
         break;
       }
-      if (na_artic)  // FK at q_n (+) h*w so rigid contacts read live poses; M stays at q_n
-        ipc_treePose(m, d, w, qn_a, h, own, isflexdof, wtmp);
       // convergence per block on the solved direction: the articulated block must converge before
       // the outer loop may end (an unconverged rigid step injects energy through the explicit
       // contact reference), while the flex block may take the full-step bail (AL contact is
@@ -3910,8 +4039,8 @@ void mj_ipc(const mjModel* m, mjData* d) {
           } else {
             for (int i=0; i < m->nv; i++)
               wn[i] = own[i] ? w[i] + alpha * ddw[i] : 0;
-            ipc_points(m, d, wn, xold, qn_a, h, npt, dofadr, pbody, pjnv, pt2vg, npa, own,
-                       isflexdof, wtmp, inp, xn);
+            ipc_points(m, d, wn, xold, h, npt, dofadr, pbody, pjnv, pjadr, pjdof, pjac, npa, inp,
+                       xn);
           }
           mjtNum dE;
           if (fric_skipped) {
@@ -3988,32 +4117,56 @@ void mj_ipc(const mjModel* m, mjData* d) {
     // re-query over the swept segment xfree -> x: the base reach is the band, extended per point by
     // its travel, so a pair the proposal crosses is a candidate however far it flings the point
     if (adh) {
-      ipc_adhUpdateReach(m, adh, d->flexvert_lambda, crad_adh, &cand_ghat, &thresh, &threshGeom);
+      ipc_adhUpdateReach(m, adh, d->flexvert_lambda, adh_reach);
     }
     size_t loop_cand_off = d->parena;
-    ncand = mjc_candidatesTopo(m, d, xfree, gv, ge, NULL, NULL, 0, 0, cand_rad, thresh,
-                               thresh, xfree, x, cand_ghat, nfv, npt, fidx, pjnv, flist, fxadr,
-                               nfd, pt2flex, &ctopo, &cand);
+    size_t ccd_total = d->narena - d->pstack - loop_cand_off;
+    size_t ccd_fixed = 2 * mj_stackFrameBytes() +
+                       mj_stackBytes((size_t)(npt > 0 ? npt : 1) * sizeof(mjtNum),
+                                     _Alignof(mjtNum)) +
+                       2 * mj_stackBytes(sizeof(mjtNum), _Alignof(mjtNum)) +
+                       2 * mj_stackBytes(sizeof(int), _Alignof(int));
+    size_t ccd_per = sizeof(mjcFlexPair) + 2 * sizeof(mjtNum) + 2 * sizeof(int);
+    size_t max_ccd = ccd_total > ccd_fixed ? (ccd_total - ccd_fixed) / ccd_per : 0;
+    int reused_cand0 = 0;
+    if (outer == 0 && cand0_valid && (naset == 0 || (size_t)naset <= max_ccd) &&
+        ipc_canReuseCand0(m, d, &ctopo, flist, fxadr, nfd, rad, dxp, ghat)) {
+      if (naset == 0) {
+        cand = NULL;
+        ncand = 0;
+        reused_cand0 = 1;
+      } else {
+        mjcFlexPair* cp = (mjcFlexPair*)mj_arenaAllocByte(
+            d, (size_t)naset * sizeof(mjcFlexPair), _Alignof(mjcFlexPair));
+        if (cp) {
+          for (int c=0; c < naset; c++) {
+            cp[c].type = aset[c].type;
+            for (int q=0; q < 4; q++) cp[c].idx[q] = aset[c].idx[q];
+            cp[c].g = aset[c].gi;
+          }
+          cand = cp;
+          ncand = naset;
+          reused_cand0 = 1;
+        }
+      }
+    }
+    if (reused_cand0) {
+      ipc_cand0_reuse_count++;
+    } else {
+      ncand = mjc_candidatesTopo(m, d, xfree, gv, ge, NULL, NULL, 0, 0, rad, thresh, threshGeom,
+                                 xfree, x, ghat, nfv, npt, fidx, pjnv, flist, fxadr, nfd, pt2flex,
+                                 &ctopo, &cand);
+    }
     ipc_tm = ipc_tickCol(d, ipc_tm, mjTIMER_COL_BROAD);
     // per-query scratch: the gap at xfree, the closing flag from mjc_advance and the admission
     // mask handed to the merge; cap gracefully if candidates would exhaust the remaining stack
-    {
-      size_t ccd_total = d->narena - d->pstack - loop_cand_off;
-      size_t ccd_fixed = 2 * mj_stackFrameBytes() +
-                         mj_stackBytes((size_t)(npt > 0 ? npt : 1) * sizeof(mjtNum),
-                                       _Alignof(mjtNum)) +
-                         2 * mj_stackBytes(sizeof(mjtNum), _Alignof(mjtNum)) +
-                         2 * mj_stackBytes(sizeof(int), _Alignof(int));
-      size_t ccd_per = sizeof(mjcFlexPair) + 2 * sizeof(mjtNum) + 2 * sizeof(int);
-      size_t max_ccd = ccd_total > ccd_fixed ? (ccd_total - ccd_fixed) / ccd_per : 0;
-      if (ncand > 0 && (size_t)ncand > max_ccd) {
-        mj_warning(d, mjWARN_CONTACTFULL, ncand);
-        ncand = (int)max_ccd;
-        d->parena = ncand > 0 ? (size_t)((char*)(cand + ncand) - (char*)d->arena) : loop_cand_off;
+    if (ncand > 0 && (size_t)ncand > max_ccd) {
+      mj_warning(d, mjWARN_CONTACTFULL, ncand);
+      ncand = (int)max_ccd;
+      d->parena = ncand > 0 ? (size_t)((char*)(cand + ncand) - (char*)d->arena) : loop_cand_off;
 #ifdef mjUSEASAN
-        ASAN_POISON_MEMORY_REGION((char*)d->arena + d->parena, d->narena - d->pstack - d->parena);
+      ASAN_POISON_MEMORY_REGION((char*)d->arena + d->parena, d->narena - d->pstack - d->parena);
 #endif
-      }
     }
     mjtNum ac = 1.0;
     int new_1d_viol = 0;
@@ -4029,7 +4182,9 @@ void mj_ipc(const mjModel* m, mjData* d) {
       mjtNum* toi = mjSTACKALLOC(d, ncand, mjtNum);
       int* appr = mjSTACKALLOC(d, ncand, int);
       int* actc = mjSTACKALLOC(d, ncand, int);
-      {
+      if (reused_cand0) {
+        for (int c=0; c < ncand; c++) cgap[c] = aset[c].ld0;
+      } else {
         ipcGapArg ga = {NULL, cand, cgap, ncand, 0, xfree, gv, ge, rad};
         ipc_gapLoop(m, d, &ga);
       }
@@ -4174,8 +4329,8 @@ void mj_ipc(const mjModel* m, mjData* d) {
       if (full_advance) {
         for (int i=0; i < 3 * nstate; i++) xfree[i] = x[i];
       } else {
-        ipc_points(m, d, wfree, xold, qn_a, h, npt, dofadr, pbody, pjnv, pt2vg, npa, own,
-                   isflexdof, wtmp, inp, xfree);
+        ipc_points(m, d, wfree, xold, h, npt, dofadr, pbody, pjnv, pjadr, pjdof, pjac, npa, inp,
+                   xfree);
       }
     }
     // terminate once the advance is complete and the full step was accepted or both blocks
@@ -4192,13 +4347,6 @@ void mj_ipc(const mjModel* m, mjData* d) {
     }  // CCD froze: warn below
     ipc_tm = ipc_tick(d, ipc_tm, mjTIMER_ADVANCE);
   }
-  // restore the position-dependent fields to q_n: the solve ran FK at trial configurations, and
-  // a step leaves them at the pre-step configuration
-  if (na_artic) {
-    mju_copy(d->qpos, qn_a, m->nq);
-    mj_kinematics(m, d);
-    mj_comPos(m, d);
-  }
   if (bad_dof >= 0) {
     ipc_restoreFriction(d, efm_c_saved, qacc_smooth_saved, m->nv);
     // skip commit so post-IPC mj_checkAcc sees the real bad qacc at pre-step qpos/qvel/time
@@ -4209,14 +4357,13 @@ void mj_ipc(const mjModel* m, mjData* d) {
     d->timer[mjTIMER_CONSTRAINT].number = con_num;
     return;
   }
-  // the accepted tangent's endpoint q_n (+) h*wfree over every owned dof, slides and joints alike
-  // (the operation ipc_treePose applied to the trial tangents), its velocity wfree, and the
-  // effective acceleration (v_new - v_old)/h matching ipc_tangentQacc; a dof the step does not
-  // own keeps its velocity and qacc_smooth
+  // the accepted tangent's endpoint q_n (+) h*wfree over every owned dof, slides and joints alike,
+  // its velocity wfree, and the effective acceleration (v_new - v_old)/h matching ipc_tangentQacc;
+  // a dof the step does not own keeps its velocity and qacc_smooth
   mjtNum* qend = mjSTACKALLOC(d, (m->nq > 0 ? m->nq : 1), mjtNum);
   mjtNum* vend = mjSTACKALLOC(d, m->nv, mjtNum);
   mjtNum* aeff = mjSTACKALLOC(d, m->nv, mjtNum);
-  mju_copy(qend, qn_a, m->nq);
+  mju_copy(qend, d->qpos, m->nq);
   mju_copy(vend, d->qvel, m->nv);
   mju_copy(aeff, d->qacc_smooth, m->nv);
   for (int i=0; i < m->nv; i++)

@@ -24,6 +24,7 @@
 #include <deque>
 #include <functional>
 #include <map>
+#include <memory>
 #include <string>
 #include <string_view>
 #include <unordered_map>
@@ -73,6 +74,26 @@ class mjXURDF;    // defined in xml_urdf.h
 
 // number of positive size parameters for each geom type
 const int mjGEOMINFO[mjNGEOMTYPES] = {3, 0, 1, 2, 3, 2, 3, 0};
+
+// non-owning handle to an mjCModel that becomes null once the model is destroyed
+class mjCModelRef {
+ public:
+  mjCModelRef() = default;
+  explicit mjCModelRef(mjCModel* model);
+  mjCModelRef& operator=(mjCModel* model);
+
+  mjCModel* get() const { return slot_ ? *slot_ : nullptr; }
+
+  // true if this handle was ever bound to a model (even after destruction), distinguishing
+  // refcounted elements from embedded by-value members of mjCDef
+  bool managed() const { return slot_ != nullptr; }
+
+  mjCModel* operator->() const { return get(); }
+            operator mjCModel*() const { return get(); }
+
+ private:
+  std::shared_ptr<mjCModel*> slot_;
+};
 
 // error information
 class [[nodiscard]] mjCError {
@@ -480,7 +501,7 @@ class mjCBase : public mjCBase_ {
   mjCBase& operator=(const mjCBase& other);
 
   mjCFrame*    frame;     // pointer to frame transformation
-  mjCModel*    model;     // pointer to model that owns object
+  mjCModelRef  model;     // handle to model that owns object (null if destroyed)
   mjsCompiler* compiler;  // pointer to the compiler options
 
   virtual ~mjCBase() = default;  // destructor
@@ -1783,6 +1804,7 @@ class mjCTexture_ : public mjCBase {
   std::vector<double>      spec_stops_;
   std::vector<double>      spec_params_;
   bool                     byref_ = false;  // compiled by reference: no payload in the model
+  bool                     raw_   = false;  // compiled as verbatim file bytes in tex_data
 };
 
 class mjCTexture : public mjCTexture_, private mjsTexture {
@@ -1817,10 +1839,16 @@ class mjCTexture : public mjCTexture_, private mjsTexture {
   const std::vector<double>& get_stops() const { return stops_; }
   const std::vector<double>& get_params() const { return params_; }
   bool                       ByReference() const { return byref_; }
-  void                       SetNeedScalar(bool need_scalar) { need_scalar_ = need_scalar; }
-  const std::vector<float>&  ScalarData() const { return scalar_; }
-  void                       EvalScalar2D(int w, int h, std::vector<float>& out) const;
-  static bool                IsHalfOpen2D(mjtBuiltin b) {
+  bool                       IsRaw() const { return raw_; }
+  mjtSize                    DataNum() const {
+    if (byref_) { return 0; }
+    if (raw_) { return data_.size(); }
+    return static_cast<mjtSize>(nchannel) * width * height;
+  }
+  void                      SetNeedScalar(bool need_scalar) { need_scalar_ = need_scalar; }
+  const std::vector<float>& ScalarData() const { return scalar_; }
+  void                      EvalScalar2D(int w, int h, std::vector<float>& out) const;
+  static bool               IsHalfOpen2D(mjtBuiltin b) {
     return b != mjBUILTIN_NONE &&
            b != mjBUILTIN_GRADIENT &&
            b != mjBUILTIN_CHECKER &&
@@ -1830,8 +1858,9 @@ class mjCTexture : public mjCTexture_, private mjsTexture {
            b != mjBUILTIN_DOME;
   }
 
-  // decode a texture file as compilation stores it: a PNG to the given channels, a KTX as the raw
-  // blob of height 1, which requires channels 1; obj is only for error messages and may be null
+  // decode a texture file as compilation stores it: a PNG to the given channels, a KTX as raw
+  // bytes (returning w=0, h=0, requiring channels 1); obj is only for error messages and may be
+  // null
   static void Decode(const mjCBase*          obj,
                      mjResource*             resource,
                      const std::string&      mime_type,
@@ -1840,14 +1869,25 @@ class mjCTexture : public mjCTexture_, private mjsTexture {
                      unsigned int&           w,
                      unsigned int&           h,
                      bool&                   is_srgb);
+  static void DecodeBytes(const mjCBase*          obj,
+                          const char*             resource_name,
+                          const void*             buffer,
+                          mjtSize                 nbuffer,
+                          const std::string&      mime_type,
+                          int                     channels,
+                          std::vector<std::byte>& image,
+                          unsigned int&           w,
+                          unsigned int&           h,
+                          bool&                   is_srgb);
 
  private:
   // store texture into asset cache
   std::string GetCacheId(const mjResource* resource, const std::string& asset_type) const;
-  const char* Ineligible(const mjVFS* vfs) const;              // why not by reference, or nullptr
-  void        Builtin2D(void);                                 // make builtin 2D
-  void        BuiltinCube(void);                               // make builtin cube
-  void        Load2D(std::string filename, const mjVFS* vfs);  // load 2D from file
+  const char* Ineligible(const mjVFS* vfs) const;               // why not by reference, or nullptr
+  void        Builtin2D(void);                                  // make builtin 2D
+  void        BuiltinCube(void);                                // make builtin cube
+  void        LoadRaw(std::string filename, const mjVFS* vfs);  // load raw bytes from file
+  void        Load2D(std::string filename, const mjVFS* vfs);   // load 2D from file
   void        LoadCubeSingle(std::string  filename,
                              const mjVFS* vfs);    // load cube from single file
   void        LoadCubeSeparate(const mjVFS* vfs);  // load cube from separate files
@@ -1860,21 +1900,6 @@ class mjCTexture : public mjCTexture_, private mjsTexture {
                 unsigned int&           w,
                 unsigned int&           h,
                 bool&                   is_srgb);
-
-  static void LoadPNG(const mjCBase*          obj,
-                      mjResource*             resource,
-                      int                     channels,
-                      std::vector<std::byte>& image,
-                      unsigned int&           w,
-                      unsigned int&           h,
-                      bool&                   is_srgb);
-  static void LoadKTX(const mjCBase*          obj,
-                      mjResource*             resource,
-                      int                     channels,
-                      std::vector<std::byte>& image,
-                      unsigned int&           w,
-                      unsigned int&           h,
-                      bool&                   is_srgb);
 };
 
 
@@ -2565,8 +2590,8 @@ class mjCDef : public mjsElement {
   mjCDef*              parent;  // pointer to parent class
   std::vector<mjCDef*> child;   // child classes
 
-  mjsDefault spec;
-  mjCModel*  model;  // pointer to model that owns object
+  mjsDefault  spec;
+  mjCModelRef model;  // handle to model that owns object (null if destroyed)
 
   void AddRef() { refcount.fetch_add(1, std::memory_order_relaxed); }
   int  GetRef() const { return refcount.load(std::memory_order_acquire); }

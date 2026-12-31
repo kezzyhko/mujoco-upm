@@ -13,8 +13,10 @@
 # limitations under the License.
 # ==============================================================================
 """MJX Warp types.
+
 DO NOT EDIT. This file is auto-generated.
 """
+
 import dataclasses
 import typing
 from typing import Tuple
@@ -23,6 +25,7 @@ from jax import tree_util
 from jax.interpreters import batching
 from mujoco.mjx._src import dataclasses as mjx_dataclasses
 import numpy as np
+
 if typing.TYPE_CHECKING:
   GraphMode = int
 
@@ -418,11 +421,13 @@ class ModelWarp(PyTreeNode):
   flex_ipc: np.ndarray
   flex_margin: np.ndarray
   flex_node: np.ndarray
+  flex_nodeflexid: np.ndarray
   flex_plane_id: np.ndarray
   flex_plasticadr: np.ndarray
   flex_plasticmode: np.ndarray
   flex_priority: np.ndarray
   flex_radius: np.ndarray
+  flex_restdensity: np.ndarray
   flex_rigid: np.ndarray
   flex_rod_box_size: np.ndarray
   flex_rod_edgeadr: np.ndarray
@@ -493,19 +498,31 @@ class ModelWarp(PyTreeNode):
   has_flex_2d_bending: bool
   has_flex_edge_stiff_damp: bool
   has_flex_elasticity: bool
+  has_flex_elem_geom_3d: bool
+  has_flex_elem_geom_3d_ipc: bool
   has_flex_elem_geom_contact: bool
+  has_flex_elem_geom_contact_ipc: bool
   has_flex_flex_collide: bool
   has_flex_flex_contact: bool
+  has_flex_flex_contact_ipc: bool
   has_flex_geom_contact: bool
+  has_flex_geom_contact_ipc: bool
   has_flex_ipc: bool
+  has_flex_ipc_interp: bool
+  has_flex_pressure: bool
   has_flex_rod_box: bool
   has_flex_selfcollide: bool
+  has_flex_selfcollide_ipc: bool
+  has_flex_selfcollide_native: bool
   has_flex_snh: bool
   has_flex_stiff: bool
   has_flex_viscosity: bool
   has_fluid: bool
   has_h_perm: bool
-  has_non_ipc_2d_flex: bool
+  has_ipc_eligible_flex: bool
+  has_ipc_interp_flex: bool
+  has_non_ipc_flex: bool
+  has_non_ipc_global_flex: bool
   has_non_simple_flex: bool
   has_plane_geom: bool
   has_reducible_flex: bool
@@ -517,10 +534,23 @@ class ModelWarp(PyTreeNode):
   has_tendon_damping: bool
   has_tendon_stiffness: bool
   has_unsupported_flex_interp: bool
+  ipc_edge: np.ndarray
+  ipc_edge_tri: np.ndarray
   ipc_flex_error: int
+  ipc_fric_max_dof: int
   ipc_max_nge: int
   ipc_max_ngv: int
   ipc_max_pin_dofs: int
+  ipc_node_emass: np.ndarray
+  ipc_tet_adr: np.ndarray
+  ipc_tet_tri: np.ndarray
+  ipc_tri: np.ndarray
+  ipc_tri_adr: np.ndarray
+  ipc_tri_edge: np.ndarray
+  ipc_vert_cell_hi: np.ndarray
+  ipc_vert_cell_lo: np.ndarray
+  ipc_vert_is_surf: np.ndarray
+  ipc_vert_varea: np.ndarray
   is_sparse: bool
   island_tree_nv: int
   jnt_actuatorid: np.ndarray
@@ -934,6 +964,7 @@ DATA_NON_VMAP = {
     'nworld',
 }
 
+
 def _to_elt(cont, _, d, axis):
   return DataWarp(**{
       f.name: (
@@ -1231,11 +1262,13 @@ _NDIM = {
         'actuator_delay': 2,
         'actuator_dynprm': 3,
         'actuator_dyntype': 1,
+        'actuator_efficiency': 3,
         'actuator_forcelimited': 1,
         'actuator_forcerange': 3,
         'actuator_gainprm': 3,
         'actuator_gaintype': 1,
         'actuator_gear': 3,
+        'actuator_gravcomp': 1,
         'actuator_group': 1,
         'actuator_history': 3,
         'actuator_historyadr': 2,
@@ -1454,12 +1487,14 @@ _NDIM = {
         'flex_node0': 2,
         'flex_nodeadr': 1,
         'flex_nodebodyid': 1,
+        'flex_nodeflexid': 1,
         'flex_nodenum': 1,
         'flex_plane_id': 1,
         'flex_plasticadr': 1,
         'flex_plasticmode': 1,
         'flex_priority': 1,
         'flex_radius': 1,
+        'flex_restdensity': 1,
         'flex_rigid': 1,
         'flex_rod_box_size': 2,
         'flex_rod_edgeadr': 1,
@@ -1515,6 +1550,7 @@ _NDIM = {
         'flexstrain_J_rownnz': 1,
         'flexvert_weight0': 1,
         'flg_adhesion': 0,
+        'flg_efficiency': 0,
         'flg_gravcomp': 1,
         'flg_surfacevel': 0,
         'geom_aabb': 4,
@@ -1556,19 +1592,31 @@ _NDIM = {
         'has_flex_2d_bending': 0,
         'has_flex_edge_stiff_damp': 0,
         'has_flex_elasticity': 0,
+        'has_flex_elem_geom_3d': 0,
+        'has_flex_elem_geom_3d_ipc': 0,
         'has_flex_elem_geom_contact': 0,
+        'has_flex_elem_geom_contact_ipc': 0,
         'has_flex_flex_collide': 0,
         'has_flex_flex_contact': 0,
+        'has_flex_flex_contact_ipc': 0,
         'has_flex_geom_contact': 0,
+        'has_flex_geom_contact_ipc': 0,
         'has_flex_ipc': 0,
+        'has_flex_ipc_interp': 0,
+        'has_flex_pressure': 0,
         'has_flex_rod_box': 0,
         'has_flex_selfcollide': 0,
+        'has_flex_selfcollide_ipc': 0,
+        'has_flex_selfcollide_native': 0,
         'has_flex_snh': 0,
         'has_flex_stiff': 0,
         'has_flex_viscosity': 0,
         'has_fluid': 0,
         'has_h_perm': 0,
-        'has_non_ipc_2d_flex': 0,
+        'has_ipc_eligible_flex': 0,
+        'has_ipc_interp_flex': 0,
+        'has_non_ipc_flex': 0,
+        'has_non_ipc_global_flex': 0,
         'has_non_simple_flex': 0,
         'has_plane_geom': 0,
         'has_reducible_flex': 0,
@@ -1585,10 +1633,23 @@ _NDIM = {
         'hfield_ncol': 1,
         'hfield_nrow': 1,
         'hfield_size': 2,
+        'ipc_edge': 2,
+        'ipc_edge_tri': 1,
         'ipc_flex_error': 0,
+        'ipc_fric_max_dof': 0,
         'ipc_max_nge': 0,
         'ipc_max_ngv': 0,
         'ipc_max_pin_dofs': 0,
+        'ipc_node_emass': 1,
+        'ipc_tet_adr': 1,
+        'ipc_tet_tri': 2,
+        'ipc_tri': 2,
+        'ipc_tri_adr': 1,
+        'ipc_tri_edge': 2,
+        'ipc_vert_cell_hi': 2,
+        'ipc_vert_cell_lo': 2,
+        'ipc_vert_is_surf': 1,
+        'ipc_vert_varea': 1,
         'is_sparse': 0,
         'island_tree_nv': 0,
         'jnt_actfrclimited': 1,
@@ -2259,11 +2320,13 @@ _BATCH_DIM = {
         'actuator_delay': True,
         'actuator_dynprm': True,
         'actuator_dyntype': False,
+        'actuator_efficiency': True,
         'actuator_forcelimited': False,
         'actuator_forcerange': True,
         'actuator_gainprm': True,
         'actuator_gaintype': False,
         'actuator_gear': True,
+        'actuator_gravcomp': False,
         'actuator_group': False,
         'actuator_history': True,
         'actuator_historyadr': True,
@@ -2482,12 +2545,14 @@ _BATCH_DIM = {
         'flex_node0': False,
         'flex_nodeadr': False,
         'flex_nodebodyid': False,
+        'flex_nodeflexid': False,
         'flex_nodenum': False,
         'flex_plane_id': False,
         'flex_plasticadr': False,
         'flex_plasticmode': False,
         'flex_priority': False,
         'flex_radius': False,
+        'flex_restdensity': False,
         'flex_rigid': False,
         'flex_rod_box_size': False,
         'flex_rod_edgeadr': False,
@@ -2543,6 +2608,7 @@ _BATCH_DIM = {
         'flexstrain_J_rownnz': False,
         'flexvert_weight0': False,
         'flg_adhesion': False,
+        'flg_efficiency': False,
         'flg_gravcomp': False,
         'flg_surfacevel': False,
         'geom_aabb': True,
@@ -2584,19 +2650,31 @@ _BATCH_DIM = {
         'has_flex_2d_bending': False,
         'has_flex_edge_stiff_damp': False,
         'has_flex_elasticity': False,
+        'has_flex_elem_geom_3d': False,
+        'has_flex_elem_geom_3d_ipc': False,
         'has_flex_elem_geom_contact': False,
+        'has_flex_elem_geom_contact_ipc': False,
         'has_flex_flex_collide': False,
         'has_flex_flex_contact': False,
+        'has_flex_flex_contact_ipc': False,
         'has_flex_geom_contact': False,
+        'has_flex_geom_contact_ipc': False,
         'has_flex_ipc': False,
+        'has_flex_ipc_interp': False,
+        'has_flex_pressure': False,
         'has_flex_rod_box': False,
         'has_flex_selfcollide': False,
+        'has_flex_selfcollide_ipc': False,
+        'has_flex_selfcollide_native': False,
         'has_flex_snh': False,
         'has_flex_stiff': False,
         'has_flex_viscosity': False,
         'has_fluid': False,
         'has_h_perm': False,
-        'has_non_ipc_2d_flex': False,
+        'has_ipc_eligible_flex': False,
+        'has_ipc_interp_flex': False,
+        'has_non_ipc_flex': False,
+        'has_non_ipc_global_flex': False,
         'has_non_simple_flex': False,
         'has_plane_geom': False,
         'has_reducible_flex': False,
@@ -2613,10 +2691,23 @@ _BATCH_DIM = {
         'hfield_ncol': False,
         'hfield_nrow': False,
         'hfield_size': False,
+        'ipc_edge': False,
+        'ipc_edge_tri': False,
         'ipc_flex_error': False,
+        'ipc_fric_max_dof': False,
         'ipc_max_nge': False,
         'ipc_max_ngv': False,
         'ipc_max_pin_dofs': False,
+        'ipc_node_emass': False,
+        'ipc_tet_adr': False,
+        'ipc_tet_tri': False,
+        'ipc_tri': False,
+        'ipc_tri_adr': False,
+        'ipc_tri_edge': False,
+        'ipc_vert_cell_hi': False,
+        'ipc_vert_cell_lo': False,
+        'ipc_vert_is_surf': False,
+        'ipc_vert_varea': False,
         'is_sparse': False,
         'island_tree_nv': False,
         'jnt_actfrclimited': False,

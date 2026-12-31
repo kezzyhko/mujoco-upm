@@ -21,7 +21,7 @@ import os
 import textwrap
 import threading
 import typing
-import zipfile  # pylint: disable=unused-import
+import zipfile
 
 from absl import flags
 from absl.testing import absltest
@@ -1003,6 +1003,60 @@ class SpecsTest(absltest.TestCase):
         spec.worldbody.first_body().first_geom().type, mujoco.mjtGeom.mjGEOM_BOX
     )
 
+    include_xml = """
+    <mujoco>
+      <include file="included.xml"/>
+    </mujoco>
+    """
+    spec_mv = mujoco.MjSpec.from_string(
+        include_xml,
+        include={'included.xml': memoryview(included_xml.encode('utf-8'))},
+    )
+    self.assertEqual(
+        spec_mv.worldbody.first_body().first_geom().type,
+        mujoco.mjtGeom.mjGEOM_BOX,
+    )
+    with self.assertRaises(ValueError):
+      mujoco.MjSpec.from_string(
+          include_xml,
+          include={'included.xml': memoryview(bytearray(8))[::2]},
+      )
+
+  def test_assets_buffer_protocol_and_encode(self):
+    cube = (
+        b'v -1 -1 -1\nv 1 -1 -1\nv 1 1 -1\nv -1 1 -1\n'
+        b'v -1 -1 1\nv 1 -1 1\nv 1 1 1\nv -1 1 1\n'
+        b'f 1 2 3 4\nf 5 8 7 6\nf 1 5 6 2\nf 2 6 7 3\nf 3 7 8 4\nf 4 8 5 1\n'
+    )
+    xml = """
+    <mujoco>
+      <asset>
+        <mesh name="c" file="c.obj"/>
+      </asset>
+      <worldbody>
+        <geom type="mesh" mesh="c"/>
+      </worldbody>
+    </mujoco>
+    """
+    for buf in (
+        cube,
+        cube.decode('utf-8'),
+        bytearray(cube),
+        memoryview(cube),
+        np.frombuffer(cube, dtype=np.uint8),
+    ):
+      spec = mujoco.MjSpec.from_string(xml, assets={'c.obj': buf})
+      model = spec.compile()
+      self.assertEqual(model.nmeshvert, 8)
+    spec = mujoco.MjSpec.from_string(xml, assets={'c.obj': memoryview(cube)})
+    spec.compile()
+    out_path = os.path.join(self.create_tempdir().full_path, 'out.mjz')
+    self.assertGreater(spec.encode(out_path), 0)
+    with zipfile.ZipFile(out_path) as zf:
+      matches = [name for name in zf.namelist() if name.endswith('c.obj')]
+      self.assertLen(matches, 1)
+      self.assertEqual(zf.read(matches[0]), cube)
+
   def test_delete(self):
     file_path = epath.resource_path("mujoco") / "testdata" / "model.xml"
     spec = mujoco.MjSpec.from_file(file_path.as_posix())
@@ -1424,6 +1478,31 @@ class SpecsTest(absltest.TestCase):
     texture.data = bytes([1, 2, 3, 4, 5, 6])
     read_bytes = texture.data
     self.assertEqual(read_bytes, bytes([1, 2, 3, 4, 5, 6]))
+
+  def test_texture_data_buffer_protocol(self):
+    spec = mujoco.MjSpec()
+    texture = spec.add_texture(name='texture', height=1, width=2, nchannel=3)
+    raw = bytes([1, 2, 3, 4, 5, 6])
+    for buf in (
+        bytearray(raw),
+        memoryview(raw),
+        np.frombuffer(raw, dtype=np.uint8).reshape(1, 2, 3),
+        np.frombuffer(raw, dtype=np.uint16),
+    ):
+      texture.data = buf
+      self.assertIsInstance(texture.data, bytes)
+      self.assertEqual(texture.data, raw)
+    texture.data = b''
+    self.assertEqual(texture.data, b'')
+    for bad in (
+        np.zeros((4, 4), dtype=np.uint8)[:, ::2],
+        np.asfortranarray(np.zeros((2, 3), dtype=np.uint8)),
+    ):
+      with self.assertRaises(ValueError):
+        texture.data = bad
+    for bad in ('abc', 123):
+      with self.assertRaises(TypeError):
+        texture.data = bad
 
   def test_texture_by_reference(self):
     # a file texture under the passthrough policy has no pixels in the model
@@ -2150,9 +2229,39 @@ class SpecsTest(absltest.TestCase):
     actuator.set_to_dcmotor(motorconst=[0.05, 0.05], resistance=2.0)
     self.assertEqual(actuator.gainprm[0], 2.0)
     self.assertEqual(actuator.gainprm[1], 0.05)
+    self.assertEqual(actuator.gainprm[8], 0.0)
     self.assertEqual(actuator.dyntype, mujoco.mjtDyn.mjDYN_DCMOTOR)
     self.assertEqual(actuator.gaintype, mujoco.mjtGain.mjGAIN_DCMOTOR)
     self.assertEqual(actuator.biastype, mujoco.mjtBias.mjBIAS_DCMOTOR)
+
+    actuator.set_to_dcmotor(
+        motorconst=[0.5, 0.5],
+        resistance=2.0,
+        saturation=[0.0, 4.0, 0.0],
+        ironsat=2.0,
+    )
+    self.assertEqual(actuator.gainprm[8], 2.0)
+    self.assertAlmostEqual(actuator.forcerange[1], 2.0 * math.tanh(1.0))
+    with self.assertRaises(ValueError):
+      actuator.set_to_dcmotor(
+          motorconst=[0.5, 0.5], resistance=2.0, ironsat=-1.0
+      )
+
+    eff_spec = mujoco.MjSpec()
+    eff_body = eff_spec.worldbody.add_body()
+    eff_body.add_joint(name='j', type=mujoco.mjtJoint.mjJNT_HINGE)
+    eff_body.add_geom(size=[0.1, 0, 0])
+    eff_act = eff_spec.add_actuator(
+        target='j', trntype=mujoco.mjtTrn.mjTRN_JOINT
+    )
+    np.testing.assert_array_equal(eff_act.efficiency, [1.0, 1.0])
+    eff_model = eff_spec.compile()
+    self.assertEqual(eff_model.flg_efficiency, 0)
+    np.testing.assert_array_equal(eff_model.actuator_efficiency, [[1.0, 1.0]])
+    eff_act.efficiency = [0.7, 0.5]
+    eff_model = eff_spec.compile()
+    self.assertEqual(eff_model.flg_efficiency, 1)
+    np.testing.assert_allclose(eff_model.actuator_efficiency, [[0.7, 0.5]])
 
     actuator = spec.add_actuator()
     actuator.set_to_muscle(tausmooth=0.1)
@@ -3614,6 +3723,45 @@ class SpecsTest(absltest.TestCase):
       with self.subTest(method=method):
         with self.assertRaises(ValueError):
           getattr(frame, method)()
+
+  def test_expired_attached_element_raises_value_error(self):
+    child = mujoco.MjSpec()
+    frame = child.worldbody.add_frame()
+    body = child.worldbody.add_body()
+    nested_frame = body.add_frame()
+    parent = mujoco.MjSpec()
+    parent_frame = parent.worldbody.add_frame()
+    parent.worldbody.attach_frame(frame)
+    parent_frame.attach_body(body)
+    model = parent.compile()
+    data = mujoco.MjData(model)
+    del parent_frame
+    del parent
+
+    with self.assertRaises(ValueError):
+      frame.name = 'x'
+    with self.assertRaises(ValueError):
+      body.to_frame()
+    with self.assertRaises(ValueError):
+      body.add_geom()
+    with self.assertRaises(ValueError):
+      body.add_frame()
+    with self.assertRaises(ValueError):
+      body.add_freejoint()
+    with self.assertRaises(ValueError):
+      nested_frame.add_geom()
+    with self.assertRaises(ValueError):
+      model.bind(body)
+    with self.assertRaises(ValueError):
+      data.bind(body)
+    with self.assertRaises(ValueError):
+      model.bind(child.default.geom)
+    with self.assertRaises(ValueError):
+      data.bind(child.default.geom)
+    other = mujoco.MjSpec()
+    with self.assertRaises(ValueError):
+      other.worldbody.attach_frame(frame)
+    del child
 
   def test_unattached_and_embedded_element_guards(self):
     spec = mujoco.MjSpec()

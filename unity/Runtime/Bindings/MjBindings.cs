@@ -658,6 +658,7 @@ public enum mjtEmbed : int{
   mjEMBED_FALSE = 0,
   mjEMBED_TRUE = 1,
   mjEMBED_AUTO = 2,
+  mjEMBED_RAW = 3,
 }
 public enum mjtInertiaFromGeom : int{
   mjINERTIAFROMGEOM_FALSE = 0,
@@ -812,7 +813,8 @@ public enum mjtRndFlag : int{
   mjRND_IDCOLOR = 9,
   mjRND_CULL_FACE = 10,
   mjRND_POST_PROCESSING = 11,
-  mjNRNDFLAG = 12,
+  mjRND_WIREFRAME_OVERLAY = 12,
+  mjNRNDFLAG = 13,
 }
 public enum mjtStereo : int{
   mjSTEREO_NONE = 0,
@@ -1231,6 +1233,7 @@ public unsafe struct mjModel_ {
   public byte flg_gravcomp;
   public byte flg_surfacevel;
   public byte flg_adhesion;
+  public byte flg_efficiency;
   public mjOption_ opt;
   public mjVisual_ vis;
   public mjStatistic_ stat;
@@ -1459,6 +1462,7 @@ public unsafe struct mjModel_ {
   public int* efmC_perm;
   public double* flex_damping;
   public double* flex_viscosity;
+  public double* flex_restdensity;
   public double* flex_yield;
   public double* flex_edgestiffness;
   public double* flex_edgedamping;
@@ -1546,6 +1550,7 @@ public unsafe struct mjModel_ {
   public int* tex_width;
   public int* tex_nchannel;
   public UInt64* tex_adr;
+  public UInt64* tex_datanum;
   public byte* tex_data;
   public int* tex_pathadr;
   public int* tex_contenttypeadr;
@@ -1647,6 +1652,8 @@ public unsafe struct mjModel_ {
   public double* actuator_damping;
   public double* actuator_dampingpoly;
   public double* actuator_armature;
+  public byte* actuator_gravcomp;
+  public double* actuator_efficiency;
   public int* actuator_group;
   public double* actuator_user;
   public int* actuator_plugin;
@@ -6345,7 +6352,7 @@ public unsafe struct mjvScene_ {
   public fixed float rotate[4];
   public float scale;
   public int stereo;
-  public fixed byte flags[12];
+  public fixed byte flags[13];
   public int framewidth;
   public fixed float framergb[3];
   public int status;
@@ -6913,7 +6920,7 @@ public static unsafe extern mjModel_* mj_loadXML([MarshalAs(UnmanagedType.LPStr)
 public static unsafe extern UInt64 mj_encode(void* s, mjModel_* m, [MarshalAs(UnmanagedType.LPStr)]string filename, [MarshalAs(UnmanagedType.LPStr)]string content_type, void* vfs, StringBuilder error, int error_sz);
 
 [DllImport("mujoco", CallingConvention = CallingConvention.Cdecl)]
-public static unsafe extern int mj_loadTexture(mjModel_* m, int id, byte** data, int* width, int* height, int* colorspace, StringBuilder error, int error_sz);
+public static unsafe extern int mj_loadTexture(mjModel_* m, int id, byte** data, UInt64* nbytes, int* width, int* height, int* colorspace, StringBuilder error, int error_sz);
 
 [DllImport("mujoco", CallingConvention = CallingConvention.Cdecl)]
 public static unsafe extern mjModel_* mj_embedAssets(mjModel_* m, StringBuilder error, int error_sz);
